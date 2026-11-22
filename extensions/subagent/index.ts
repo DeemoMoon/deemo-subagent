@@ -4,6 +4,9 @@
  * ~/.pi/agent/extensions/subagent/ 下的同名文件是 `bash scripts/sync-to-live.sh --apply`
  * 生成的**部署副本**：没有版本控制，会被下一次同步整体覆盖。
  * 要改代码请改仓库 → 跑 tests/run.sh → 提交 → 同步 → pi 里 /reload。
+ *
+ * 本文件是上游示例的副本，相对上游的**代码修补见同目录 SOURCE.md**
+ * （`scripts/pull-upstream.sh --apply` 会整个覆盖，之后需手动重放）。
  */
 /**
  * Subagent Tool - Delegate tasks to specialized agents
@@ -170,6 +173,14 @@ interface SingleResult {
 	model?: string;
 	stopReason?: string;
 	errorMessage?: string;
+	/**
+	 * 解析不了的 stdout 尾行（子进程被 kill / 实现 bug 时的半截 JSON）。
+	 *
+	 * 单独存一字段而不塞进 stderr：它往往是最后一条带 errorMessage 的
+	 * message，丢掉就等于丢掉失败证据；但塞进 stderr 会让 `stderr:` 这个
+	 * 标签变成谎话。
+	 */
+	unparsedOutput?: string;
 	terminationSignal?: NodeJS.Signals;
 	step?: number;
 }
@@ -196,6 +207,28 @@ function isFailedResult(result: SingleResult): boolean {
 	return result.status === "failed" || result.status === "aborted";
 }
 
+/** 任务预览里的 `{previous}` 标记（只影响显示，不改变实发内容）。 */
+const PREVIOUS_MARKER = "[prev]";
+
+/**
+ * 结果的状态标签（给模型看的汇总行用）。
+ *
+ * stopReason 里没有 `"end"`（pi 的 StopReason = pending/stop/length/toolUse/
+ * error/aborted/deferred），早先那句 `stopReason !== "end"` 是死条件。
+ * 现在：被 max tokens 截断的 completed 单独标成 truncated，否则截断完全不可见。
+ */
+function displayStatus(result: SingleResult): string {
+	const reason = result.stopReason;
+	if (result.status === "completed" && reason === "length") return "completed (truncated)";
+	if (isFailedResult(result) && reason && reason !== result.status) return `${result.status} (${reason})`;
+	return result.status;
+}
+
+/** 渲染用的截断标记（`stopReason === "length"` 的完成态）。 */
+function truncatedMarker(result: SingleResult): string {
+	return result.status === "completed" && result.stopReason === "length" ? " [truncated]" : "";
+}
+
 function getFailureEvidence(result: SingleResult): string {
 	const evidence: string[] = [];
 	const seen = new Set<string>();
@@ -209,6 +242,7 @@ function getFailureEvidence(result: SingleResult): string {
 	add("Error", result.errorMessage);
 	add("Signal", result.terminationSignal);
 	add("stderr", result.stderr);
+	add("Unparsed output", result.unparsedOutput);
 	add("Assistant output", getFinalOutput(result.messages));
 	return evidence.join("\n\n") || "(no output)";
 }
@@ -455,6 +489,10 @@ async function runSingleAgent(
 				try {
 					event = JSON.parse(line) as JsonAgentSessionEvent;
 				} catch {
+					// 半截 JSON（子进程被 kill、被 SIGKILL、实现 bug）以前这里直接
+					// return，静默丢掉的可能正是最后一条带 errorMessage 的 message。
+					// 存下来当失败证据（限长，别把超长行塞进 details）。
+					currentResult.unparsedOutput = line.trim().slice(0, 2000);
 					return;
 				}
 				if (event.type !== "message_end") return;
@@ -498,6 +536,11 @@ async function runSingleAgent(
 				wasAborted = true;
 				killTimer = setTimeout(() => {
 					if (!closed && !exited) proc.kill("SIGKILL");
+					// SIGKILL 也可能杀不死（D state 的进程）：再兜一轮，否则 Promise
+					// 永远不 resolve，整个 tool call 就卡在这里（比报错难排查得多）。
+					killTimer = setTimeout(() => {
+						if (!closed && !exited) finish({ code: null, signal: "SIGKILL" });
+					}, 2000);
 				}, 5000);
 			};
 
@@ -561,6 +604,11 @@ async function runSingleAgent(
 			currentResult.status = "aborted";
 		} else if (currentResult.stopReason === "error") {
 			currentResult.status = "failed";
+		} else if (currentResult.messages.length === 0 && currentResult.unparsedOutput) {
+			// exit 0 但一条 event 都没解析出来：以前会变成「completed + (no output)」
+			// 的空成功，把唯一的证据（半截 stdout）也一并吞掉。
+			currentResult.status = "failed";
+			currentResult.errorMessage = "Subagent produced no parseable output";
 		} else {
 			currentResult.status = "completed";
 		}
@@ -842,10 +890,7 @@ export default function (pi: ExtensionAPI) {
 				const successCount = results.filter((r) => !isFailedResult(r)).length;
 				const summaries = results.map((r) => {
 					const output = truncateParallelOutput(getResultOutput(r));
-					const status =
-						isFailedResult(r) && r.stopReason && r.stopReason !== "end"
-							? `${r.status} (${r.stopReason})`
-							: r.status;
+					const status = displayStatus(r);
 					return `### [${r.agent}] ${status}\n\n${output}`;
 				});
 				return {
@@ -910,15 +955,25 @@ export default function (pi: ExtensionAPI) {
 					theme.fg("muted", ` [${scope}]`);
 				for (let i = 0; i < Math.min(args.chain.length, 3); i++) {
 					const step = args.chain[i];
-					// Clean up {previous} placeholder for display
-					const cleanTask = step.task.replace(/\{previous\}/g, "").trim();
-					const preview = cleanTask.length > 40 ? `${cleanTask.slice(0, 40)}...` : cleanTask;
+					// `{previous}` 不能直接删掉：用户看到的应该是「实际发出去那句话」的形状。
+					// 这里换成可见标记（着色靠分段，不影响宽度计算）。
+					const plainTask = step.task.replace(/\{previous\}/g, PREVIOUS_MARKER);
+					const preview = plainTask.length > 40 ? `${plainTask.slice(0, 40)}...` : plainTask;
+					const previewText = preview
+						.split(PREVIOUS_MARKER)
+						.map((segment, index) =>
+							index === 0
+								? theme.fg("dim", segment)
+								: theme.fg("warning", PREVIOUS_MARKER) + theme.fg("dim", segment),
+						)
+						.join("");
 					text +=
 						"\n  " +
 						theme.fg("muted", `${i + 1}.`) +
 						" " +
 						theme.fg("accent", step.agent) +
-						theme.fg("dim", ` ${preview}`);
+						" " +
+						previewText;
 				}
 				if (args.chain.length > 3) text += `\n  ${theme.fg("muted", `... +${args.chain.length - 3} more`)}`;
 				return new Text(text, 0, 0);
@@ -991,12 +1046,16 @@ export default function (pi: ExtensionAPI) {
 					let header = `${icon} ${theme.fg("toolTitle", theme.bold(r.agent))}${theme.fg("muted", ` (${r.agentSource})`)}`;
 					if (isRunning) header += ` ${theme.fg("warning", `[${r.status}]`)}`;
 					else if (isError) header += ` ${theme.fg("error", `[${r.stopReason ?? r.status}]`)}`;
+					else header += theme.fg("warning", truncatedMarker(r));
 					container.addChild(new Text(header, 0, 0));
 					if (isError && r.errorMessage)
 						container.addChild(new Text(theme.fg("error", `Error: ${r.errorMessage}`), 0, 0));
 					if (r.terminationSignal)
 						container.addChild(new Text(theme.fg("error", `Signal: ${r.terminationSignal}`), 0, 0));
 					if (r.stderr.trim()) container.addChild(new Text(theme.fg("error", `stderr: ${r.stderr.trim()}`), 0, 0));
+					// 半截 stdout（进程被杀时的最后一行）：展开态给人看，失败时就是证据
+					if (r.unparsedOutput)
+						container.addChild(new Text(theme.fg("error", `Unparsed output: ${r.unparsedOutput}`), 0, 0));
 					container.addChild(new Spacer(1));
 					container.addChild(new Text(theme.fg("muted", "─── Task ───"), 0, 0));
 					container.addChild(new Text(theme.fg("dim", r.task), 0, 0));
@@ -1031,6 +1090,7 @@ export default function (pi: ExtensionAPI) {
 				let text = `${icon} ${theme.fg("toolTitle", theme.bold(r.agent))}${theme.fg("muted", ` (${r.agentSource})`)}`;
 				if (isRunning) text += ` ${theme.fg("warning", `[${r.status}]`)}`;
 				else if (isError) text += ` ${theme.fg("error", `[${r.stopReason ?? r.status}]`)}`;
+				else text += theme.fg("warning", truncatedMarker(r));
 				if (isError && r.errorMessage) text += `\n${theme.fg("error", `Error: ${r.errorMessage}`)}`;
 				else if (displayItems.length === 0) text += `\n${theme.fg("muted", "(no output)")}`;
 				else {
@@ -1093,7 +1153,7 @@ export default function (pi: ExtensionAPI) {
 						container.addChild(new Spacer(1));
 						container.addChild(
 							new Text(
-								`${theme.fg("muted", `─── Step ${r.step}: `) + theme.fg("accent", r.agent)} ${rIcon}`,
+								`${theme.fg("muted", `─── Step ${r.step}: `) + theme.fg("accent", r.agent)} ${rIcon}${theme.fg("warning", truncatedMarker(r))}`,
 								0,
 								0,
 							),
@@ -1146,7 +1206,7 @@ export default function (pi: ExtensionAPI) {
 				for (const r of details.results) {
 					const rIcon = resultIcon(r);
 					const displayItems = getDisplayItems(r.messages);
-					text += `\n\n${theme.fg("muted", `─── Step ${r.step}: `)}${theme.fg("accent", r.agent)} ${rIcon}`;
+					text += `\n\n${theme.fg("muted", `─── Step ${r.step}: `)}${theme.fg("accent", r.agent)} ${rIcon}${theme.fg("warning", truncatedMarker(r))}`;
 					if (displayItems.length === 0) {
 						const failed = isFailedResult(r);
 						const summary = failed ? getFailureSummary(r) : "(no output)";
@@ -1191,7 +1251,7 @@ export default function (pi: ExtensionAPI) {
 
 						container.addChild(new Spacer(1));
 						container.addChild(
-							new Text(`${theme.fg("muted", "─── ") + theme.fg("accent", r.agent)} ${rIcon}`, 0, 0),
+							new Text(`${theme.fg("muted", "─── ") + theme.fg("accent", r.agent)} ${rIcon}${theme.fg("warning", truncatedMarker(r))}`, 0, 0),
 						);
 						container.addChild(new Text(theme.fg("muted", "Task: ") + theme.fg("dim", r.task), 0, 0));
 						if (isFailedResult(r) && r.errorMessage)
@@ -1237,7 +1297,7 @@ export default function (pi: ExtensionAPI) {
 				for (const r of details.results) {
 					const rIcon = resultIcon(r);
 					const displayItems = getDisplayItems(r.messages);
-					text += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${rIcon}`;
+					text += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${rIcon}${theme.fg("warning", truncatedMarker(r))}`;
 					if (displayItems.length === 0) {
 						const failed = isFailedResult(r);
 						let summary = "(no output)";

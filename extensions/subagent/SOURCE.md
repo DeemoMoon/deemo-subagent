@@ -21,7 +21,29 @@
 
 1. 四个 agent 的 `model:` 由 `claude-*` 改为省略 —— 本机未配置 Anthropic（`~/.pi/agent/auth.json` 只有 xiaomi / qianfan），
    省略 model 时子 agent 继承派发会话的模型与 thinking level。如需固定，写 `provider/id`，如 `workbuddy/deepseek-v4.1-flash`。
-2. 无其他代码改动。
+2. `index.ts` 的四处**代码修补**（上游 1.6.0 示例里全部存在，`pull-upstream.sh --apply`
+   之后要手工重放；测试 `bash tests/run.sh` 会盯着前三条）：
+   - **半截 stdout 不再静默丢弃**：`processLine` 的 `JSON.parse` 失败时存进
+     `SingleResult.unparsedOutput`（以前直接 return），进失败证据链
+     （`getFailureEvidence` 的 `Unparsed output` 行）并在展开态单独显示一行；
+     exit 0 但一条 event 都没解析出来时判 `failed`——以前会变成
+     `completed + (no output)` 的空成功。
+   - **`stopReason === "length"` 不再当纯成功**：删掉 `stopReason !== "end"`
+     这个死条件（pi 的 `StopReason` 没有 `"end"`），单任务/并行/链式视图统一标
+     `[truncated]`，给模型的并行汇总行显示 `completed (truncated)`。
+   - **chain 预览不再删 `{previous}`**：显示成 warning 色的 `[prev]`，否则
+     「实发是 `… <上一步输出>`、显示却是 `…`」，调试时容易误判。
+   - **SIGKILL 后加最终兜底**：`abort` 时 SIGTERM → 5s 后 SIGKILL → 再 2s 强制
+     `finish`。不可中断（D state）的子进程以前会让 Promise 永挂，整个 tool call 卡死。
+3. 测试 19 → 24（把上面三条的显示/证据行为钉住）。
+
+**故意没改**的（评审提了但不属于 bug）：
+
+- `--thinking` 只在 agent 没写 `model` 时传递。上游 `README.md` 明确文档化了这条
+  「`model` 省略时才继承模型与 thinking level」，改它属于改设计（agent 固定模型
+  却继承主会话 high 档，可能反而烧钱）。
+- `resolveAgent` 的 `cwd` 不校验逃逸：`task` 本身就是 LLM 写的，pi 的 `read`/`bash`
+  也接受绝对路径，威胁模型内；真正的边界是 project agent 的确认门。
 
 ## 重新同步上游
 
