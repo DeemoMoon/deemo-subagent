@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import subagent from "../extensions/subagent/index.ts";
+import subagent, { createLineAssembler } from "../extensions/subagent/index.ts";
 
 interface RegisteredTool {
 	name: string;
@@ -111,6 +111,57 @@ describe("subagent 装配", () => {
 		assert.equal(handler?.({ toolName: "bash", details: { isError: true } }), undefined);
 		assert.deepEqual(handler?.({ toolName: "subagent", details: { isError: true } }), { isError: true });
 		assert.equal(handler?.({ toolName: "subagent", details: { isError: false } }), undefined);
+	});
+});
+
+describe("stdout 行组装：长行分多个 chunk 到达", () => {
+	function collect() {
+		const lines: string[] = [];
+		const assembler = createLineAssembler((line) => lines.push(line));
+		return { lines, assembler };
+	}
+
+	test("一条 JSON 被切成很多 chunk：只成一行，内容不丢不改", () => {
+		const { lines, assembler } = collect();
+		const json = JSON.stringify({
+			type: "message_end",
+			message: { role: "assistant", content: [{ type: "text", text: "x".repeat(50_000) }] },
+		});
+		for (let i = 0; i < json.length; i += 997) assembler.push(json.slice(i, i + 997));
+		assert.deepEqual(lines, [], "没有换行前不该凭空吐出一行（半截 JSON 不能提前送去解析）");
+		assembler.push("\n");
+		assert.equal(lines.length, 1);
+		assert.equal(lines[0], json);
+		assert.deepEqual(JSON.parse(lines[0]), JSON.parse(json));
+	});
+
+	test("一个 chunk 里的多行按顺序送出，尾巴留到下一次", () => {
+		const { lines, assembler } = collect();
+		assembler.push("a\nb\npart");
+		assert.deepEqual(lines, ["a", "b"]);
+		assert.equal(assembler.pending(), "part");
+		assembler.push("ial\nc\n");
+		assert.deepEqual(lines, ["a", "b", "partial", "c"]);
+		assert.equal(assembler.pending(), "");
+	});
+
+	test("跨 chunk 的行不会被重复送出", () => {
+		const { lines, assembler } = collect();
+		assembler.push("{\"type\":");
+		assembler.push("\"message_end\"}");
+		assembler.push("\n");
+		assembler.push("{\"type\":\"message_end\"}\n");
+		assert.equal(lines.length, 2);
+		assert.deepEqual(lines, ['{"type":"message_end"}', '{"type":"message_end"}']);
+	});
+
+	test("pending() 只报未完成的尾巴（close 时靠它兜住半截行）", () => {
+		const { lines, assembler } = collect();
+		assembler.push("full\n");
+		assert.equal(assembler.pending(), "");
+		assembler.push('{"type":"message_end","message":{"role":"assist');
+		assert.equal(lines.length, 1);
+		assert.match(assembler.pending(), /^\{"type":"message_end"/);
 	});
 });
 

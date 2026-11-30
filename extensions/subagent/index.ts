@@ -207,6 +207,35 @@ function isFailedResult(result: SingleResult): boolean {
 	return result.status === "failed" || result.status === "aborted";
 }
 
+/**
+ * 子进程 stdout 的行组装器：把任意切分的 chunk 还原成完整行。
+ *
+ * 关键在只重扫「新到的这段 + 未完成的尾巴」：一条大 JSON（`message_end` 带长输出）
+ * 被拆成很多 chunk 到达时，不会每个 chunk 都把整个缓冲重扫一遍（那是 O(n²)）。
+ * 逻辑与上游示例 1.7.0 一致，单独提出来是为了让测试不 spawn 子进程也能钉住。
+ */
+export interface LineAssembler {
+	push(data: string): void;
+	/** 尚未成行的尾巴（进程 close 时用它把半截行也送进解析）。 */
+	pending(): string;
+}
+
+export function createLineAssembler(onLine: (line: string) => void): LineAssembler {
+	let buffer = "";
+	return {
+		push(data: string): void {
+			// 只把新文本和上一条没结束的尾巴拼起来，切出来的行依次送出去。
+			const lines = data.split("\n");
+			lines[0] = buffer + lines[0];
+			buffer = lines.pop() ?? "";
+			for (const line of lines) onLine(line);
+		},
+		pending(): string {
+			return buffer;
+		},
+	};
+}
+
 /** 任务预览里的 `{previous}` 标记（只影响显示，不改变实发内容）。 */
 const PREVIOUS_MARKER = "[prev]";
 
@@ -481,7 +510,6 @@ async function runSingleAgent(
 			let exited = false;
 			let closed = false;
 			let killTimer: ReturnType<typeof setTimeout> | undefined;
-			let buffer = "";
 
 			const processLine = (line: string) => {
 				if (!line.trim()) return;
@@ -520,6 +548,8 @@ async function runSingleAgent(
 				}
 				emitUpdate();
 			};
+
+			const stdoutLines = createLineAssembler(processLine);
 
 			let proc: ReturnType<typeof spawn>;
 			const finish = (result: ProcessOutcome) => {
@@ -560,10 +590,7 @@ async function runSingleAgent(
 			}
 
 			proc.stdout?.on("data", (data) => {
-				buffer += data.toString();
-				const lines = buffer.split("\n");
-				buffer = lines.pop() || "";
-				for (const line of lines) processLine(line);
+				stdoutLines.push(data.toString());
 			});
 			proc.stderr?.on("data", (data) => {
 				currentResult.stderr += data.toString();
@@ -572,7 +599,8 @@ async function runSingleAgent(
 				exited = true;
 			});
 			proc.on("close", (code, terminationSignal) => {
-				if (buffer.trim()) processLine(buffer);
+				const tail = stdoutLines.pending();
+				if (tail.trim()) processLine(tail);
 				finish({ code, signal: terminationSignal });
 			});
 			proc.on("error", (error) => {

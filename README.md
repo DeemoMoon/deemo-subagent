@@ -23,7 +23,7 @@
 ## 部署
 
 ```bash
-bash tests/run.sh                     # 19 个用例，约 1 秒，不 spawn 子进程
+bash tests/run.sh                     # 28 个用例，约 1 秒，不 spawn 子进程
 bash scripts/sync-to-live.sh          # dry-run：exit 0=一致 / 2=有差异
 bash scripts/sync-to-live.sh --apply  # 备份 → 覆盖 → 逐文件校验 → 写 .deployed-from
 # 然后在 pi 里 /reload
@@ -76,9 +76,15 @@ bash tests/run.sh
 | 文件 | 覆盖 |
 |---|---|
 | `tests/agents.test.ts` | frontmatter 解析（`tools` 字符串/数组两种写法、非法值丢弃）、缺字段跳过、只认 `.md`、向上查找最近 `.pi/agents`、`both` 时项目级覆盖同名用户级、三种 scope、`formatAgentList` |
-| `tests/extension.test.ts` | 工具注册与 schema（三种模式 + scope）、description 关键字、`tool_result` 钩子把 `details.isError` 转成运行时错误、不影响其它工具 |
+| `tests/extension.test.ts` | 工具注册与 schema（三种模式 + scope）、description 关键字、`tool_result` 钩子把 `details.isError` 转成运行时错误、不影响其它工具；stdout 行组装器 `createLineAssembler`（半截 JSON 不提前解析、跨 chunk 不重复、`pending()` 尾巴）；截断/`[prev]`/半截输出证据的渲染 |
 
 测试用 `PI_CODING_AGENT_DIR` 把"用户目录"指到临时目录，不读真实的 `~/.pi/agent/agents/`。
+
+## 与上游示例的差异
+
+上游 = pi 自带 `examples/extensions/subagent/`（当前 1.7.0）。代码层面只多 4 处 bug 修补 +
+1 处行组装器提取（等价于上游 1.6+ 写法，只为了可测试），`agents.ts` 只多一行头注释。
+逐条差异与理由见 [`extensions/subagent/SOURCE.md`](extensions/subagent/SOURCE.md)。
 
 ## 已知限制（来自上游）
 

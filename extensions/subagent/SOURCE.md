@@ -7,8 +7,9 @@
 
 - 上游路径：
   `/home/linuxbrew/.linuxbrew/Cellar/pi-coding-agent/<version>/libexec/lib/node_modules/@earendil-works/pi-coding-agent/examples/extensions/subagent/`
-- 复制时的版本：**1.5.2**
-- 上游文档：同目录 `README.md`
+- 复制时的版本：**1.5.2**（2026-11-22 已按 1.7.0 复核：除下述本地改动外，仅剩 agent `model:` 差异）
+- 上游文档：**不在本目录**，在上游路径同级的 `README.md`（即上面那个目录下的 `README.md`）。
+  本目录旁边的 `README.md` 是本仓库自写的维护说明，不是上游功能文档。
 
 ## 相关文件（不在本目录）
 
@@ -21,7 +22,7 @@
 
 1. 四个 agent 的 `model:` 由 `claude-*` 改为省略 —— 本机未配置 Anthropic（`~/.pi/agent/auth.json` 只有 xiaomi / qianfan），
    省略 model 时子 agent 继承派发会话的模型与 thinking level。如需固定，写 `provider/id`，如 `workbuddy/deepseek-v4.1-flash`。
-2. `index.ts` 的四处**代码修补**（上游 1.6.0 示例里全部存在，`pull-upstream.sh --apply`
+2. `index.ts` 的四处**代码修补**（这些 bug 在**上游 1.7.0 示例里全部仍然存在**，`pull-upstream.sh --apply`
    之后要手工重放；测试 `bash tests/run.sh` 会盯着前三条）：
    - **半截 stdout 不再静默丢弃**：`processLine` 的 `JSON.parse` 失败时存进
      `SingleResult.unparsedOutput`（以前直接 return），进失败证据链
@@ -35,7 +36,12 @@
      「实发是 `… <上一步输出>`、显示却是 `…`」，调试时容易误判。
    - **SIGKILL 后加最终兜底**：`abort` 时 SIGTERM → 5s 后 SIGKILL → 再 2s 强制
      `finish`。不可中断（D state）的子进程以前会让 Promise 永挂，整个 tool call 卡死。
-3. 测试 19 → 24（把上面三条的显示/证据行为钉住）。
+3. **stdout 行组装抄回上游 1.6+ 的写法**（拷贝基准 1.5.2 落后了一版）：原来是每个 chunk 都
+   `buffer += data; buffer.split("\n")` 重扫整个缓冲，一条大 JSON（`message_end` 带长输出）
+   被拆成很多 chunk 时会退化成 O(n²)。现在只重扫「新到的这段 + 未完成的尾巴」。
+   这段被提成导出的 `createLineAssembler()`，好让测试不 spawn 子进程也能钉住
+   （`pull-upstream.sh --apply` 会覆盖成上游的内联写法，功能等价、测试会红，按需重提）。
+4. 测试 19 → 28（前三条的显示/证据行为 + 行组装器）。
 
 **故意没改**的（评审提了但不属于 bug）：
 
@@ -53,7 +59,7 @@ SRC=/home/linuxbrew/.linuxbrew/Cellar/pi-coding-agent/$VER/libexec/lib/node_modu
 cp "$SRC"/index.ts "$SRC"/agents.ts ~/.pi/agent/extensions/subagent/
 cp "$SRC"/agents/*.md ~/.pi/agent/agents/
 cp "$SRC"/prompts/*.md ~/.pi/agent/prompts/
-# 同步后需重新应用上面的 model 改动
+# 同步后需重新应用上面的 model 改动 + 四处代码修补 + createLineAssembler 提取
 ```
 
 ## 已知限制（来自上游 README）
