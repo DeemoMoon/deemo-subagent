@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### 配置（仓库外，`~/.pi/agent/agents/`）
+- 移除 `examiner`（试卷/教案审查，固定 `workbuddy/kimi-k3-1`）：可用 agent 回到上游示例的
+  scout/planner/reviewer/worker。这个目录不在仓库、也不参与同步，改动只影响本机；
+  原文件备份在 `backups/agent-examiner-*.tgz`（要从 `[0.1.0]` 那份记录恢复，解压即回）。
+
 ### 修正
 - **stdout 行切分跟回上游 1.6+ 写法**：拷贝基准 1.5.2 里每个 chunk 都重扫整个缓冲
   （`buffer += data; buffer.split("\n")`），一条大 JSON 被拆成很多 chunk 时退化成 O(n²)。
