@@ -67,11 +67,16 @@ describe("subagent 装配", () => {
 			[
 				"action",
 				"bundle",
+				"candidateCommit",
 				"capabilities",
 				"capability",
+				"commit",
 				"provider",
+				"reviewScope",
 				"role",
 				"runId",
+				"targetRunId",
+				"targetTaskId",
 				"task",
 				"taskId",
 				"timeout",
@@ -85,7 +90,7 @@ describe("subagent 装配", () => {
 
 	test("description 说明 run/start/status/await/list 与 Result Card", () => {
 		const tool = load().tools.get("subagent");
-		for (const action of ["providers", "run", "start", "status", "await", "list"]) {
+		for (const action of ["providers", "run", "review", "start", "status", "await", "list"]) {
 			assert.match(tool?.description ?? "", new RegExp(action));
 		}
 		assert.match(tool?.description ?? "", /Result Card/i);

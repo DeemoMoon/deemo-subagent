@@ -36,10 +36,18 @@ export interface ResultCard {
 		strategy: string;
 		cwd: string;
 		sessionFile?: string;
+		isolation?: string;
+		worktree?: string;
+		branch?: string;
+		repositoryRoot?: string;
+		baseState?: Record<string, unknown>;
 	};
 	result: {
 		output: string;
 		references: string[];
+		candidateCommit?: Record<string, unknown>;
+		reviewedCommit?: Record<string, unknown>;
+		review?: Record<string, unknown>;
 	};
 	validation: {
 		validator: string;
@@ -72,18 +80,23 @@ interface ProvidersResult {
 
 const SubagentParams = Type.Object({
 	action: StringEnum(
-		["providers", "run", "start", "status", "await", "list", "pause", "resume", "cancel"] as const,
+		["providers", "run", "review", "start", "status", "await", "list", "pause", "resume", "cancel"] as const,
 		{
 			description:
-				'Subagent action: "providers" lists the explicit Capability Bundles, Role Profiles and Provider Registry with Capability Probe results; "run" creates and waits, "start" creates a background Task Run and returns its Task/Run ID immediately, "status"/"await" inspect one Task Run, "list" lists Task Runs in the current Task Scope, "pause" suspends a running Task Run after confirming the Pi session is saved, "resume" reopens the same Pi session and Run Workspace for a suspended Task Run, and "cancel" terminates the Executor process group and enters the terminal cancelled state.',
+				'Subagent action: "providers" lists the explicit Capability Bundles, Role Profiles and Provider Registry with Capability Probe results; "run" creates and waits, "review" explicitly creates an independent reviewer Task Run for a completed implementer candidate commit, "start" creates a background Task Run and returns its Task/Run ID immediately, "status"/"await" inspect one Task Run, "list" lists Task Runs in the current Task Scope, "pause" suspends a running Task Run after confirming the Pi session is saved, "resume" reopens the same Pi session and Run Workspace for a suspended Task Run, and "cancel" terminates the Executor process group and enters the terminal cancelled state.',
 		},
 	),
 	role: Type.Optional(
 		Type.String({ description: 'Role Profile name (scout, planner, reviewer, implementer, researcher, author, analyst). Default: "scout".' }),
 	),
 	task: Type.Optional(Type.String({ description: "Task input for the Delegated Task (run/start)." })),
-	taskId: Type.Optional(Type.String({ description: "Stable Task ID returned by start/run." })),
-	runId: Type.Optional(Type.String({ description: "Stable Task Run ID returned by start/run." })),
+	taskId: Type.Optional(Type.String({ description: "Stable Task ID returned by start/run; for review, the implementer candidate Task ID." })),
+	runId: Type.Optional(Type.String({ description: "Stable Task Run ID returned by start/run; for review, the implementer candidate Run ID." })),
+	commit: Type.Optional(Type.String({ description: "Exact candidate commit identity to review (must match the implementer Run candidate commit)." })),
+	reviewScope: Type.Optional(Type.String({ description: "Optional review scope note/paths; exact Base State..commit scope and diff digest are always bound." })),
+	targetTaskId: Type.Optional(Type.String({ description: "Alias for the implementer Task ID targeted by review." })),
+	targetRunId: Type.Optional(Type.String({ description: "Alias for the implementer Run ID targeted by review." })),
+	candidateCommit: Type.Optional(Type.String({ description: "Alias for the exact candidate commit identity to review." })),
 	provider: Type.Optional(
 		Type.String({ description: "Provider ID selected from the Provider Registry (run/start); fixed for the Task Run." }),
 	),
@@ -251,20 +264,21 @@ export default function (pi: ExtensionAPI) {
 		description: [
 			"Delegate bounded Task Runs to an independent Pi-native subagent.",
 			'Use action "providers" to inspect explicit Capability Bundles, Role Profiles and the Provider Registry with Capability Probe results,',
-			'"run" to create and await a Role Profile with explicit Provider selection preflight, "start" to create a background Task Run and return stable Task/Run IDs immediately,',
+			'"run" to create and await a Role Profile with explicit Provider selection preflight, "review" to explicitly create an independent reviewer Task Run for a completed implementer candidate commit (never auto-dispatched, never self-reviewed), "start" to create a background Task Run and return stable Task/Run IDs immediately,',
 			'"status" and "await" to inspect a Task Run across parent sessions (await timeout returns current status without cancelling),',
 			'"list" to list Task Runs in the current Task Scope,',
 			'"pause" to abort the current turn, confirm the Pi session is saved, and suspend the Task Run without occupying an Executor,',
 			'"resume" to reopen the same Pi session and Run Workspace for a suspended Task Run, and "cancel" to terminate the Executor process group into terminal cancelled.',
 			"Failed, timed-out, blocked, completed, and cancelled Task Runs cannot be resumed or retried automatically; redo with a new Task Run.",
+			"Code Task Runs use an isolated Git worktree/branch from their recorded Base State; implementer Runs produce candidate commits only, and only an independent reviewer Task Run can form a Reviewed Commit bound to exact commit identity, review scope and verification evidence.",
 			"Select Provider via the provider parameter when multiple candidates exist; the selected concrete Pi tools/resources are injected for that Run only.",
-			"Results are concise Result Cards (status, role, provider, workspace/session reference, validation evidence, limitations, next actions).",
+			"Results are concise Result Cards (status, role, provider, workspace/session reference, candidate/Reviewed Commit handles, validation evidence, limitations, next actions).",
 		].join(" "),
 		parameters: SubagentParams,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const action = params.action;
-			const role = params.role ?? "scout";
+			const role = action === "review" ? "reviewer" : (params.role ?? "scout");
 			const task = params.task ?? "";
 			const sourceSession = getParentSessionId(ctx);
 			const cwd = getSessionCwd(ctx);
@@ -313,6 +327,11 @@ export default function (pi: ExtensionAPI) {
 				};
 				if (params.taskId) payload.taskId = params.taskId;
 				if (params.runId) payload.runId = params.runId;
+				if (params.commit) payload.commit = params.commit;
+				if (params.candidateCommit) payload.candidateCommit = params.candidateCommit;
+				if (params.reviewScope) payload.reviewScope = params.reviewScope;
+				if (params.targetTaskId) payload.targetTaskId = params.targetTaskId;
+				if (params.targetRunId) payload.targetRunId = params.targetRunId;
 				if (timeoutMs !== undefined) payload.timeoutMs = timeoutMs;
 				if (params.provider) payload.provider = params.provider;
 				if (params.bundle) payload.bundle = params.bundle;
