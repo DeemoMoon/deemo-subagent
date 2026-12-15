@@ -44,6 +44,11 @@ export interface ResultCard {
 		worktree?: string;
 		branch?: string;
 		repositoryRoot?: string;
+		projectCwd?: string;
+		sourceCwd?: string;
+		stagedArtifactDir?: string;
+		target?: string | null;
+		targetPath?: string | null;
 		baseState?: Record<string, unknown>;
 	};
 	result: {
@@ -60,6 +65,8 @@ export interface ResultCard {
 	commits?: Array<Record<string, unknown>>;
 	references?: string[];
 	dependencies?: Array<Record<string, unknown>>;
+	resultContract?: Record<string, unknown>;
+	promotion?: Record<string, unknown>;
 	validation: {
 		validator: string;
 		passed: boolean;
@@ -101,6 +108,23 @@ const SubagentParams = Type.Object({
 		Type.String({ description: 'Role Profile name (scout, planner, reviewer, implementer, researcher, author, analyst). Default: "scout".' }),
 	),
 	task: Type.Optional(Type.String({ description: "Task input for the Delegated Task (run/start)." })),
+	target: Type.Optional(
+		Type.String({
+			description:
+				"Declared destination path for an office author/analyst Staged Artifact; its Base State is recorded before the Task Run begins and Promotion may only deliver to this target.",
+		}),
+	),
+	resultContract: Type.Optional(
+		Type.Any({
+			description:
+				"Optional office Result Contract: target, artifact/artifacts, format/parseable, invariants (critical by default; non-critical limitations), allowed/forbidden/requireNoLimitations.",
+		}),
+	),
+	invariants: Type.Optional(
+		Type.Array(Type.Any(), {
+			description: "Optional declared artifact invariants checked independently by the Result Validator.",
+		}),
+	),
 	model: Type.Optional(
 		Type.Union(
 			[
@@ -278,6 +302,11 @@ function notifyCompletionOnce(
 	}
 }
 
+function cardScopeCwd(card: ResultCard | undefined, fallback: string): string {
+	const workspace = card?.workspace;
+	return workspace?.projectCwd ?? workspace?.sourceCwd ?? workspace?.repositoryRoot ?? workspace?.cwd ?? fallback;
+}
+
 function watchBackgroundTask(
 	agentDir: string,
 	card: ResultCard,
@@ -290,7 +319,7 @@ function watchBackgroundTask(
 			const result = (await callSupervisor(agentDir, "await", {
 				taskId: card.taskId,
 				runId: card.runId,
-				cwd: card.workspace?.cwd,
+				cwd: cardScopeCwd(card, ctx?.cwd ?? process.cwd()),
 				timeoutMs,
 				internal: true,
 			})) as ResultCard;
@@ -318,7 +347,7 @@ function approvalPromptFor(card: ResultCard): { title: string; message: string }
 		`Task Run: ${card.taskId} / ${card.runId}`,
 		`Action: ${action}`,
 		`Side Effect: ${sideEffect}`,
-		`Target: ${approval.target ?? card.workspace?.cwd ?? ""}`,
+		`Target: ${approval.target ?? cardScopeCwd(card, "")}`,
 		`Summary: ${approval.summary ?? ""}`,
 	];
 	if (approval.impact) lines.push(`Impact: ${approval.impact}`);
@@ -354,7 +383,7 @@ async function resolvePendingApproval(
 		decision = false;
 	}
 	const next = (await callSupervisor(agentDir, decision ? "approve" : "reject", {
-		cwd,
+		cwd: cardScopeCwd(card, cwd),
 		taskId: card.taskId,
 		runId: card.runId,
 		requestId: approval.requestId,
@@ -388,6 +417,7 @@ export default function (pi: ExtensionAPI) {
 			'"resume" to reopen the same Pi session and Run Workspace for a suspended Task Run, and "cancel" to terminate the Executor process group into terminal cancelled.',
 			"Failed, timed-out, blocked, completed, and cancelled Task Runs cannot be resumed or retried automatically; redo with a new Task Run.",
 			"Code Task Runs use an isolated Git worktree/branch from their recorded Base State; implementer Runs produce candidate commits only, and only an independent reviewer Task Run can form a Reviewed Commit bound to exact commit identity, review scope and verification evidence.",
+			"Office author/analyst Task Runs write only in an isolated staged artifact directory; the Result Validator independently checks artifact existence, digest, parseability and declared invariants, recording limitations or blocking critical failures. Use subagent_apply promote with target Approval and Base State drift checks to deliver a Staged Artifact.",
 			"Select Provider via the provider parameter when multiple candidates exist; the selected concrete Pi tools/resources are injected for that Run only.",
 			"Tasks are scheduled with configurable defaults (4 running Executors per workspace, 8 per Supervisor, FIFO per workspace and round-robin across workspaces); suspended and awaiting-approval Runs do not occupy slots.",
 			"Delegation depth defaults to 1 and is explicitly allowed at most 2; models inherit the parent and may only narrow within Role Profile and parent budget bounds, and the actual Executor model is recorded.",
@@ -462,6 +492,9 @@ export default function (pi: ExtensionAPI) {
 				if (params.targetTaskId) payload.targetTaskId = params.targetTaskId;
 				if (params.targetRunId) payload.targetRunId = params.targetRunId;
 				if (timeoutMs !== undefined) payload.timeoutMs = timeoutMs;
+				if (params.target) payload.target = params.target;
+				if (params.resultContract) payload.resultContract = params.resultContract;
+				if (params.invariants) payload.invariants = params.invariants;
 				if (params.provider) payload.provider = params.provider;
 				if (params.bundle) payload.bundle = params.bundle;
 				if (params.capability) payload.capability = params.capability;
@@ -484,7 +517,7 @@ export default function (pi: ExtensionAPI) {
 				if (params.dependsOn) payload.dependsOn = params.dependsOn;
 				if (params.references) payload.references = params.references;
 				const extras = params as Record<string, unknown>;
-				for (const key of ["refs", "artifactRefs", "commitRefs"]) {
+				for (const key of ["refs", "artifactRefs", "commitRefs", "targetPath", "destination", "outputPath"]) {
 					if (extras[key] !== undefined) payload[key] = extras[key];
 				}
 
@@ -498,7 +531,7 @@ export default function (pi: ExtensionAPI) {
 					card = resolved.card;
 					if (resolved.approved && action === "run" && !isTerminal(card.status)) {
 						card = (await callSupervisor(agentDir, "await", {
-							cwd,
+							cwd: cardScopeCwd(card, cwd),
 							sourceSession,
 							taskId: card.taskId,
 							runId: card.runId,
@@ -507,7 +540,7 @@ export default function (pi: ExtensionAPI) {
 					}
 					if (resolved.approved && action === "await" && !isTerminal(card.status)) {
 						card = (await callSupervisor(agentDir, "await", {
-							cwd,
+							cwd: cardScopeCwd(card, cwd),
 							sourceSession,
 							taskId: card.taskId,
 							runId: card.runId,
@@ -638,10 +671,10 @@ export default function (pi: ExtensionAPI) {
 		description: [
 			"Execute controlled delivery or cleanup actions for a Delegated Task Run.",
 			"Side Effects read and isolated-write need no per-file approval; controlled-delivery and external-action require a single-use Approval Policy confirmation in an active Pi UI.",
+			'Use action "promote" to deliver a validated office Staged Artifact to its declared target after Approval Policy confirmation and Base State drift checks; target drift blocks and shows the current diff until re-confirmed, and no target is written without a single-use Approval Token.',
 			'Use action "cleanup" to remove Supervisor-owned Task Run artifacts/session after user confirmation; without an active Pi UI confirmation the Task Run remains awaiting-approval and nothing is deleted.',
 			"Approval credentials are minted and consumed inside the Supervisor and are never returned to the model or reusable after resume, retry, or parameter changes.",
 			'"integrate" applies only an exact approved Reviewed Commit to its declared Base State target branch after Approval Policy confirmation, Base State and clean-workspace checks; target drift, dirty worktrees and conflicts are blocked without automatic rebase, merge, conflict resolution or force, and the Run Workspace is preserved.',
-			'"promote" is the corresponding controlled-delivery entry point for office artifact delivery workflows.',
 		].join(" "),
 		parameters: SubagentApplyParams,
 

@@ -328,6 +328,8 @@ function makeCard({
 	sideEffect,
 	approval,
 	cleanup,
+	promotion,
+	resultContract,
 	workspace,
 	output,
 	candidateCommit,
@@ -391,6 +393,8 @@ function makeCard({
 					},
 				}
 			: {}),
+		...(promotion ? { promotion: cloneJson(promotion) } : {}),
+		...(resultContract ? { resultContract: cloneJson(resultContract) } : {}),
 		workspace,
 		artifacts: artifactList,
 		commits: commitList,
@@ -408,6 +412,9 @@ function makeCard({
 }
 
 const CODE_ROLES = new Set(["scout", "planner", "reviewer", "implementer"]);
+const OFFICE_ARTIFACT_ROLES = new Set(["author", "analyst"]);
+const OFFICE_STAGED_ISOLATION = "staged-artifact-directory";
+const OFFICE_ARTIFACT_VALIDATOR = "office-artifact-result-validator-v1";
 
 function gitCommandEnv() {
 	const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
@@ -506,6 +513,214 @@ function createGitRunWorkspace({ runtimeDir, runId, roleStrategy, startCommit, b
 		baseState,
 		...(startCommit !== baseState.commit ? { startCommit } : {}),
 	};
+}
+
+function normalizeOfficeKey(value) {
+	return String(value ?? "")
+		.trim()
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "");
+}
+
+function resolveOfficeTarget(value, cwd) {
+	if (typeof value !== "string" || !value.trim()) return undefined;
+	const raw = value.trim();
+	return path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(cwd, raw);
+}
+
+function normalizeOfficeResultContract(params, cwd) {
+	const raw =
+		params?.resultContract && typeof params.resultContract === "object" && !Array.isArray(params.resultContract)
+			? params.resultContract
+			: {};
+	const contract = { ...raw };
+	const taskText = typeof params?.task === "string" ? params.task : "";
+	const taskTargetMatch = taskText.match(
+		/\b(?:TARGET|TARGET_PATH|DESTINATION)\s*[:=]\s*(?:"([^"]+)"|'([^']+)'|(\S+))/i,
+	);
+	const taskTarget = taskTargetMatch ? taskTargetMatch[1] ?? taskTargetMatch[2] ?? taskTargetMatch[3] : undefined;
+	const targetRaw = pickNonEmptyString(
+		params?.target,
+		params?.targetPath,
+		params?.destination,
+		params?.outputPath,
+		contract.target,
+		contract.targetPath,
+		contract.destination,
+		contract.outputPath,
+		taskTarget,
+	);
+	const target = resolveOfficeTarget(targetRaw, cwd);
+	const artifactRaw = pickNonEmptyString(
+		contract.artifact,
+		contract.artifactPath,
+		contract.expectedArtifact,
+		contract.file,
+		contract.output,
+	);
+	const expectedRaw = contract.artifacts ?? contract.expectedArtifacts ?? contract.files;
+	const expectedArtifacts = Array.isArray(expectedRaw)
+		? expectedRaw
+		: expectedRaw !== undefined && expectedRaw !== null
+			? [expectedRaw]
+			: [];
+	const invariants = [];
+	if (Array.isArray(contract.invariants)) invariants.push(...contract.invariants);
+	else if (contract.invariants !== undefined && contract.invariants !== null) invariants.push(contract.invariants);
+	if (Array.isArray(params?.invariants)) invariants.push(...params.invariants);
+	const requireNoLimitations =
+		contract.requireNoLimitations === true ||
+		contract.requireExact === true ||
+		contract.allowLimitations === false ||
+		params?.requireNoLimitations === true ||
+		params?.allowLimitations === false;
+	const normalizePatterns = (value) => {
+		if (value === undefined || value === null) return [];
+		return (Array.isArray(value) ? value : [value])
+			.map((item) => (typeof item === "string" ? item.trim() : String(item ?? "").trim()))
+			.filter(Boolean);
+	};
+	const forbiddenLimitations = normalizePatterns(contract.forbiddenLimitations ?? contract.forbidLimitations);
+	const allowedLimitations = normalizePatterns(contract.allowedLimitations);
+	const declaredLimitations = normalizePatterns(contract.limitations ?? contract.knownLimitations);
+	return {
+		...contract,
+		...(target ? { target, targetPath: target } : {}),
+		...(artifactRaw ? { artifact: artifactRaw } : {}),
+		...(expectedArtifacts.length > 0 ? { expectedArtifacts } : {}),
+		invariants,
+		...(requireNoLimitations ? { requireNoLimitations: true } : {}),
+		...(forbiddenLimitations.length > 0 ? { forbiddenLimitations } : {}),
+		...(allowedLimitations.length > 0 ? { allowedLimitations } : {}),
+		...(declaredLimitations.length > 0 ? { declaredLimitations } : {}),
+	};
+}
+
+function captureTargetBaseState(target) {
+	const state = {
+		kind: "office-artifact",
+		target: target ?? null,
+		targetPath: target ?? null,
+		exists: false,
+		type: "missing",
+		digest: null,
+		sha256: null,
+		size: 0,
+		capturedAt: nowIso(),
+	};
+	if (!target) return state;
+	try {
+		const stat = fs.statSync(target);
+		state.exists = true;
+		state.type = stat.isDirectory() ? "directory" : "file";
+		state.size = stat.size;
+		if (stat.isFile()) {
+			const hex = sha256File(target);
+			state.digest = `sha256:${hex}`;
+			state.sha256 = hex;
+		}
+	} catch {
+		/* target does not exist yet */
+	}
+	return state;
+}
+
+function captureInputResourcesState(provider) {
+	const resources = [];
+	for (const resource of provider?.inputResources ?? []) {
+		if (!resource || typeof resource !== "object" || !resource.path) continue;
+		const entry = {
+			type: resource.type ?? "file",
+			...(typeof resource.label === "string" ? { label: resource.label } : {}),
+			path: resource.path,
+			exists: false,
+			digest: null,
+			size: 0,
+		};
+		try {
+			const stat = fs.statSync(resource.path);
+			entry.exists = true;
+			entry.size = stat.size;
+			if (stat.isFile()) entry.digest = `sha256:${sha256File(resource.path)}`;
+		} catch {
+			/* missing input resource is already covered by Capability Probe */
+		}
+		resources.push(entry);
+	}
+	return resources;
+}
+
+function createStagedArtifactWorkspace({ runtimeDir, runId, roleProfile, cwd, target, resultContract, provider }) {
+	const stagedDir = path.join(runtimeDir, "run", "artifacts");
+	fs.mkdirSync(stagedDir, { recursive: true, mode: 0o700 });
+	try {
+		fs.chmodSync(stagedDir, 0o700);
+	} catch {
+		/* best effort */
+	}
+	const baseState = captureTargetBaseState(target);
+	baseState.inputResources = captureInputResourcesState(provider);
+	baseState.runId = runId;
+	baseState.capturedAt = nowIso();
+
+	let seed;
+	if (target && baseState.exists && baseState.type === "file") {
+		const resolvedCwd = path.resolve(cwd);
+		const relativePath =
+			target.startsWith(`${resolvedCwd}${path.sep}`) && path.relative(resolvedCwd, target)
+				? path.relative(resolvedCwd, target).split(path.sep).join("/")
+				: path.basename(target);
+		const seedPath = path.join(stagedDir, ...relativePath.split("/"));
+		try {
+			fs.mkdirSync(path.dirname(seedPath), { recursive: true, mode: 0o700 });
+			fs.copyFileSync(target, seedPath);
+			seed = {
+				path: seedPath,
+				relativePath,
+				digest: `sha256:${sha256File(seedPath)}`,
+				size: fs.statSync(seedPath).size,
+			};
+			baseState.stagedSeed = seed;
+		} catch {
+			/* seeding is best effort; target itself is never modified */
+		}
+	}
+
+	return {
+		strategy: roleProfile?.workspaceStrategy ?? "isolated-write",
+		cwd: stagedDir,
+		isolation: OFFICE_STAGED_ISOLATION,
+		stagedArtifactDir: stagedDir,
+		target: target ?? null,
+		targetPath: target ?? null,
+		projectCwd: path.resolve(cwd),
+		...(target ? { sourceCwd: path.resolve(cwd) } : {}),
+		baseState,
+		...(resultContract && Object.keys(resultContract).length > 0 ? { resultContract } : {}),
+	};
+}
+
+function valueMatchesState(current, expected) {
+	if (Boolean(current?.exists) !== Boolean(expected?.exists)) return false;
+	if (!expected?.exists) return true;
+	if (expected.type && current?.type && expected.type !== current.type) return false;
+	return (current?.digest ?? null) === (expected?.digest ?? null);
+}
+
+function officeDiffText(currentPath, stagedPath) {
+	try {
+		const oldFile = currentPath && fs.existsSync(currentPath) ? currentPath : "/dev/null";
+		const result = spawnSync("diff", ["-u", "--label", "current-target", "--label", "staged-artifact", oldFile, stagedPath], {
+			encoding: "utf-8",
+			maxBuffer: 2 * 1024 * 1024,
+		});
+		const text = String(result.stdout ?? "").trim();
+		if (text) return text.length > 6000 ? `${text.slice(0, 6000)}\n... (diff truncated)` : text;
+	} catch {
+		/* fall back to digest comparison below */
+	}
+	return undefined;
 }
 
 function buildReviewScope(repositoryRoot, baseCommit, commitSha) {
@@ -1062,6 +1277,8 @@ function cardView(runtime, extra = {}) {
 					},
 				}
 			: {}),
+		...(card.resultContract ? { resultContract: cloneJson(card.resultContract) } : {}),
+		...(card.promotion ? { promotion: cloneJson(card.promotion) } : {}),
 		workspace: { ...(card.workspace ?? {}) },
 		result: {
 			...(card.result ?? {}),
@@ -2656,6 +2873,598 @@ function detectResultReferences({ cwd, snapshot, existing, finalText, taskId, ru
 	};
 }
 
+function parseOfficeInvariant(invariant) {
+	let spec;
+	if (typeof invariant === "string") {
+		const text = invariant.trim();
+		const colon = text.indexOf(":");
+		const head = (colon >= 0 ? text.slice(0, colon) : text).trim();
+		const value = colon >= 0 ? text.slice(colon + 1).trim() : undefined;
+		const key = normalizeOfficeKey(head);
+		if (["contains", "not-contains", "excludes", "starts-with", "ends-with", "equals", "matches", "regex", "min-bytes", "max-bytes", "sha256", "digest"].includes(key)) {
+			spec = { type: key, value };
+		} else {
+			spec = { type: key };
+		}
+	} else if (invariant && typeof invariant === "object" && !Array.isArray(invariant)) {
+		spec = { ...invariant };
+	} else {
+		spec = { type: String(invariant ?? "") };
+	}
+	const rawType = pickNonEmptyString(spec.type, spec.kind, spec.name, spec.invariant) ?? "";
+	const rawValue =
+		spec.value ?? spec.expected ?? spec.substring ?? spec.text ?? spec.min ?? spec.max ?? spec.pattern;
+	const critical =
+		spec.critical !== false &&
+		spec.required !== false &&
+		!["noncritical", "non-critical", "warning", "optional"].includes(
+			String(spec.severity ?? "").toLowerCase(),
+		);
+	return {
+		name: pickNonEmptyString(spec.name, rawType) ?? "invariant",
+		type: normalizeOfficeKey(rawType),
+		value: rawValue !== undefined && rawValue !== null ? String(rawValue) : undefined,
+		critical,
+		spec,
+	};
+}
+
+function normalizeOfficeFormat(format, stagedPath) {
+	const explicit = normalizeOfficeKey(format);
+	if (explicit) {
+		if (["json", "jsonld"].includes(explicit)) return "json";
+		if (["csv", "tsv"].includes(explicit)) return "csv";
+		if (["markdown", "md"].includes(explicit)) return "markdown";
+		if (["text", "txt", "plaintext", "plain-text"].includes(explicit)) return "text";
+		if (explicit === "pdf") return "pdf";
+		if (["docx", "doc", "word"].includes(explicit)) return "docx";
+		if (["xlsx", "xls", "spreadsheet"].includes(explicit)) return "xlsx";
+		if (["pptx", "ppt", "presentation"].includes(explicit)) return "pptx";
+		if (["html", "htm"].includes(explicit)) return "html";
+		if (["xml"].includes(explicit)) return "xml";
+		if (["yaml", "yml"].includes(explicit)) return "yaml";
+		return explicit;
+	}
+	const ext = path.extname(stagedPath ?? "").toLowerCase();
+	if (ext === ".json") return "json";
+	if (ext === ".csv" || ext === ".tsv") return "csv";
+	if (ext === ".md" || ext === ".markdown") return "markdown";
+	if (ext === ".txt" || ext === ".log") return "text";
+	if (ext === ".pdf") return "pdf";
+	if (ext === ".docx" || ext === ".doc") return "docx";
+	if (ext === ".xlsx" || ext === ".xls") return "xlsx";
+	if (ext === ".pptx" || ext === ".ppt") return "pptx";
+	if (ext === ".html" || ext === ".htm") return "html";
+	if (ext === ".xml") return "xml";
+	if (ext === ".yaml" || ext === ".yml") return "yaml";
+	return ext ? ext.replace(/^\./, "") : "unknown";
+}
+
+function evaluateOfficeParseability({ stagedPath, buffer, contract, provider }) {
+	const format = normalizeOfficeFormat(contract.format ?? contract.parseableFormat, stagedPath);
+	const text = buffer.toString("utf-8");
+	const evidence = [];
+	const limitations = [];
+	const criticalFailures = [];
+	let passed = true;
+	const requiresParseable = contract.parseable === true;
+
+	if (["json"].includes(format)) {
+		try {
+			JSON.parse(text);
+			evidence.push(`Staged Artifact parseable as JSON: ${stagedPath}`);
+		} catch (error) {
+			const detail = error instanceof Error ? error.message : String(error);
+			criticalFailures.push(`Artifact is not parseable JSON (${stagedPath}): ${detail}`);
+			passed = false;
+		}
+	} else if (format === "csv") {
+		if (!text.trim()) {
+			criticalFailures.push(`Artifact CSV is empty: ${stagedPath}`);
+			passed = false;
+		} else if (text.includes("\u0000")) {
+			criticalFailures.push(`Artifact CSV is not valid UTF-8 text: ${stagedPath}`);
+			passed = false;
+		} else if (text.split(/\r?\n/).filter((line) => line.trim()).some((line) => (line.match(/"/g)?.length ?? 0) % 2 !== 0)) {
+			criticalFailures.push(`Artifact CSV has unbalanced quotes: ${stagedPath}`);
+			passed = false;
+		} else {
+			evidence.push(`Staged Artifact parseable as CSV: ${stagedPath}`);
+		}
+	} else if (["markdown", "text", "html", "xml", "yaml"].includes(format)) {
+		if (!text.trim()) {
+			criticalFailures.push(`Staged Artifact is empty ${format}: ${stagedPath}`);
+			passed = false;
+		} else if (text.includes("\u0000")) {
+			criticalFailures.push(`Staged Artifact is not readable UTF-8 ${format}: ${stagedPath}`);
+			passed = false;
+		} else {
+			evidence.push(`Staged Artifact parseable/readable as ${format} UTF-8 text: ${stagedPath}`);
+		}
+	} else if (["pdf", "docx", "xlsx", "pptx"].includes(format)) {
+		const encrypted =
+			format === "pdf" &&
+			(buffer.includes(Buffer.from("/Encrypt")) || /encrypt/i.test(text.slice(0, 2048)));
+		if (encrypted) {
+			limitations.push(`Artifact appears to be an encrypted ${format}; content cannot be independently verified`);
+		}
+		limitations.push(
+			`Independent parseability/format fidelity for ${format} could not be verified by the local Result Validator`,
+		);
+		evidence.push(`Staged Artifact detected as ${format}; independent parseability could not be verified`);
+		if (requiresParseable) {
+			criticalFailures.push(
+				`Task requires a parseable ${format} artifact, but independent parseability could not be verified`,
+			);
+			passed = false;
+		}
+	} else {
+		if (requiresParseable) {
+			if (text.includes("\u0000")) {
+				criticalFailures.push(`Task requires a parseable artifact, but ${stagedPath} is binary/unsupported format`);
+				passed = false;
+			} else {
+				evidence.push(`Staged Artifact readable as UTF-8 text: ${stagedPath}`);
+			}
+		} else if (text.includes("\u0000")) {
+			limitations.push(`Independent parseability/format fidelity for ${format} could not be verified`);
+			evidence.push(`Staged Artifact is binary/unsupported format ${format}`);
+		} else {
+			evidence.push(`Staged Artifact readable as UTF-8 text: ${stagedPath}`);
+		}
+	}
+
+	const validation = provider?.validation;
+	const checks = [];
+	if (typeof validation === "string") checks.push(validation);
+	else if (validation && typeof validation === "object") {
+		if (typeof validation.method === "string") evidence.push(`Provider validation method: ${validation.method}`);
+		if (Array.isArray(validation.checks)) checks.push(...validation.checks);
+		else if (typeof validation.checks === "string") checks.push(validation.checks);
+		if (Array.isArray(validation.limitations)) {
+			for (const item of validation.limitations) {
+				if (typeof item === "string" && item.trim()) limitations.push(`Provider declared limitation: ${item.trim()}`);
+			}
+		}
+	}
+	for (const rawCheck of checks) {
+		if (typeof rawCheck !== "string" || !rawCheck.trim()) continue;
+		const check = rawCheck.trim();
+		const key = normalizeOfficeKey(check);
+		if (key.startsWith("limitation-") || key.startsWith("noncritical-") || /^limitation[:=]/i.test(check)) {
+			const detail = check.replace(/^(limitation|noncritical)\s*[:=-]\s*/i, "").trim();
+			limitations.push(`Provider declared limitation: ${detail || check}`);
+			continue;
+		}
+		if (["non-empty-artifact", "non-empty", "nonempty-artifact"].includes(key)) {
+			if (buffer.length === 0) {
+				criticalFailures.push(`Provider validation failed: artifact ${stagedPath} is empty`);
+				passed = false;
+			} else evidence.push(`Provider validation non-empty-artifact passed (${buffer.length} bytes)`);
+			continue;
+		}
+		if (["json-parseable", "valid-json", "parseable", "parseable-artifact"].includes(key)) {
+			if (format === "json") {
+				if (criticalFailures.some((item) => /parseable JSON/i.test(item))) passed = false;
+				else evidence.push(`Provider validation ${check} passed`);
+			} else if (criticalFailures.some((item) => /parseable could not be verified/i.test(item))) {
+				// already recorded as critical when task requires parseable;
+				// provider declaring parseable makes it critical too.
+				if (!criticalFailures.some((item) => /Provider validation/i.test(item))) {
+					criticalFailures.push(`Provider validation ${check} failed: independent parseability could not be verified`);
+					passed = false;
+				}
+			}
+		}
+	}
+	return { passed, evidence, limitations, criticalFailures, format };
+}
+
+function evaluateOfficeInvariant(parsed, context) {
+	const { text, buffer, stagedPath, format, parseability } = context;
+	const type = parsed.type;
+	const value = parsed.value;
+	let passed = false;
+	let evidence = "";
+	if (type === "non-empty" || type === "nonempty") {
+		passed = text.trim().length > 0;
+		evidence = `non-empty => ${passed}`;
+	} else if (type === "contains") {
+		passed = value !== undefined && text.includes(value);
+		evidence = `contains "${value ?? ""}" => ${passed}`;
+	} else if (type === "not-contains" || type === "excludes") {
+		passed = value !== undefined && !text.includes(value);
+		evidence = `not-contains "${value ?? ""}" => ${passed}`;
+	} else if (type === "starts-with") {
+		passed = value !== undefined && text.startsWith(value);
+		evidence = `starts-with "${value ?? ""}" => ${passed}`;
+	} else if (type === "ends-with") {
+		passed = value !== undefined && text.endsWith(value);
+		evidence = `ends-with "${value ?? ""}" => ${passed}`;
+	} else if (type === "equals" || type === "exact") {
+		passed = value !== undefined && text === value;
+		evidence = `equals "${value ?? ""}" => ${passed}`;
+	} else if (type === "matches" || type === "regex") {
+		try {
+			passed = value !== undefined && new RegExp(value, "m").test(text);
+		} catch {
+			passed = false;
+		}
+		evidence = `matches /${value ?? ""}/ => ${passed}`;
+	} else if (type === "min-bytes" || type === "min-size") {
+		const min = Number(value);
+		passed = Number.isFinite(min) && buffer.length >= min;
+		evidence = `min-bytes ${value} (actual ${buffer.length}) => ${passed}`;
+	} else if (type === "max-bytes" || type === "max-size") {
+		const max = Number(value);
+		passed = Number.isFinite(max) && buffer.length <= max;
+		evidence = `max-bytes ${value} (actual ${buffer.length}) => ${passed}`;
+	} else if (type === "sha256" || type === "digest") {
+		const actual = `sha256:${crypto.createHash("sha256").update(buffer).digest("hex")}`;
+		const expected = String(value ?? "").startsWith("sha256:") ? String(value) : `sha256:${String(value ?? "")}`;
+		passed = actual === expected;
+		evidence = `digest ${actual} => ${passed}`;
+	} else if (type === "parseable" || type === "parseable-artifact") {
+		passed = parseability.passed;
+		evidence = `parseable (${format}) => ${passed}`;
+	} else if (type === "json-parseable" || type === "valid-json") {
+		try {
+			JSON.parse(text);
+			passed = true;
+		} catch {
+			passed = false;
+		}
+		evidence = `json-parseable => ${passed}`;
+	} else if (type === "csv-parseable") {
+		passed = format === "csv" && parseability.passed;
+		evidence = `csv-parseable => ${passed}`;
+	} else {
+		passed = false;
+		evidence = `unsupported invariant type "${type || parsed.name}" could not be verified`;
+	}
+	return { passed, evidence: `${parsed.name}: ${evidence}` };
+}
+
+function extractOfficeDeclaredLimitations({ provider, contract, finalText }) {
+	const limitations = [];
+	const add = (value) => {
+		if (typeof value === "string" && value.trim()) pushUnique(limitations, value.trim());
+	};
+	for (const item of provider?.limitations ?? []) add(String(item));
+	for (const item of contract.declaredLimitations ?? []) add(`Declared limitation: ${item}`);
+	for (const item of contract.limitations ?? []) add(String(item));
+	if (provider?.validation && typeof provider.validation === "object" && Array.isArray(provider.validation.limitations)) {
+		for (const item of provider.validation.limitations) add(`Provider declared limitation: ${item}`);
+	}
+	const checks = provider?.validation?.checks;
+	if (Array.isArray(checks) || typeof checks === "string") {
+		for (const check of Array.isArray(checks) ? checks : [checks]) {
+			if (typeof check !== "string") continue;
+			if (/^(?:limitation|noncritical)\s*[:=-]/i.test(check.trim())) {
+				add(`Provider declared limitation: ${check.trim().replace(/^(?:limitation|noncritical)\s*[:=-]\s*/i, "")}`);
+			}
+		}
+	}
+	for (const constraint of provider?.qualityConstraints ?? []) {
+		if (typeof constraint !== "string") continue;
+		const trimmed = constraint.trim();
+		if (
+			/^(?:limitation|noncritical)\s*[:=-]/i.test(trimmed) ||
+			/(?:scann|encrypt|ocr|fidelity|unverif|limitation)/i.test(trimmed)
+		) {
+			add(`Provider declared limitation: ${trimmed.replace(/^(?:limitation|noncritical)\s*[:=-]\s*/i, "")}`);
+		}
+	}
+	if (Array.isArray(checks) || typeof checks === "string") {
+		for (const check of Array.isArray(checks) ? checks : [checks]) {
+			if (typeof check !== "string") continue;
+			const trimmed = check.trim();
+			if (/(?:scann|encrypt|ocr|fidelity|unverif)/i.test(trimmed) && !/^(?:limitation|noncritical)\s*[:=-]/i.test(trimmed)) {
+				add(`Provider declared limitation: ${trimmed}`);
+			}
+		}
+	}
+	for (const object of parseStructuredResultReferences(finalText)) {
+		const nested = object.result && typeof object.result === "object" ? object.result : object;
+		const list = object.limitations ?? nested.limitations;
+		if (Array.isArray(list)) {
+			for (const item of list) add(`Child-reported limitation: ${String(item)}`);
+		} else if (typeof list === "string" && list.trim()) {
+			add(`Child-reported limitation: ${list.trim()}`);
+		}
+	}
+	const linePattern = /^\s*(?:LIMITATION|LIMITATIONS)\s*:\s*(.+)$/gim;
+	let match;
+	while ((match = linePattern.exec(finalText ?? "")) !== null) {
+		add(`Child-reported limitation: ${match[1].trim()}`);
+	}
+	return limitations;
+}
+
+function officeLimitationMatches(limitation, pattern) {
+	if (typeof pattern !== "string" || !pattern.trim()) return false;
+	const lowered = limitation.toLowerCase();
+	const candidate = pattern.trim().toLowerCase();
+	if (lowered.includes(candidate)) return true;
+	try {
+		return new RegExp(pattern.trim(), "i").test(limitation);
+	} catch {
+		return false;
+	}
+}
+
+function checkOfficeLimitationRequirements(limitations, contract) {
+	const failures = [];
+	if (limitations.length === 0) return failures;
+	if (contract.requireNoLimitations) {
+		failures.push(`Limitations violate task requirement (no limitations allowed): ${limitations.join("; ")}`);
+	}
+	for (const pattern of contract.forbiddenLimitations ?? []) {
+		for (const limitation of limitations) {
+			if (officeLimitationMatches(limitation, pattern)) {
+				failures.push(`Limitation violates task requirement (forbidden ${pattern}): ${limitation}`);
+			}
+		}
+	}
+	for (const limitation of limitations) {
+		if (
+			Array.isArray(contract.allowedLimitations) &&
+			contract.allowedLimitations.length > 0 &&
+			!contract.allowedLimitations.some((pattern) => officeLimitationMatches(limitation, pattern))
+		) {
+			failures.push(`Limitation violates task requirement (not allowed): ${limitation}`);
+		}
+	}
+	return [...new Set(failures)];
+}
+
+function findOfficeArtifactCandidate({ workspace, contract }) {
+	const root = path.resolve(workspace.cwd);
+	const resolveCandidate = (raw) => {
+		if (typeof raw !== "string" || !raw.trim()) return undefined;
+		const value = raw.trim();
+		const resolved = path.isAbsolute(value) ? path.normalize(value) : path.resolve(root, value);
+		if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) return undefined;
+		return resolved;
+	};
+	const candidates = [];
+	const add = (raw, label) => {
+		if (!raw) return;
+		if (typeof raw === "object") {
+			add(raw.path ?? raw.file ?? raw.relativePath ?? raw.name, label);
+			return;
+		}
+		const resolved = resolveCandidate(raw);
+		if (resolved && !candidates.some((item) => item.path === resolved)) {
+			candidates.push({ path: resolved, declared: label });
+		}
+	};
+	add(contract.artifact, "declared artifact");
+	for (const item of contract.expectedArtifacts ?? []) add(item, "declared artifacts");
+	const target = workspace.target ?? contract.target;
+	if (target && workspace.projectCwd) {
+		const projectCwd = path.resolve(workspace.projectCwd);
+		if (target.startsWith(`${projectCwd}${path.sep}`)) {
+			add(path.relative(projectCwd, target), "target relative path");
+		}
+	}
+	if (target) add(path.basename(target), "target basename");
+	const candidatesWithFiles = candidates.map((item) => {
+		let exists = false;
+		let isFile = false;
+		try {
+			const stat = fs.statSync(item.path);
+			exists = true;
+			isFile = stat.isFile();
+		} catch {
+			/* missing */
+		}
+		return { ...item, exists, isFile, relativePath: path.relative(root, item.path).split(path.sep).join("/") };
+	});
+	const declared = candidatesWithFiles.find((item) => item.declared !== "target basename" && item.declared !== "target relative path");
+	if (declared) return declared;
+	const targetMatched = candidatesWithFiles.find((item) => item.exists);
+	if (targetMatched) return targetMatched;
+	return candidatesWithFiles[0];
+}
+
+function evaluateOfficeArtifactCompletion({
+	runtime,
+	existing,
+	workspace,
+	input,
+	finalText,
+	artifacts,
+	evidence,
+	limitations,
+}) {
+	const contract = normalizeOfficeResultContract(input ?? {}, input?.cwd ?? workspace?.projectCwd ?? process.cwd());
+	const active =
+		Boolean(contract.target) ||
+		Boolean(contract.artifact) ||
+		(contract.expectedArtifacts?.length ?? 0) > 0 ||
+		(contract.invariants?.length ?? 0) > 0 ||
+		contract.format !== undefined ||
+		contract.parseable !== undefined ||
+		contract.requireNoLimitations === true ||
+		(contract.forbiddenLimitations?.length ?? 0) > 0 ||
+		(contract.allowedLimitations?.length ?? 0) > 0 ||
+		(contract.declaredLimitations?.length ?? 0) > 0;
+	if (!active) {
+		return {
+			active: false,
+			criticalFailures: [],
+			resultContract: undefined,
+			artifact: undefined,
+		};
+	}
+	const provider = existing.providerDescriptor ?? input?.selection?.providerView ?? input?.selection?.provider;
+	const root = path.resolve(workspace?.cwd ?? input?.runCwd ?? input?.cwd ?? process.cwd());
+	const baseState = workspace?.baseState ?? input?.officeBaseState ?? {};
+	const target = workspace?.target ?? contract.target ?? input?.officeTarget ?? null;
+	const criticalFailures = [];
+	const officeLimitations = [];
+	const validationEvidence = [];
+	const candidate = findOfficeArtifactCandidate({ workspace: { ...workspace, cwd: root }, contract });
+	let artifact;
+	let stagedPath;
+	let artifactDigest;
+	let artifactSize = 0;
+	let parseability = { passed: true, evidence: [], limitations: [], criticalFailures: [], format: "unknown" };
+
+	if (target || baseState?.kind === "office-artifact") {
+		validationEvidence.push(
+			`Target Base State recorded before Task Run: target=${target ?? "(none)"} exists=${Boolean(baseState?.exists)} digest=${baseState?.digest ?? "(none)"}`,
+		);
+	}
+	if (Array.isArray(baseState?.inputResources) && baseState.inputResources.length > 0) {
+		for (const resource of baseState.inputResources) {
+			validationEvidence.push(
+				`Input source Base State: ${resource.path} exists=${Boolean(resource.exists)} digest=${resource.digest ?? "(none)"}`,
+			);
+		}
+	}
+
+	if (!candidate || !candidate.exists) {
+		const missingPath = candidate?.relativePath ?? contract.artifact ?? (target ? path.basename(target) : "(undeclared)");
+		const message = `Staged Artifact missing for Result Contract: ${missingPath}`;
+		criticalFailures.push(message);
+		validationEvidence.push(`Result Validator: ${message}`);
+	} else if (!candidate.isFile) {
+		const message = `Staged Artifact is not a readable file: ${candidate.relativePath}`;
+		criticalFailures.push(message);
+		validationEvidence.push(`Result Validator: ${message}`);
+	} else {
+		stagedPath = candidate.path;
+		const buffer = fs.readFileSync(stagedPath);
+		artifactSize = buffer.length;
+		artifactDigest = `sha256:${crypto.createHash("sha256").update(buffer).digest("hex")}`;
+		validationEvidence.push(`Result Validator: Staged Artifact exists at ${stagedPath}`);
+		validationEvidence.push(`Result Validator: Staged Artifact digest ${artifactDigest} (${artifactSize} bytes)`);
+
+		const seed = baseState?.stagedSeed;
+		if (seed && path.resolve(seed.path) === path.resolve(stagedPath) && seed.digest === artifactDigest) {
+			const message = `Staged Artifact was not created or modified from Base State: ${candidate.relativePath}`;
+			criticalFailures.push(message);
+			validationEvidence.push(`Result Validator: ${message}`);
+		}
+
+		const declaredDigest = pickNonEmptyString(contract.digest, contract.sha256);
+		if (declaredDigest) {
+			const expected = declaredDigest.startsWith("sha256:") ? declaredDigest : `sha256:${declaredDigest}`;
+			if (expected !== artifactDigest) {
+				const message = `Staged Artifact digest mismatch: expected ${expected}, actual ${artifactDigest}`;
+				criticalFailures.push(message);
+				validationEvidence.push(`Result Validator: ${message}`);
+			}
+		}
+
+		parseability = evaluateOfficeParseability({ stagedPath, buffer, contract, provider });
+		validationEvidence.push(...parseability.evidence);
+		for (const limitation of parseability.limitations) pushUnique(officeLimitations, limitation);
+		for (const failure of parseability.criticalFailures) {
+			pushUnique(criticalFailures, failure);
+			validationEvidence.push(`Result Validator critical failure: ${failure}`);
+		}
+
+		const parsedInvariants = (contract.invariants ?? []).map((item) => parseOfficeInvariant(item));
+		for (const invariant of parsedInvariants) {
+			const result = evaluateOfficeInvariant(invariant, {
+				text: buffer.toString("utf-8"),
+				buffer,
+				stagedPath,
+				format: parseability.format,
+				parseability,
+			});
+			validationEvidence.push(`Invariant ${result.evidence}`);
+			if (!result.passed) {
+				if (invariant.critical) {
+					const message = `Declared invariant failed: ${invariant.name} (${result.evidence})`;
+					pushUnique(criticalFailures, message);
+					validationEvidence.push(`Result Validator critical failure: ${message}`);
+				} else {
+					pushUnique(
+						officeLimitations,
+						`Non-critical invariant not satisfied: ${invariant.name} (${result.evidence})`,
+					);
+				}
+			}
+		}
+
+		for (const limitation of extractOfficeDeclaredLimitations({ provider, contract, finalText })) {
+			pushUnique(officeLimitations, limitation);
+		}
+
+		const relativePath = path.relative(root, stagedPath).split(path.sep).join("/");
+		const ref = `artifact:${existing.taskId}:${relativePath}`;
+		artifact = {
+			ref,
+			id: ref,
+			type: "artifact",
+			path: stagedPath,
+			relativePath,
+			digest: artifactDigest,
+			size: artifactSize,
+			staged: true,
+			target,
+			taskId: existing.taskId,
+			runId: existing.runId,
+			validator: OFFICE_ARTIFACT_VALIDATOR,
+		};
+		const existingArtifactIndex = artifacts.findIndex(
+			(item) => (item.path && path.resolve(item.path) === path.resolve(stagedPath)) || item.ref === ref,
+		);
+		if (existingArtifactIndex >= 0) artifacts[existingArtifactIndex] = { ...artifacts[existingArtifactIndex], ...artifact };
+		else artifacts.push(artifact);
+	}
+
+	for (const limitation of officeLimitations) pushUnique(limitations, limitation);
+	const requirementFailures = checkOfficeLimitationRequirements(limitations, contract);
+	if (requirementFailures.length > 0) {
+		for (const failure of requirementFailures) {
+			pushUnique(criticalFailures, failure);
+			validationEvidence.push(`Result Validator critical failure: ${failure}`);
+		}
+	}
+	const validationPassed = criticalFailures.length === 0 && Boolean(artifact);
+	const resultContract = {
+		target: target ?? null,
+		targetPath: target ?? null,
+		format: parseability.format,
+		baseState,
+		inputState: {
+			target: { exists: Boolean(baseState?.exists), digest: baseState?.digest ?? null, size: baseState?.size ?? 0 },
+			resources: baseState?.inputResources ?? [],
+		},
+		artifact: artifact ?? null,
+		artifacts: artifact ? [artifact] : [],
+		operations: [
+			{
+				type: "stage",
+				role: existing.role,
+				provider: existing.provider,
+				artifact: artifact ? { path: artifact.path, relativePath: artifact.relativePath, digest: artifact.digest, size: artifact.size } : null,
+				stagedAt: baseState?.capturedAt ?? existing.createdAt,
+			},
+			{
+				type: "validate",
+				validator: OFFICE_ARTIFACT_VALIDATOR,
+				passed: validationPassed,
+				criticalFailures: [...criticalFailures],
+			},
+		],
+		validation: {
+			validator: OFFICE_ARTIFACT_VALIDATOR,
+			passed: validationPassed,
+			evidence: [...validationEvidence],
+		},
+		limitations: [...limitations],
+		status: criticalFailures.length > 0 ? "blocked" : limitations.length > 0 ? "complete-with-limitations" : "completed",
+	};
+	evidence.push(...validationEvidence);
+	return { active: true, criticalFailures, resultContract, artifact, validationPassed };
+}
+
 function finalizeBlocked(runtime, reason, options = {}) {
 	const existing = runtime.record.card;
 	const timestamp = nowIso();
@@ -2945,11 +3754,25 @@ function finalizeNormal(runtime, exec, input, outcome) {
 		evidence.push(`Commit references recorded: ${commits.map((item) => item.ref).join(", ")}`);
 	}
 
+	const officeEvaluation = evaluateOfficeArtifactCompletion({
+		runtime,
+		existing,
+		workspace,
+		input,
+		finalText,
+		artifacts,
+		evidence,
+		limitations,
+	});
+
 	let validationPassed =
 		!failureReason &&
 		!budgetFailure &&
 		Boolean(finalText.trim()) &&
 		Boolean(sessionFile && fs.existsSync(sessionFile) && fs.statSync(sessionFile).size > 0);
+	if (officeEvaluation.active && officeEvaluation.criticalFailures.length > 0) {
+		validationPassed = false;
+	}
 
 	let candidateCommit = existing.result?.candidateCommit ?? existing.candidateCommit;
 	if (validationPassed && existing.role === "implementer" && workspace.isolation === "git-worktree") {
@@ -2986,7 +3809,18 @@ function finalizeNormal(runtime, exec, input, outcome) {
 	let reason = failureReason ?? budgetFailure;
 	if (status === "completed" && !validationPassed) {
 		status = "blocked";
-		reason = `Result Validator rejected the Task Run: ${limitations.join("; ") || "missing evidence"}`;
+		reason =
+				officeEvaluation.active && officeEvaluation.criticalFailures.length > 0
+					? `Result Validator rejected the Task Run: ${officeEvaluation.criticalFailures.join("; ")}`
+					: `Result Validator rejected the Task Run: ${limitations.join("; ") || "missing evidence"}`;
+	}
+	if (
+		status === "completed" &&
+		validationPassed &&
+		officeEvaluation.active &&
+		(officeEvaluation.resultContract?.limitations?.length ?? 0) > 0
+	) {
+		status = "complete-with-limitations";
 	}
 	let nextActions =
 		status === "completed"
@@ -2996,6 +3830,19 @@ function finalizeNormal(runtime, exec, input, outcome) {
 						? "Resolve the blocked reason before retrying"
 						: "Inspect the run evidence; retry creates a new Task Run",
 				];
+	if (officeEvaluation.active) {
+		if (status === "completed") {
+			nextActions = [
+				"Use subagent_apply promote with active Pi UI approval to deliver the Staged Artifact to its declared target",
+			];
+		} else if (status === "complete-with-limitations") {
+			nextActions = [
+				"Review the documented limitations, then use subagent_apply promote with active Pi UI approval to deliver the Staged Artifact",
+			];
+		} else if (status === "blocked") {
+			nextActions = ["Resolve the Result Validator critical failure and start a new Task Run"];
+		}
+	}
 	let review;
 	let reviewedCommit;
 	if (status === "completed" && validationPassed && input?.reviewContext) {
@@ -3031,13 +3878,15 @@ function finalizeNormal(runtime, exec, input, outcome) {
 		sideEffect: existing.sideEffect,
 		approval: existing.approval,
 		cleanup: existing.cleanup,
+		promotion: existing.promotion,
+		resultContract: officeEvaluation.resultContract ?? existing.resultContract,
 		workspace,
 		output: finalText,
 		candidateCommit,
 		reviewedCommit,
 		review,
 		validation: {
-			validator: "minimal-read-only-v1",
+			validator: officeEvaluation.active ? OFFICE_ARTIFACT_VALIDATOR : "minimal-read-only-v1",
 			passed: validationPassed,
 			evidence,
 		},
@@ -4444,6 +5293,11 @@ function createTaskRun(params, action) {
 	const taskId = `task-${crypto.randomUUID()}`;
 	const runId = `run-${crypto.randomUUID()}`;
 	const baseWorkspace = { strategy: roleProfile?.workspaceStrategy ?? "read-only", cwd };
+	const isOfficeArtifactRole = OFFICE_ARTIFACT_ROLES.has(roleName);
+	const officeResultContract = isOfficeArtifactRole
+		? normalizeOfficeResultContract(params, cwd)
+		: undefined;
+	const officeTarget = officeResultContract?.target;
 
 	let selectedModel = parentModelRef;
 	let delegationDepth = 1;
@@ -4694,6 +5548,27 @@ function createTaskRun(params, action) {
 				});
 			}
 		}
+	} else if (isOfficeArtifactRole) {
+		try {
+			workspace = createStagedArtifactWorkspace({
+				runtimeDir: taskDir(scope, taskId),
+				runId,
+				roleProfile,
+				cwd,
+				target: officeTarget,
+				resultContract: officeResultContract,
+				provider: selection.provider,
+			});
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			return registerBlocked({
+				reason: `Staged artifact directory creation failed: ${reason}`,
+				nextActions: ["Verify Supervisor-owned Run Workspace storage is writable"],
+				validator: OFFICE_ARTIFACT_VALIDATOR,
+				evidence: [reason],
+				limitations: ["Task Run was blocked before Executor start"],
+			});
+		}
 	}
 
 	const reviewContext = reviewPreflight?.ok
@@ -4732,6 +5607,13 @@ function createTaskRun(params, action) {
 		model: selectedModel,
 		parentModel: parentModelRef,
 		...dependencyFields,
+		...(isOfficeArtifactRole
+			? {
+					officeTarget: workspace.target ?? officeTarget ?? null,
+					officeResultContract: officeResultContract ?? {},
+					officeBaseState: workspace.baseState,
+				}
+			: {}),
 		...(reviewContext ? { reviewContext } : {}),
 		selection: {
 			provider,
@@ -4956,6 +5838,439 @@ function createTaskRun(params, action) {
 	const prompt = reviewContext ? buildReviewPrompt(taskPrompt, reviewContext) : taskPrompt;
 	enqueueRun(runtime, selectionInput, prompt);
 	return runtime;
+}
+
+function persistPromotionBlock(runtime, { reason, evidence = [], drift, target, artifact, baseState, resultStatus, currentTargetState, sourceSession }) {
+	const existing = runtime.record.card ?? {};
+	const validationEvidence = [...(existing.validation?.evidence ?? [])];
+	for (const line of evidence) pushUnique(validationEvidence, line);
+	pushUnique(validationEvidence, `Promotion blocked: ${reason}`);
+	const prior = existing.promotion ?? {};
+	const promotion = {
+		status: "blocked",
+		action: "promote",
+		target: target ?? drift?.target ?? prior.target ?? null,
+		...(artifact ? { stagedArtifact: cloneJson(artifact) } : prior.stagedArtifact ? { stagedArtifact: cloneJson(prior.stagedArtifact) } : {}),
+		...(baseState ? { baseState: cloneJson(baseState) } : prior.baseState ? { baseState: cloneJson(prior.baseState) } : {}),
+		...(currentTargetState ? { currentTargetState: cloneJson(currentTargetState) } : {}),
+		...(drift?.diff ? { diff: drift.diff } : {}),
+		reason,
+		resultStatus: resultStatus ?? prior.resultStatus ?? (existing.status === "blocked" ? prior.resultStatus : existing.status) ?? "completed",
+		resultValidationPassed: true,
+		originalValidation: cloneJson(prior.originalValidation ?? existing.validation ?? {}),
+		blockedAt: nowIso(),
+	};
+	runtime.record.card = {
+		...existing,
+		status: "blocked",
+		sideEffect: "controlled-delivery",
+		approval: existing.approval,
+		promotion,
+		validation: {
+			...(existing.validation ?? {}),
+			passed: false,
+			evidence: validationEvidence,
+		},
+		reason,
+		updatedAt: nowIso(),
+	};
+	persistRecord(runtime);
+	auditAction(runtime, "promotion:blocked", normalizeSession(sourceSession ?? runtime.record.lastPromotionSourceSession ?? "supervisor"));
+	notifyWaiters(runtime);
+	return cardView(runtime);
+}
+
+function verifyStagedArtifactForPromotion(runtime) {
+	const card = runtime.record.card ?? {};
+	const input = runtime.record.input ?? {};
+	const contract = card.resultContract ?? (input.officeResultContract ? normalizeOfficeResultContract(input, input.cwd) : undefined);
+	const workspace = card.workspace ?? {};
+	const artifact = contract?.artifact ?? workspace.resultContract?.artifact ?? null;
+	const target = workspace.target ?? contract?.target ?? input.officeTarget ?? null;
+	const baseState = workspace.baseState ?? input.officeBaseState ?? null;
+	if (!OFFICE_ARTIFACT_ROLES.has(card.role) && workspace.isolation !== OFFICE_STAGED_ISOLATION) {
+		return {
+			ok: false,
+			reason: `Promotion only applies to office author/analyst Staged Artifacts; Task Run role is ${card.role}`,
+			nextActions: ["Use subagent_apply integrate for reviewed code delivery"],
+		};
+	}
+	const lastPromotionApproval = [...(runtime.record.approvals ?? [])]
+		.reverse()
+		.find((approval) => approval.action === "promote");
+	const resultStatus =
+		card.promotion?.resultStatus ??
+		(card.status === "awaiting-approval"
+			? lastPromotionApproval?.previousStatus ?? runtime.record.previousStatus ?? "completed"
+			: card.status);
+	if (!["completed", "complete-with-limitations"].includes(resultStatus)) {
+		return {
+			ok: false,
+			reason: `Cannot promote ${card.status} Task Run; only validated completed or complete-with-limitations Staged Artifacts can be promoted`,
+			nextActions: ["Resolve the Task Run result or create a new Task Run"],
+		};
+	}
+	const resultValidationPassed =
+		(card.status !== "blocked" && card.validation?.passed === true) ||
+		(Boolean(card.promotion?.resultValidationPassed) && card.status === "blocked" && Boolean(card.promotion?.diff));
+	if (!resultValidationPassed) {
+		return {
+			ok: false,
+			reason: "Result Validator did not pass for this Task Run; promotion is blocked",
+			nextActions: ["Inspect the Result Validator evidence and create a new Task Run"],
+		};
+	}
+	if (!artifact || typeof artifact.path !== "string") {
+		return {
+			ok: false,
+			reason: "No validated Staged Artifact is recorded in the Result Contract; promotion is blocked",
+			nextActions: ["Run an office author/analyst Task Run with a declared target and Result Contract"],
+		};
+	}
+	if (!target) {
+		return {
+			ok: false,
+			reason: "No declared target is recorded for Promotion; promotion is blocked",
+			nextActions: ["Declare target on the office Task Run so Base State can be recorded"],
+		};
+	}
+	if (!baseState || baseState.kind !== "office-artifact") {
+		return {
+			ok: false,
+			reason: "No target Base State is recorded for Promotion; promotion is blocked",
+			nextActions: ["Create a new Task Run that records the target Base State before work begins"],
+		};
+	}
+	if (!fs.existsSync(artifact.path) || !fs.statSync(artifact.path).isFile()) {
+		return {
+			ok: false,
+			reason: `Staged Artifact is missing or no longer readable: ${artifact.path}`,
+			nextActions: ["Inspect the Run Workspace; create a new Task Run if the Staged Artifact was removed"],
+		};
+	}
+	const actualDigest = `sha256:${sha256File(artifact.path)}`;
+	const actualSize = fs.statSync(artifact.path).size;
+	if (actualDigest !== artifact.digest) {
+		return {
+			ok: false,
+			reason: `Staged Artifact digest changed after Result Validator passed: expected ${artifact.digest}, actual ${actualDigest}`,
+			nextActions: ["Do not trust changed staging output; create a new Task Run and validate again"],
+		};
+	}
+	return {
+		ok: true,
+		artifact: { ...artifact, path: artifact.path, digest: actualDigest, size: actualSize },
+		target,
+		baseState,
+		resultStatus,
+		contract,
+	};
+}
+
+function requestPromotionApproval(runtime, {
+	artifact,
+	target,
+	baseState,
+	currentTargetState,
+	drift,
+	diff,
+	resultStatus,
+	baseStateMatches,
+	sourceSession,
+}) {
+	const previousStatus = resultStatus ?? runtime.record.card.promotion?.resultStatus ?? runtime.record.card.status;
+	const summaryParts = [
+		`Promote Staged Artifact ${artifact.relativePath} (${artifact.digest}, ${artifact.size} bytes) to ${target}`,
+		`Base State ${baseState?.exists ? baseState.digest : "absent"}`,
+	];
+	if (drift) {
+		summaryParts.push(
+			`Target drift detected: current target is ${currentTargetState.exists ? currentTargetState.digest : "absent"}; overwrite re-confirmation required after drift block`,
+		);
+	}
+	const parameters = {
+		action: "promote",
+		taskId: runtime.taskId,
+		runId: runtime.record.card.runId,
+		target,
+		stagedPath: artifact.path,
+		stagedDigest: artifact.digest,
+		stagedSize: artifact.size,
+		baseStateDigest: baseState?.digest ?? null,
+		baseStateExists: Boolean(baseState?.exists),
+		expectedTargetState: {
+			exists: Boolean(currentTargetState.exists),
+			digest: currentTargetState.digest ?? null,
+			size: currentTargetState.size ?? 0,
+		},
+		baseStateMatches: Boolean(baseStateMatches),
+		overwriteDrift: Boolean(drift),
+		...(diff ? { driftDiff: diff } : {}),
+	};
+	createApprovalRequest(runtime, {
+		action: "promote",
+		sideEffect: "controlled-delivery",
+		target,
+		summary: summaryParts.join("; "),
+		impact: `Writes/replaces target ${target} with the validated Staged Artifact ${artifact.digest}; target Base State is ${baseState?.exists ? baseState.digest : "absent"}${drift ? "; drift override is explicitly re-confirmed in this approval" : ""}. Staged Artifact and Run Workspace are retained.${diff ? `\nCurrent target diff:\n${diff}` : ""}`,
+		parameters,
+		sourceSession,
+		previousStatus,
+	});
+	return cardView(runtime);
+}
+
+function handlePromote(runtime, params, sourceSession) {
+	let card = runtime.record.card;
+	const input = runtime.record.input ?? {};
+	const pendingPromote = [...(runtime.record.approvals ?? [])]
+		.reverse()
+		.find((approval) => approval.action === "promote" && approval.status === "pending");
+	if (pendingPromote && card.status === "awaiting-approval") {
+		expireApproval(pendingPromote);
+		if (pendingPromote.status === "pending") return cardView(runtime);
+	}
+	if (card.status === "awaiting-approval") {
+		const awaitingOther = [...(runtime.record.approvals ?? [])]
+			.reverse()
+			.find((approval) => approval.action !== "promote" && approval.status === "pending");
+		if (awaitingOther) {
+			return cardView(runtime, {
+				reason: `Cannot promote while ${awaitingOther.action} approval is pending; resolve it first`,
+			});
+		}
+	}
+
+	const preflight = verifyStagedArtifactForPromotion(runtime);
+	if (!preflight.ok) {
+		const blocked = persistPromotionBlock(runtime, {
+			reason: preflight.reason,
+			evidence: preflight.evidence,
+			target: runtime.record.card.workspace?.target,
+			baseState: runtime.record.card.workspace?.baseState,
+			resultStatus: runtime.record.card.status === "blocked" ? runtime.record.card.promotion?.resultStatus : runtime.record.card.status,
+			sourceSession,
+		});
+		return cardView(runtime, {
+			status: preflight.reason.includes("Result Validator") ? "blocked" : blocked.status,
+			reason: preflight.reason,
+			nextActions: preflight.nextActions ?? blocked.nextActions,
+		});
+	}
+	const { artifact, target, baseState, resultStatus } = preflight;
+	if (typeof params.target === "string" && params.target.trim()) {
+		const requested = resolveOfficeTarget(params.target, input.cwd ?? runtime.record.card.workspace?.projectCwd ?? process.cwd());
+		if (requested && requested !== target) {
+			return persistPromotionBlock(runtime, {
+				reason: `Promotion target ${requested} does not match the declared target ${target}`,
+				evidence: [`Declared target is part of the Result Contract; refusing to write a different target`],
+				target,
+				artifact,
+				baseState,
+				resultStatus,
+				sourceSession,
+			});
+		}
+	}
+
+	const currentTargetState = captureTargetBaseState(target);
+	const baseStateMatches = valueMatchesState(currentTargetState, baseState);
+	if (!baseStateMatches) {
+		const prior = runtime.record.card.promotion;
+		const priorDrift = prior?.status === "blocked" && prior?.diff !== undefined ? prior : undefined;
+		const priorResultStatus = prior?.resultStatus ?? resultStatus;
+		const alreadyReconfirmed = Boolean(
+			priorDrift &&
+				priorDrift.currentTargetState &&
+				valueMatchesState(currentTargetState, priorDrift.currentTargetState),
+		);
+		if (!alreadyReconfirmed) {
+			const diff = officeDiffText(target, artifact.path);
+			const reason = `Target drift detected for ${target}: Base State ${baseState?.exists ? baseState.digest : "absent"} no longer matches current target ${currentTargetState.exists ? currentTargetState.digest : "absent"}; promotion blocked until overwrite is re-confirmed`;
+			const evidence = [
+				`Promotion Base State check failed: base=${baseState?.exists ? baseState.digest : "absent"}, current=${currentTargetState.exists ? currentTargetState.digest : "absent"}`,
+				...(diff ? [`Current target diff:\n${diff}`] : []),
+			];
+			const blocked = persistPromotionBlock(runtime, {
+				reason,
+				evidence,
+				drift: { target, baseState, currentTargetState, diff },
+				target,
+				artifact,
+				baseState,
+				resultStatus: priorResultStatus,
+				currentTargetState,
+				sourceSession,
+			});
+			return blocked;
+		}
+		const diff = priorDrift.diff ?? officeDiffText(target, artifact.path);
+		const result = requestPromotionApproval(runtime, {
+			artifact,
+			target,
+			baseState,
+			currentTargetState,
+			drift: true,
+			diff,
+			resultStatus: priorResultStatus,
+			baseStateMatches: false,
+			sourceSession,
+		});
+		return result;
+	}
+	return requestPromotionApproval(runtime, {
+		artifact,
+		target,
+		baseState,
+		currentTargetState,
+		drift: false,
+		diff: undefined,
+		resultStatus,
+		baseStateMatches: true,
+		sourceSession,
+	});
+}
+
+function executePromotion(runtime, approval, sourceSession) {
+	const existing = runtime.record.card ?? {};
+	const parameters = approval.parameters ?? {};
+	const priorStatus = approval.previousStatus ?? existing.promotion?.resultStatus ?? "completed";
+	const priorOriginalValidation = existing.promotion?.originalValidation ?? existing.validation ?? {};
+	const artifact = existing.resultContract?.artifact ?? existing.promotion?.stagedArtifact;
+	const target = parameters.target;
+	const expectedState = parameters.expectedTargetState;
+	const fail = (reason, evidence = [], currentTargetState) => {
+		const promotion = {
+			...((existing.promotion && typeof existing.promotion === "object") ? existing.promotion : {}),
+			status: "blocked",
+			action: "promote",
+			target,
+			stagedArtifact: artifact ? cloneJson(artifact) : null,
+			baseState: cloneJson(existing.workspace?.baseState ?? {}),
+			...(currentTargetState ? { currentTargetState: cloneJson(currentTargetState) } : {}),
+			reason,
+			resultStatus: priorStatus,
+			resultValidationPassed: true,
+			originalValidation: cloneJson(priorOriginalValidation),
+			blockedAt: nowIso(),
+		};
+		const evidenceList = [...(priorOriginalValidation.evidence ?? []), ...evidence, `Promotion blocked: ${reason}`];
+		runtime.record.card = {
+			...existing,
+			status: "blocked",
+			approval: publicApprovalView(approval),
+			promotion,
+			validation: { ...priorOriginalValidation, passed: false, evidence: [...new Set(evidenceList)] },
+			reason,
+			updatedAt: nowIso(),
+		};
+		persistRecord(runtime);
+		auditAction(runtime, "promotion:blocked", sourceSession);
+		notifyWaiters(runtime);
+		return cardView(runtime);
+	};
+	if (!artifact || !artifact.path || !fs.existsSync(artifact.path) || !fs.statSync(artifact.path).isFile()) {
+		return fail(`Staged Artifact is missing before Promotion: ${artifact?.path ?? "(none)"}`);
+	}
+	const actualStagedDigest = `sha256:${sha256File(artifact.path)}`;
+	if (actualStagedDigest !== parameters.stagedDigest || actualStagedDigest !== artifact.digest) {
+		return fail(
+			`Staged Artifact digest changed before Promotion: approved ${parameters.stagedDigest}, actual ${actualStagedDigest}`,
+		);
+	}
+	const currentTargetState = captureTargetBaseState(target);
+	if (!valueMatchesState(currentTargetState, expectedState)) {
+		const diff = officeDiffText(target, artifact.path);
+		return fail(
+			`Target drift detected before Promotion write: expected ${expectedState?.exists ? expectedState.digest : "absent"}, current ${currentTargetState.exists ? currentTargetState.digest : "absent"}; expectedTargetState no longer matches`,
+			[
+				`Promotion approval was bound to target state ${expectedState?.exists ? expectedState.digest : "absent"}; current target is ${currentTargetState.exists ? currentTargetState.digest : "absent"}`,
+				...(diff ? [`Current target diff:\n${diff}`] : []),
+			],
+			currentTargetState,
+		);
+	}
+	let tempPath;
+	try {
+		fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+		tempPath = path.join(
+			path.dirname(target),
+			`.${path.basename(target)}.subagent-promote-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.tmp`,
+		);
+		fs.copyFileSync(artifact.path, tempPath);
+		try {
+			const mode = fs.statSync(artifact.path).mode & 0o777;
+			fs.chmodSync(tempPath, mode || 0o644);
+		} catch {
+			/* mode preservation is best effort */
+		}
+		const tempState = captureTargetBaseState(tempPath);
+		if (tempState.digest !== actualStagedDigest) {
+			throw new Error(`copied Staged Artifact digest mismatch: expected ${actualStagedDigest}, got ${tempState.digest}`);
+		}
+		fs.renameSync(tempPath, target);
+		tempPath = undefined;
+	} catch (error) {
+		if (tempPath && fs.existsSync(tempPath)) {
+			try {
+				fs.rmSync(tempPath, { force: true });
+			} catch {
+				/* ignore */
+			}
+		}
+		const reason = error instanceof Error ? error.message : String(error);
+		return fail(`Promotion write failed: ${reason}`, [`Promotion write failed: ${reason}`], currentTargetState);
+	}
+	const promotedTargetState = captureTargetBaseState(target);
+	const driftOverridden = Boolean(parameters.overwriteDrift);
+	const evidence = [
+		...(priorOriginalValidation.evidence ?? []),
+		`Approved controlled-delivery promote wrote Staged Artifact ${artifact.path} (${actualStagedDigest}) to ${target}`,
+		`Promotion Base State check: ${parameters.baseStateMatches ? "target matched recorded Base State" : "target drift was re-confirmed by explicit approval"}`,
+		`Promotion target state after write: ${promotedTargetState.digest} (${promotedTargetState.size} bytes)`,
+	];
+	const promotion = {
+		status: "completed",
+		action: "promote",
+		target,
+		stagedArtifact: cloneJson({ ...artifact, digest: actualStagedDigest }),
+		baseState: cloneJson(existing.workspace?.baseState ?? {}),
+		previousTargetState: cloneJson(expectedState ?? {}),
+		promotedTargetState,
+		driftOverridden,
+		...(parameters.driftDiff ? { diff: parameters.driftDiff } : {}),
+		approvalRequestId: approval.requestId,
+		decidedBy: normalizeSession(sourceSession),
+		executedAt: nowIso(),
+		resultStatus: priorStatus,
+		resultValidationPassed: true,
+		originalValidation: {
+			...priorOriginalValidation,
+			passed: true,
+			evidence: [...new Set(evidence)],
+		},
+	};
+	const updated = {
+		...existing,
+		status: priorStatus,
+		sideEffect: approval.sideEffect,
+		approval: publicApprovalView(approval),
+		promotion,
+		validation: {
+			...(priorOriginalValidation ?? existing.validation ?? {}),
+			passed: true,
+			evidence: [...new Set(evidence)],
+		},
+		updatedAt: nowIso(),
+		nextActions: [],
+	};
+	delete updated.reason;
+	runtime.record.card = updated;
+	runtime.record.lastPromotionSourceSession = normalizeSession(sourceSession);
+	persistRecord(runtime);
+	auditAction(runtime, "promotion:executed", sourceSession);
+	notifyWaiters(runtime);
+	return cardView(runtime);
 }
 
 function performCleanupArtifacts(runtime, sourceSession) {
@@ -5568,6 +6883,10 @@ async function handleApply(params) {
 		});
 		return cardView(runtime);
 	}
+	if (action === "promote") {
+		auditAction(runtime, "apply:promote", sourceSession);
+		return handlePromote(runtime, params, sourceSession);
+	}
 	if (action === "integrate") {
 		auditAction(runtime, "apply:integrate", sourceSession);
 		const binding = preflightIntegration(runtime, scope, params);
@@ -5605,13 +6924,6 @@ async function handleApply(params) {
 			previousStatus,
 		});
 		return cardView(owner);
-	}
-	if (action === "promote") {
-		auditAction(runtime, "apply:promote", sourceSession);
-		return cardView(runtime, {
-			status: "blocked",
-			reason: "promote is not available yet; only subagent_apply cleanup and integrate are implemented",
-		});
 	}
 	return cardView(runtime, { reason: `Unknown subagent_apply action: ${action}` });
 }
@@ -5693,6 +7005,10 @@ async function handleApprove(params) {
 	};
 	persistRecord(runtime);
 	auditAction(runtime, "approval-approved", sourceSession);
+
+	if (approval.action === "promote") {
+		return executePromotion(runtime, approval, sourceSession);
+	}
 
 	if (approval.action === "cleanup") {
 		const cleanup = performCleanupArtifacts(runtime, sourceSession);

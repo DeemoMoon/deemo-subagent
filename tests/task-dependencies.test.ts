@@ -385,14 +385,14 @@ function writeBundlesConfig(agentDir: string, extensionPath: string): void {
 			{
 				bundles: [
 					{
-						name: "local-artifacts",
-						description: "Explicit test local-artifacts provider for dependency fixtures",
+						name: "code-change",
+						description: "Explicit test code-change provider for dependency fixtures",
 						sideEffect: "isolated-write",
-						capabilities: ["local-artifacts"],
+						capabilities: ["code-change"],
 						providers: [
 							{
 								id: "fixture-dependency-artifacts",
-								capabilities: ["local-artifacts"],
+								capabilities: ["code-change"],
 								sideEffect: "isolated-write",
 								tools: ["read", "fixture_artifact_tool"],
 								extensions: [extensionPath],
@@ -462,7 +462,8 @@ describe("Ticket 09：任务依赖与结构化结果引用", () => {
 				sessionA,
 				{
 					action: "run",
-					role: "author",
+					role: "implementer",
+					provider: "fixture-dependency-artifacts",
 					task: "CHAIN_UPSTREAM produce the artifact and commit",
 				},
 				ctxA,
@@ -478,10 +479,12 @@ describe("Ticket 09：任务依赖与结构化结果引用", () => {
 			const commit = upstream.commits[0];
 			assert.ok(artifact.ref, "artifact 引用必须有稳定 ref");
 			assert.ok(artifact.path && existsSync(artifact.path), "artifact 引用必须指向真实产物");
-			assert.equal(artifact.path, join(projectDir, "artifact.txt"));
+			assert.equal(artifact.path, join(upstream.workspace.cwd, "artifact.txt"));
+			assert.notEqual(artifact.path, join(projectDir, "artifact.txt"));
 			assert.match(String(artifact.digest), /^sha256:[a-f0-9]{64}$/);
 			assert.ok(commit.ref, "commit 引用必须有稳定 ref");
-			assert.equal(commit.sha, git(projectDir, ["rev-parse", "HEAD"]));
+			assert.equal(commit.sha, upstream.result.candidateCommit.sha);
+			assert.equal(git(projectDir, ["show", `${commit.sha}:artifact.txt`]).trim(), "ARTIFACT_CONTENT_SENTINEL_42");
 			assert.ok(upstream.result.references.includes(artifact.ref));
 			assert.ok(upstream.result.references.includes(commit.ref));
 
