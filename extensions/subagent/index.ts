@@ -35,6 +35,7 @@ export interface ResultCard {
 	sideEffect?: string;
 	approval?: Record<string, unknown>;
 	cleanup?: Record<string, unknown>;
+	integration?: Record<string, unknown>;
 	workspace: {
 		strategy: string;
 		cwd: string;
@@ -53,6 +54,7 @@ export interface ResultCard {
 		candidateCommit?: Record<string, unknown>;
 		reviewedCommit?: Record<string, unknown>;
 		review?: Record<string, unknown>;
+		integration?: Record<string, unknown>;
 	};
 	artifacts?: Array<Record<string, unknown>>;
 	commits?: Array<Record<string, unknown>>;
@@ -352,7 +354,7 @@ async function resolvePendingApproval(
 		decision = false;
 	}
 	const next = (await callSupervisor(agentDir, decision ? "approve" : "reject", {
-		cwd: card.workspace?.cwd ?? cwd,
+		cwd,
 		taskId: card.taskId,
 		runId: card.runId,
 		requestId: approval.requestId,
@@ -496,7 +498,7 @@ export default function (pi: ExtensionAPI) {
 					card = resolved.card;
 					if (resolved.approved && action === "run" && !isTerminal(card.status)) {
 						card = (await callSupervisor(agentDir, "await", {
-							cwd: card.workspace?.cwd ?? cwd,
+							cwd,
 							sourceSession,
 							taskId: card.taskId,
 							runId: card.runId,
@@ -505,7 +507,7 @@ export default function (pi: ExtensionAPI) {
 					}
 					if (resolved.approved && action === "await" && !isTerminal(card.status)) {
 						card = (await callSupervisor(agentDir, "await", {
-							cwd: card.workspace?.cwd ?? cwd,
+							cwd,
 							sourceSession,
 							taskId: card.taskId,
 							runId: card.runId,
@@ -638,7 +640,8 @@ export default function (pi: ExtensionAPI) {
 			"Side Effects read and isolated-write need no per-file approval; controlled-delivery and external-action require a single-use Approval Policy confirmation in an active Pi UI.",
 			'Use action "cleanup" to remove Supervisor-owned Task Run artifacts/session after user confirmation; without an active Pi UI confirmation the Task Run remains awaiting-approval and nothing is deleted.',
 			"Approval credentials are minted and consumed inside the Supervisor and are never returned to the model or reusable after resume, retry, or parameter changes.",
-			'"promote" and "integrate" are controlled-delivery entry points for later delivery workflows.',
+			'"integrate" applies only an exact approved Reviewed Commit to its declared Base State target branch after Approval Policy confirmation, Base State and clean-workspace checks; target drift, dirty worktrees and conflicts are blocked without automatic rebase, merge, conflict resolution or force, and the Run Workspace is preserved.',
+			'"promote" is the corresponding controlled-delivery entry point for office artifact delivery workflows.',
 		].join(" "),
 		parameters: SubagentApplyParams,
 

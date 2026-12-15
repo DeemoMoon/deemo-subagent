@@ -4980,6 +4980,534 @@ function performCleanupArtifacts(runtime, sourceSession) {
 	return cleanup;
 }
 
+function resolveReviewedCommitRuntime(runtime, scope) {
+	const card = runtime.record.card ?? {};
+	const direct = card.result?.reviewedCommit ?? card.reviewedCommit;
+	if (direct) return { runtime, card, reviewed: direct };
+	// Allow callers to target the completed implementer Task Run as a
+	// convenience only when exactly one approved independent review binds its
+	// exact candidate commit. The reviewed binding still lives on the reviewer
+	// Task Run and must pass the same exact checks.
+	if (card.role === "implementer") {
+		const candidate = card.result?.candidateCommit ?? card.candidateCommit;
+		if (!candidate?.sha) return { runtime, card, reviewed: undefined };
+		const reviewers = loadScopeRuntimes(scope)
+			.filter((item) => {
+				const itemCard = item.record.card ?? {};
+				const reviewed = itemCard.result?.reviewedCommit ?? itemCard.reviewedCommit;
+				return (
+					reviewed &&
+					(reviewed.conclusion ?? reviewed.reviewConclusion) === "approved" &&
+					reviewed.sha === candidate.sha &&
+					reviewed.implementer?.taskId === card.taskId &&
+					reviewed.implementer?.runId === card.runId
+				);
+			})
+			.sort((a, b) => {
+				const at = String(
+					(a.record.card?.result?.reviewedCommit ?? a.record.card?.reviewedCommit)?.reviewedAt ?? "",
+				);
+				const bt = String(
+					(b.record.card?.result?.reviewedCommit ?? b.record.card?.reviewedCommit)?.reviewedAt ?? "",
+				);
+				return at < bt ? 1 : at > bt ? -1 : 0;
+			});
+		if (reviewers.length > 0) {
+			const latest = reviewers[0];
+			const latestCard = latest.record.card ?? {};
+			return {
+				runtime: latest,
+				card: latestCard,
+				reviewed: latestCard.result?.reviewedCommit ?? latestCard.reviewedCommit,
+			};
+		}
+	}
+	return { runtime, card, reviewed: undefined };
+}
+
+function integrationFailure(reason, evidence = [], nextActions = []) {
+	return {
+		ok: false,
+		reason,
+		evidence: [...new Set([reason, ...evidence].filter(Boolean))],
+		nextActions:
+			nextActions.length > 0
+				? nextActions
+				: [
+						"Keep the target branch unchanged, resolve the drift or workspace issue explicitly, then create a fresh implementer and independent reviewer Task Run",
+					],
+	};
+}
+
+function validateIntegrationBinding({ resolution, params }) {
+	const runtime = resolution.runtime;
+	const card = resolution.card ?? {};
+	const reviewed = resolution.reviewed;
+	if (!reviewed) {
+		return integrationFailure(
+			"Integration requires an exact Reviewed Commit from an approved independent reviewer Task Run; unreviewed or rejected candidates are blocked",
+			["No approved Reviewed Commit binding exists on this Task Run or its implementer Task Run"],
+			["Run subagent action review with an independent reviewer Task Run and wait for an approved Reviewed Commit"],
+		);
+	}
+	const sha = String(reviewed.sha ?? reviewed.commit?.sha ?? "").trim();
+	if (!/^[0-9a-f]{40}$/i.test(sha)) {
+		return integrationFailure("Reviewed Commit binding has no valid exact commit identity", [
+			`Reviewed Commit sha is invalid: ${sha || "(missing)"}`,
+		]);
+	}
+	const conclusion = reviewed.conclusion ?? reviewed.reviewConclusion;
+	if (conclusion !== "approved") {
+		return integrationFailure(
+			`Integration only accepts an approved Reviewed Commit; recorded review conclusion is ${conclusion ?? "missing"}`,
+			[`Reviewed Commit ${sha} does not carry an approved review conclusion`],
+		);
+	}
+	if (reviewed.commit?.sha && reviewed.commit.sha !== sha) {
+		return integrationFailure(
+			`Reviewed Commit identity mismatch: top-level ${sha} does not match nested commit ${reviewed.commit.sha}`,
+			[],
+		);
+	}
+	const reviewer = reviewed.reviewer ?? {};
+	if (
+		reviewer.taskId !== card.taskId ||
+		(reviewer.runId && reviewer.runId !== card.runId) ||
+		card.role !== "reviewer"
+	) {
+		return integrationFailure(
+			"Reviewed Commit binding is not owned by this independent reviewer Task Run",
+			[
+				`Reviewer binding ${reviewer.taskId ?? "unknown"}/${reviewer.runId ?? "unknown"} does not match ${card.taskId}/${card.runId}`,
+			],
+		);
+	}
+	if (reviewer.taskId === reviewed.implementer?.taskId || reviewer.runId === reviewed.implementer?.runId) {
+		return integrationFailure("Self-reviewed candidates cannot be integrated", [
+			"Reviewer and implementer Task Run identities must be distinct",
+		]);
+	}
+	const implementerRuntime = findRuntime(runtime.scope, {
+		taskId: reviewed.implementer?.taskId,
+		runId: reviewed.implementer?.runId,
+	});
+	const implementerCard = implementerRuntime?.record?.card;
+	if (!implementerRuntime || !implementerCard) {
+		return integrationFailure(
+			"Reviewed Commit binding failed: the implementer Task Run is not available in this Task Scope",
+			[],
+		);
+	}
+	if (implementerCard.role !== "implementer" || implementerCard.status !== "completed") {
+		return integrationFailure(
+			`Reviewed Commit binding failed: implementer Task Run ${implementerCard.taskId} is ${implementerCard.role}/${implementerCard.status}, not a completed implementer`,
+			[],
+		);
+	}
+	const candidate = implementerCard.result?.candidateCommit ?? implementerCard.candidateCommit;
+	if (!candidate || candidate.sha !== sha) {
+		return integrationFailure(
+			`Reviewed Commit binding failed: commit ${sha} is not the exact completed implementer candidate`,
+			[`Implementer candidate commit is ${candidate?.sha ?? "missing"}`],
+		);
+	}
+	const baseState = {
+		...(reviewed.baseState ?? {}),
+		...(implementerCard.workspace?.baseState ?? {}),
+	};
+	const repositoryRootInput =
+		reviewed.baseState?.repositoryRoot ??
+		implementerCard.workspace?.repositoryRoot ??
+		candidate.repositoryRoot ??
+		card.workspace?.repositoryRoot;
+	if (typeof repositoryRootInput !== "string" || !repositoryRootInput.trim()) {
+		return integrationFailure("Reviewed Commit has no recorded target repository for Integration", []);
+	}
+	if (!fs.existsSync(repositoryRootInput) || !fs.statSync(repositoryRootInput).isDirectory()) {
+		return integrationFailure(
+			`Integration target repository does not exist: ${repositoryRootInput}`,
+			[],
+		);
+	}
+	const top = runGit(repositoryRootInput, ["rev-parse", "--show-toplevel"], { allowFailure: true });
+	if (!top.ok || !top.stdout) {
+		return integrationFailure(
+			`Integration target is not a Git repository: ${repositoryRootInput}`,
+			[top.stderr || ""],
+		);
+	}
+	const repositoryRoot = path.resolve(top.stdout);
+	const baseCommit = String(
+		reviewed.baseState?.commit ?? implementerCard.workspace?.baseState?.commit ?? candidate.baseCommit ?? "",
+	).trim();
+	const baseBranchRaw = reviewed.baseState?.branch ?? implementerCard.workspace?.baseState?.branch;
+	const baseBranch = typeof baseBranchRaw === "string" && baseBranchRaw.trim() ? baseBranchRaw.trim() : undefined;
+	if (!/^[0-9a-f]{40}$/i.test(baseCommit)) {
+		return integrationFailure(
+			"Integration Base State has no valid recorded commit",
+			[`Recorded Base State commit is ${baseCommit || "(missing)"}`],
+		);
+	}
+	if (!baseBranch) {
+		return integrationFailure(
+			"Integration Base State has no declared target branch; detached target states cannot be integrated automatically",
+			["Record the target branch in Base State before requesting integration"],
+		);
+	}
+
+	const commitCheck = runGit(repositoryRoot, ["cat-file", "-e", `${sha}^{commit}`], {
+		allowFailure: true,
+	});
+	if (!commitCheck.ok) {
+		return integrationFailure(
+			`Reviewed Commit ${sha} no longer exists in repository ${repositoryRoot}`,
+			[],
+		);
+	}
+	const treeResult = runGit(repositoryRoot, ["rev-parse", `${sha}^{tree}`], { allowFailure: true });
+	if (!treeResult.ok || !treeResult.stdout) {
+		return integrationFailure(`Reviewed Commit ${sha} has no readable tree identity`, []);
+	}
+	if (reviewed.commit?.tree && reviewed.commit.tree !== treeResult.stdout) {
+		return integrationFailure(
+			`Reviewed Commit tree identity mismatch for ${sha}`,
+			[`Recorded tree ${reviewed.commit.tree} does not match actual tree ${treeResult.stdout}`],
+		);
+	}
+	const recordedScope = reviewed.reviewScope;
+	if (!recordedScope || typeof recordedScope.diffDigest !== "string" || !recordedScope.diffDigest) {
+		return integrationFailure("Reviewed Commit has no bound review scope evidence", []);
+	}
+	let computedScope;
+	try {
+		computedScope = buildReviewScope(repositoryRoot, baseCommit, sha);
+	} catch (error) {
+		return integrationFailure(
+			`Cannot verify Reviewed Commit scope from Base State ${baseCommit}..${sha}: ${error instanceof Error ? error.message : String(error)}`,
+			[],
+		);
+	}
+	if (
+		computedScope.diffDigest !== recordedScope.diffDigest ||
+		JSON.stringify(computedScope.changedFiles) !== JSON.stringify(recordedScope.changedFiles ?? [])
+	) {
+		return integrationFailure(
+			`Reviewed Commit review scope drifted for ${sha}; exact reviewed content no longer matches`,
+			[
+				`Recorded diff digest ${recordedScope.diffDigest} differs from current diff digest ${computedScope.diffDigest}`,
+			],
+			["Request a fresh independent review of the exact candidate commit before integrating"],
+		);
+	}
+
+	const rawTarget = typeof params.target === "string" ? params.target.trim() : "";
+	let targetBranch = baseBranch;
+	if (rawTarget) {
+		const cwdForTarget = typeof params.cwd === "string" && params.cwd ? params.cwd : process.cwd();
+		const targetAsPath = path.isAbsolute(rawTarget) || rawTarget.startsWith(".");
+		if (targetAsPath) {
+			let resolvedTarget = path.resolve(cwdForTarget, rawTarget);
+			try {
+				resolvedTarget = fs.realpathSync(resolvedTarget);
+			} catch {
+				/* keep resolved path for comparison */
+			}
+			const resolvedRepo = (() => {
+				try {
+					return fs.realpathSync(repositoryRoot);
+				} catch {
+					return repositoryRoot;
+				}
+			})();
+			if (resolvedTarget !== resolvedRepo) {
+				return integrationFailure(
+					`Integration target workspace ${rawTarget} does not match the recorded Base State repository ${repositoryRoot}`,
+					[],
+				);
+			}
+		} else {
+			targetBranch = rawTarget.startsWith("refs/heads/")
+				? rawTarget.slice("refs/heads/".length)
+				: rawTarget;
+			if (targetBranch !== baseBranch) {
+				return integrationFailure(
+					`Integration target branch ${targetBranch} does not match recorded Base State target branch ${baseBranch}`,
+					[`Target branch drift: Base State was captured on ${baseBranch}`],
+					["Integrate only into the declared Base State target branch or create a new Task Run on the intended target"],
+				);
+			}
+		}
+	}
+
+	const branchRef = `refs/heads/${baseBranch}`;
+	const currentBranch = runGit(repositoryRoot, ["symbolic-ref", "--short", "-q", "HEAD"], {
+		allowFailure: true,
+	});
+	if (!currentBranch.ok || currentBranch.stdout !== baseBranch) {
+		return integrationFailure(
+			`Integration target branch drift: current branch ${currentBranch.ok ? currentBranch.stdout : "(detached)"} is not recorded Base State branch ${baseBranch}`,
+			[`Working tree must have ${baseBranch} checked out for controlled Integration`],
+		);
+	}
+	const branchHead = runGit(repositoryRoot, ["show-ref", "--verify", "--hash", branchRef], {
+		allowFailure: true,
+	});
+	if (!branchHead.ok || !/^[0-9a-f]{40}$/i.test(branchHead.stdout)) {
+		return integrationFailure(`Integration target branch ${baseBranch} no longer exists`, []);
+	}
+	const headResult = runGit(repositoryRoot, ["rev-parse", "HEAD"], { allowFailure: true });
+	const currentHead = headResult.ok ? headResult.stdout : "";
+	if (branchHead.stdout !== baseCommit || currentHead !== baseCommit) {
+		let conflict = false;
+		let conflictDetail = "";
+		if (/^[0-9a-f]{40}$/i.test(branchHead.stdout)) {
+			const mergeTree = runGit(
+				repositoryRoot,
+				["merge-tree", "--write-tree", branchHead.stdout, sha],
+				{ allowFailure: true },
+			);
+			if (!mergeTree.ok) {
+				conflict = true;
+				conflictDetail = mergeTree.stderr || mergeTree.stdout || "merge-tree reported a conflict";
+			}
+		}
+		const reason = conflict
+			? `Integration blocked: target branch ${baseBranch} changed from Base State ${baseCommit} to ${branchHead.stdout} and conflicts with Reviewed Commit ${sha}; automatic rebase, merge, conflict resolution and force are disabled`
+			: `Integration blocked: target branch ${baseBranch} Base State drift; branch is at ${branchHead.stdout} instead of recorded Base State ${baseCommit}`;
+		return integrationFailure(
+			reason,
+			[
+				`Recorded Base State commit ${baseCommit} on branch ${baseBranch}`,
+				`Current branch ${baseBranch} commit ${branchHead.stdout}`,
+				...(conflict ? [`Conflict detected between ${baseBranch} and ${sha}: ${conflictDetail}`] : []),
+			],
+			[
+				"Do not rebase, merge, resolve conflicts or force-push automatically; resolve target drift explicitly with a fresh Task Run",
+			],
+		);
+	}
+
+	const status = runGit(repositoryRoot, ["status", "--porcelain"], { allowFailure: true });
+	if (!status.ok) {
+		return integrationFailure(
+			`Cannot verify target workspace cleanliness: ${status.stderr || "git status failed"}`,
+			[],
+		);
+	}
+	const dirtyEntries = status.stdout ? status.stdout.split("\n").filter(Boolean) : [];
+	if (dirtyEntries.length > 0) {
+		const changedPaths = new Set((computedScope.changedFiles ?? []).map((entry) => entry.path));
+		const overlapping = dirtyEntries.filter((line) => {
+			const filePath = line.slice(3).trim().replace(/^"|"$/g, "");
+			return changedPaths.has(filePath) || [...changedPaths].some((item) => filePath.endsWith(`/${item}`));
+		});
+		const reason =
+			overlapping.length > 0
+				? `Integration blocked: target workspace is not clean and local changes conflict with Reviewed Commit ${sha}: ${dirtyEntries.join("; ")}`
+				: `Integration blocked: target workspace is not clean; Integration requires a clean working tree with no uncommitted or untracked changes: ${dirtyEntries.join("; ")}`;
+		return integrationFailure(
+			reason,
+			dirtyEntries.map((entry) => `Dirty target workspace entry: ${entry}`),
+			["Commit, stash or remove local target changes explicitly before attempting a fresh Integration"],
+		);
+	}
+
+	if (sha === baseCommit) {
+		return integrationFailure(
+			`Reviewed Commit ${sha} does not advance target branch ${baseBranch} beyond Base State ${baseCommit}`,
+			[],
+		);
+	}
+	const ancestor = runGit(repositoryRoot, ["merge-base", "--is-ancestor", currentHead, sha], {
+		allowFailure: true,
+	});
+	if (!ancestor.ok) {
+		return integrationFailure(
+			`Integration blocked: Reviewed Commit ${sha} is not a fast-forward descendant of ${baseBranch} at ${currentHead}; conflict or divergent history requires explicit handling`,
+			["Automatic rebase, merge commits, conflict resolution and force updates are disabled"],
+		);
+	}
+
+	return {
+		ok: true,
+		runtime,
+		reviewed,
+		implementerRuntime,
+		implementerCard,
+		candidate,
+		repositoryRoot,
+		baseState: {
+			...(baseState ?? {}),
+			kind: "git",
+			commit: baseCommit,
+			branch: baseBranch,
+			repositoryRoot,
+		},
+		baseCommit,
+		baseBranch,
+		targetBranch,
+		reviewedSha: sha,
+		reviewedTree: treeResult.stdout,
+		scope: computedScope,
+		headBefore: currentHead,
+	};
+}
+
+function preflightIntegration(runtime, scope, params) {
+	const resolution = resolveReviewedCommitRuntime(runtime, scope);
+	return validateIntegrationBinding({ resolution, params });
+}
+
+function markIntegrationBlocked(runtime, failure, sourceSession) {
+	const existing = runtime.record.card ?? {};
+	const now = nowIso();
+	for (const approval of runtime.record.approvals ?? []) {
+		if (approval.status !== "pending" || approval.action !== "integrate") continue;
+		approval.status = "superseded";
+		approval.decidedAt = now;
+		approval.decidedBy = normalizeSession(sourceSession);
+		approval.reason = `Integration was blocked before execution: ${failure.reason}`;
+	}
+	const evidence = [...(existing.validation?.evidence ?? [])];
+	for (const line of failure.evidence ?? [failure.reason]) pushUnique(evidence, line);
+	const timestamp = nowIso();
+	runtime.record.card = {
+		...existing,
+		status: "blocked",
+		integration: {
+			status: "blocked",
+			action: "integrate",
+			reason: failure.reason,
+			evidence: [...(failure.evidence ?? [failure.reason])],
+			checkedAt: timestamp,
+			...(existing.approval ? { approval: { ...existing.approval } } : {}),
+		},
+		validation: {
+			...(existing.validation ?? {}),
+			passed: false,
+			evidence,
+		},
+		limitations: [
+			...new Set([...(existing.limitations ?? []), "Integration was blocked; target branch was not modified"]),
+		],
+		nextActions: failure.nextActions ?? ["Resolve the blocked Integration reason before creating a fresh Task Run"],
+		reason: failure.reason,
+		updatedAt: timestamp,
+	};
+	persistRecord(runtime);
+	auditAction(runtime, "integrate:blocked", sourceSession);
+	notifyWaiters(runtime);
+	return cardView(runtime);
+}
+
+function executeIntegration(binding, runtime, approval, sourceSession) {
+	const {
+		reviewed,
+		repositoryRoot,
+		baseCommit,
+		baseBranch,
+		targetBranch,
+		reviewedSha: sha,
+		reviewedTree,
+		scope,
+		headBefore,
+	} = binding;
+	const merge = runGit(repositoryRoot, ["merge", "--ff-only", "--no-edit", sha], {
+		allowFailure: true,
+	});
+	if (!merge.ok) {
+		const after = runGit(repositoryRoot, ["rev-parse", "HEAD"], { allowFailure: true });
+		const detail = merge.stderr || merge.stdout || "git merge --ff-only failed";
+		return integrationFailure(
+			`Integration failed without rebasing, merging or forcing target branch ${baseBranch}: ${detail}`,
+			[
+				`Target branch ${baseBranch} before Integration: ${headBefore}`,
+				`Target branch ${baseBranch} after failed Integration: ${after.ok ? after.stdout : "unknown"}`,
+				"Automatic rebase, merge commit, conflict resolution and force updates are disabled",
+			],
+		);
+	}
+	const afterHead = runGit(repositoryRoot, ["rev-parse", "HEAD"], { allowFailure: true });
+	const actualSha = afterHead.ok ? afterHead.stdout : "";
+	if (actualSha !== sha) {
+		return integrationFailure(
+			`Integration did not result in the exact Reviewed Commit ${sha}; target branch ${baseBranch} is at ${actualSha || "unknown"}`,
+			["Exact Reviewed Commit identity must be preserved after Integration"],
+		);
+	}
+	const actualBranch = runGit(repositoryRoot, ["symbolic-ref", "--short", "-q", "HEAD"], {
+		allowFailure: true,
+	});
+	const actualTree = runGit(repositoryRoot, ["rev-parse", `${actualSha}^{tree}`], {
+		allowFailure: true,
+	});
+	const actualTreeSha = actualTree.ok ? actualTree.stdout : reviewedTree;
+	const now = nowIso();
+	const evidence = [
+		`Reviewed Commit ${sha} verified: tree ${reviewedTree}; review scope Base State ${baseCommit}..${sha}, diff digest ${scope.diffDigest}`,
+		`Integration preflight verified recorded Base State ${baseCommit} on branch ${baseBranch} and a clean target workspace`,
+		`Integrated exact Reviewed Commit ${sha} into ${targetBranch} at ${repositoryRoot} via fast-forward only (no rebase, merge commit, conflict resolution or force)`,
+		`Target branch ${targetBranch} moved from Base State ${baseCommit} to target commit ${actualSha} (tree ${actualTreeSha})`,
+		`Run Workspace preserved for audit: ${runtime.record.card?.workspace?.worktree ?? "(none)"}`,
+		`Single-use approval credential consumed inside Supervisor for request ${approval.requestId}`,
+	];
+	const integration = {
+		status: "completed",
+		action: "integrate",
+		target: targetBranch,
+		targetBranch,
+		branch: targetBranch,
+		workspace: repositoryRoot,
+		repositoryRoot,
+		baseState: { ...binding.baseState },
+		baseStateCommit: baseCommit,
+		reviewedCommitSha: sha,
+		reviewedCommit: {
+			sha,
+			tree: reviewedTree,
+			branch: reviewed.commit?.branch,
+			baseCommit,
+			conclusion: "approved",
+			reviewScope: { ...scope },
+		},
+		targetCommit: {
+			sha: actualSha,
+			commitSha: actualSha,
+			commitId: actualSha,
+			tree: actualTreeSha,
+			branch: actualBranch.ok && actualBranch.stdout ? actualBranch.stdout : targetBranch,
+		},
+		commit: {
+			sha: actualSha,
+			tree: actualTreeSha,
+			branch: actualBranch.ok && actualBranch.stdout ? actualBranch.stdout : targetBranch,
+		},
+		commitSha: actualSha,
+		targetCommitSha: actualSha,
+		targetLocation: repositoryRoot,
+		previousCommit: headBefore,
+		fastForward: true,
+		autoRebase: false,
+		autoMerge: false,
+		conflictResolution: false,
+		forcePush: false,
+		runWorkspacePreserved: true,
+		worktree: runtime.record.card?.workspace?.worktree ?? null,
+		approvalRequestId: approval.requestId,
+		approvalParametersDigest: approval.parametersDigest,
+		decidedBy: normalizeSession(sourceSession),
+		evidence,
+		validation: {
+			validator: "integration-v1",
+			passed: true,
+			evidence: [...evidence],
+		},
+		integratedAt: now,
+		executedAt: now,
+	};
+	return { ok: true, integration, evidence };
+}
+
 async function handleApply(params) {
 	const scope = makeScope(params.cwd);
 	const runtime = findRuntime(scope, params);
@@ -5040,11 +5568,49 @@ async function handleApply(params) {
 		});
 		return cardView(runtime);
 	}
-	if (action === "promote" || action === "integrate") {
-		auditAction(runtime, `apply:${action}`, sourceSession);
+	if (action === "integrate") {
+		auditAction(runtime, "apply:integrate", sourceSession);
+		const binding = preflightIntegration(runtime, scope, params);
+		if (!binding.ok) {
+			const ownerRuntime = resolveReviewedCommitRuntime(runtime, scope).runtime ?? runtime;
+			return markIntegrationBlocked(ownerRuntime, binding, sourceSession);
+		}
+		const owner = binding.runtime;
+		if (owner.taskId !== runtime.taskId) {
+			auditAction(owner, "apply:integrate", sourceSession);
+		}
+		const existing = owner.record.card;
+		const previousStatus =
+			existing.status === "awaiting-approval"
+				? owner.record.previousStatus ?? "completed"
+				: existing.status || "completed";
+		const parameters = {
+			action: "integrate",
+			taskId: owner.taskId,
+			runId: existing.runId,
+			reviewedCommitSha: binding.reviewedSha,
+			targetBranch: binding.targetBranch,
+			repositoryRoot: binding.repositoryRoot,
+			baseStateCommit: binding.baseCommit,
+			reviewScopeDigest: binding.scope.diffDigest,
+		};
+		createApprovalRequest(owner, {
+			action: "integrate",
+			sideEffect: "controlled-delivery",
+			target: binding.targetBranch,
+			summary: `Integrate exact Reviewed Commit ${binding.reviewedSha} into branch ${binding.targetBranch} at ${binding.repositoryRoot}`,
+			impact: `Fast-forwards ${binding.targetBranch} from Base State ${binding.baseCommit} to Reviewed Commit ${binding.reviewedSha}; preserves the Run Workspace and does not rebase, create merge commits, resolve conflicts, or force-push.`,
+			parameters,
+			sourceSession,
+			previousStatus,
+		});
+		return cardView(owner);
+	}
+	if (action === "promote") {
+		auditAction(runtime, "apply:promote", sourceSession);
 		return cardView(runtime, {
 			status: "blocked",
-			reason: `${action} is not available yet; only subagent_apply cleanup is implemented`,
+			reason: "promote is not available yet; only subagent_apply cleanup and integrate are implemented",
 		});
 	}
 	return cardView(runtime, { reason: `Unknown subagent_apply action: ${action}` });
@@ -5155,6 +5721,94 @@ async function handleApprove(params) {
 		delete runtime.record.previousStatus;
 		persistRecord(runtime);
 		auditAction(runtime, "cleanup:executed", sourceSession);
+		notifyWaiters(runtime);
+		return cardView(runtime);
+	}
+
+	if (approval.action === "integrate") {
+		const approvedParameters = approval.parameters ?? {};
+		const binding = preflightIntegration(runtime, runtime.scope, {
+			target: approvedParameters.targetBranch,
+		});
+		const bindingMismatch =
+			!binding.ok
+				? undefined
+				: binding.reviewedSha !== approvedParameters.reviewedCommitSha ||
+					binding.targetBranch !== approvedParameters.targetBranch ||
+					binding.repositoryRoot !== approvedParameters.repositoryRoot ||
+					binding.baseCommit !== approvedParameters.baseStateCommit ||
+					(binding.scope?.diffDigest ?? "") !== (approvedParameters.reviewScopeDigest ?? "");
+		if (!binding.ok) {
+			return markIntegrationBlocked(runtime, binding, sourceSession);
+		}
+		if (bindingMismatch) {
+			return markIntegrationBlocked(
+				runtime,
+				integrationFailure(
+					"Integration preflight changed after approval; the approved target or Reviewed Commit no longer matches the current Base State binding",
+					[
+						`Approved target ${approvedParameters.targetBranch} at Base State ${approvedParameters.baseStateCommit} for ${approvedParameters.reviewedCommitSha}`,
+						`Current binding target ${binding.targetBranch} at Base State ${binding.baseCommit} for ${binding.reviewedSha}`,
+					],
+					["Request a fresh approval for the current exact Reviewed Commit and Base State"],
+				),
+				sourceSession,
+			);
+		}
+		const executed = executeIntegration(binding, binding.runtime, approval, sourceSession);
+		if (!executed.ok) {
+			return markIntegrationBlocked(runtime, executed, sourceSession);
+		}
+		const existing = runtime.record.card;
+		const evidence = [...(existing.validation?.evidence ?? [])];
+		for (const line of executed.evidence) pushUnique(evidence, line);
+		const previous =
+			approval.previousStatus && approval.previousStatus !== "awaiting-approval"
+				? approval.previousStatus
+				: runtime.record.previousStatus && runtime.record.previousStatus !== "awaiting-approval"
+					? runtime.record.previousStatus
+					: "completed";
+		const integration = executed.integration;
+		const integrationCommitRef = {
+			ref: `commit:${integration.targetCommit.sha}`,
+			id: integration.targetCommit.sha,
+			type: "commit",
+			sha: integration.targetCommit.sha,
+			branch: integration.targetBranch,
+			repositoryRoot: integration.repositoryRoot,
+			source: "integration",
+			taskId: runtime.taskId,
+			runId: existing.runId,
+		};
+		const commits = mergeByRef(existing.commits ?? existing.result?.commits ?? [], [integrationCommitRef]);
+		const updated = {
+			...existing,
+			status: previous,
+			sideEffect: approval.sideEffect,
+			approval: publicApprovalView(approval),
+			integration,
+			commits,
+			result: {
+				...(existing.result ?? {}),
+				commits: cloneJson(commits),
+				integration: cloneJson(integration),
+			},
+			validation: {
+				...(existing.validation ?? {}),
+				passed: true,
+				evidence,
+			},
+			limitations: existing.limitations ?? [],
+			nextActions: [
+				"Run Workspace and candidate branch were preserved; use subagent_apply cleanup to remove Supervisor-owned artifacts after inspection",
+			],
+			updatedAt: nowIso(),
+		};
+		delete updated.reason;
+		runtime.record.card = updated;
+		delete runtime.record.previousStatus;
+		persistRecord(runtime);
+		auditAction(runtime, "integrate:executed", sourceSession);
 		notifyWaiters(runtime);
 		return cardView(runtime);
 	}
