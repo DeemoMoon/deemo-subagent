@@ -106,4 +106,5 @@ cp -r "$root/extensions" "$tmp/extensions"
 cp -r "$root/tests" "$tmp/tests"
 
 echo "pi 包目录: $pkg"
-node --test "$tmp/tests/"
+# 测试文件各自启动真实 Supervisor/Pi RPC；串行执行避免多个 fixture 争抢导致时间敏感用例抖动。
+node --test --test-concurrency=1 "$tmp/tests/"

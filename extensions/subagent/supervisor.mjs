@@ -15,7 +15,7 @@
  * process group after a grace period, and terminal states cannot resume.
  */
 
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -29,6 +29,7 @@ const RPC_CONTROL_TIMEOUT_MS = 15_000;
 const RPC_RUN_TIMEOUT_MS = 90_000;
 const SHUTDOWN_GRACE_MS = 5_000;
 const CANCEL_GRACE_MS = 5_000;
+const APPROVAL_TTL_MS = 5 * 60 * 1000;
 const RESUME_PROMPT = "Continue the paused task from where it stopped.";
 
 function cancelGraceMs() {
@@ -39,6 +40,22 @@ function cancelGraceMs() {
 function defaultRunTimeoutMs() {
 	const raw = Number(process.env.PI_SUBAGENT_RUN_TIMEOUT_MS);
 	return Number.isFinite(raw) && raw > 0 ? raw : RPC_RUN_TIMEOUT_MS;
+}
+
+function approvalTtlMs() {
+	const raw = Number(process.env.PI_SUBAGENT_APPROVAL_TTL_MS ?? process.env.PI_SUBAGENT_APPROVAL_TTL);
+	return Number.isFinite(raw) && raw > 0 ? raw : APPROVAL_TTL_MS;
+}
+
+function canonicalJson(value) {
+	if (value === null || typeof value !== "object") return JSON.stringify(value);
+	if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+	const keys = Object.keys(value).sort();
+	return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+}
+
+function digestValue(value) {
+	return crypto.createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
 
 const TERMINAL_STATUSES = new Set([
@@ -209,8 +226,14 @@ function makeCard({
 	capabilities,
 	candidates,
 	requestedProvider,
+	sideEffect,
+	approval,
+	cleanup,
 	workspace,
 	output,
+	candidateCommit,
+	reviewedCommit,
+	review,
 	validation,
 	limitations,
 	nextActions,
@@ -233,6 +256,15 @@ function makeCard({
 		...artifactList.map((item) => item.ref),
 		...commitList.map((item) => item.ref),
 	]);
+	const result = {
+		output: output ?? "",
+		references: referenceList,
+		artifacts: cloneJson(artifactList),
+		commits: cloneJson(commitList),
+		...(candidateCommit ? { candidateCommit } : {}),
+		...(reviewedCommit ? { reviewedCommit } : {}),
+		...(review ? { review } : {}),
+	};
 	return {
 		taskId,
 		runId,
@@ -246,17 +278,26 @@ function makeCard({
 		...(capabilities ? { capabilities } : {}),
 		...(candidates ? { candidates } : {}),
 		...(requestedProvider ? { requestedProvider } : {}),
+		...(candidateCommit ? { candidateCommit } : {}),
+		...(reviewedCommit ? { reviewedCommit } : {}),
+		...(review ? { review } : {}),
+		...(sideEffect ? { sideEffect } : {}),
+		...(approval ? { approval: { ...approval } } : {}),
+		...(cleanup
+			? {
+					cleanup: {
+						...cleanup,
+						...(Array.isArray(cleanup.removed) ? { removed: [...cleanup.removed] } : {}),
+						...(Array.isArray(cleanup.kept) ? { kept: [...cleanup.kept] } : {}),
+					},
+				}
+			: {}),
 		workspace,
 		artifacts: artifactList,
 		commits: commitList,
 		references: referenceList,
 		dependencies: dependencyList,
-		result: {
-			output: output ?? "",
-			references: referenceList,
-			artifacts: cloneJson(artifactList),
-			commits: cloneJson(commitList),
-		},
+		result,
 		validation: validation ?? { validator: "minimal-read-only-v1", passed: false, evidence: [] },
 		limitations: limitations ?? [],
 		nextActions: nextActions ?? [],
@@ -265,6 +306,219 @@ function makeCard({
 		createdAt: createdAt ?? timestamp,
 		updatedAt: updatedAt ?? timestamp,
 	};
+}
+
+const CODE_ROLES = new Set(["scout", "planner", "reviewer", "implementer"]);
+
+function gitCommandEnv() {
+	const env = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+	// Git hooks export GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE for the outer
+	// repository. Run Workspace commands must always target the explicit cwd,
+	// never an inherited hook repository.
+	for (const key of Object.keys(env)) {
+		if (key.startsWith("GIT_") && key !== "GIT_CONFIG_GLOBAL" && key !== "GIT_CONFIG_NOSYSTEM") {
+			delete env[key];
+		}
+	}
+	return env;
+}
+
+function runGit(cwd, args, options = {}) {
+	try {
+		const stdout = execFileSync("git", ["-C", cwd, ...args], {
+			encoding: "utf-8",
+			stdio: ["ignore", "pipe", "pipe"],
+			maxBuffer: 16 * 1024 * 1024,
+			env: gitCommandEnv(),
+		}).trim();
+		return { ok: true, stdout };
+	} catch (error) {
+		const stdout = error?.stdout ? String(error.stdout).trim() : "";
+		const stderr = error?.stderr ? String(error.stderr).trim() : "";
+		if (options.allowFailure) return { ok: false, stdout, stderr };
+		const detail = stderr || stdout || (error instanceof Error ? error.message : String(error));
+		throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${detail}`);
+	}
+}
+
+function hasGitMarker(cwd) {
+	let current = path.resolve(cwd);
+	while (true) {
+		if (fs.existsSync(path.join(current, ".git"))) return true;
+		const parent = path.dirname(current);
+		if (parent === current) return false;
+		current = parent;
+	}
+}
+
+function detectGitWorkspace(cwd) {
+	if (!hasGitMarker(cwd)) return undefined;
+	const top = runGit(cwd, ["rev-parse", "--show-toplevel"], { allowFailure: true });
+	if (!top.ok || !top.stdout) return undefined;
+	const repositoryRoot = top.stdout;
+	const head = runGit(repositoryRoot, ["rev-parse", "HEAD"], { allowFailure: true });
+	if (!head.ok || !head.stdout) {
+		return { repositoryRoot, baseCommit: undefined, baseBranch: undefined, dirty: false, statusEntries: [] };
+	}
+	const branch = runGit(repositoryRoot, ["symbolic-ref", "--short", "-q", "HEAD"], { allowFailure: true });
+	const status = runGit(repositoryRoot, ["status", "--porcelain"], { allowFailure: true });
+	const statusEntries = status.stdout ? status.stdout.split("\n").filter(Boolean) : [];
+	return {
+		repositoryRoot,
+		baseCommit: head.stdout,
+		baseBranch: branch.ok && branch.stdout ? branch.stdout : undefined,
+		dirty: statusEntries.length > 0,
+		statusEntries,
+	};
+}
+
+function baseStateFromGit(gitInfo) {
+	return {
+		kind: "git",
+		commit: gitInfo.baseCommit,
+		branch: gitInfo.baseBranch ?? null,
+		repositoryRoot: gitInfo.repositoryRoot,
+		dirty: Boolean(gitInfo.dirty),
+		workspaceState: {
+			dirty: Boolean(gitInfo.dirty),
+			entries: [...(gitInfo.statusEntries ?? [])],
+		},
+		capturedAt: nowIso(),
+	};
+}
+
+function createGitRunWorkspace({ runtimeDir, runId, roleStrategy, startCommit, baseState, branchPrefix }) {
+	const worktreePath = path.join(runtimeDir, "workspace");
+	fs.mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });
+	try {
+		fs.chmodSync(runtimeDir, 0o700);
+	} catch {
+		/* best effort */
+	}
+	const branch = `subagent/${branchPrefix}-${runId}`;
+	runGit(baseState.repositoryRoot, ["worktree", "add", "-b", branch, worktreePath, startCommit]);
+	return {
+		strategy: roleStrategy ?? "isolated-write",
+		cwd: worktreePath,
+		isolation: "git-worktree",
+		worktree: worktreePath,
+		branch,
+		repositoryRoot: baseState.repositoryRoot,
+		baseState,
+		...(startCommit !== baseState.commit ? { startCommit } : {}),
+	};
+}
+
+function buildReviewScope(repositoryRoot, baseCommit, commitSha) {
+	const names = runGit(repositoryRoot, ["diff", "--name-status", baseCommit, commitSha]);
+	const changedFiles = names.stdout
+		? names.stdout
+				.split("\n")
+				.filter(Boolean)
+				.map((line) => {
+					const parts = line.split("\t");
+					return { status: parts[0], path: parts.slice(1).join("\t") };
+				})
+		: [];
+	let diffBuffer;
+	try {
+		diffBuffer = execFileSync("git", ["-C", repositoryRoot, "diff", "--binary", baseCommit, commitSha], {
+			encoding: "buffer",
+			stdio: ["ignore", "pipe", "pipe"],
+			maxBuffer: 64 * 1024 * 1024,
+			env: gitCommandEnv(),
+		});
+	} catch {
+		diffBuffer = Buffer.alloc(0);
+	}
+	const diffDigest = crypto.createHash("sha256").update(diffBuffer).digest("hex");
+	const diffStat = runGit(repositoryRoot, ["diff", "--stat", baseCommit, commitSha], { allowFailure: true }).stdout;
+	return { baseCommit, commit: commitSha, changedFiles, diffDigest, diffStat };
+}
+
+function createCandidateCommit(worktreePath, { taskId, runId, branch, baseCommit, repositoryRoot }) {
+	const status = runGit(worktreePath, ["status", "--porcelain"]);
+	const headBefore = runGit(worktreePath, ["rev-parse", "HEAD"]).stdout;
+	if (!status.stdout) {
+		if (!headBefore || headBefore === baseCommit) return undefined;
+		const tree = runGit(worktreePath, ["rev-parse", `${headBefore}^{tree}`]).stdout;
+		return {
+			sha: headBefore,
+			commitSha: headBefore,
+			commitId: headBefore,
+			tree,
+			status: "candidate",
+			taskId,
+			runId,
+			branch,
+			baseCommit,
+			repositoryRoot,
+		};
+	}
+	runGit(worktreePath, ["add", "-A"]);
+	const message = `subagent implementer ${taskId}: candidate commit`;
+	runGit(worktreePath, [
+		"-c",
+		"user.name=Pi Subagent",
+		"-c",
+		"user.email=pi-subagent@local",
+		"-c",
+		"commit.gpgsign=false",
+		"commit",
+		"-m",
+		message,
+	]);
+	const sha = runGit(worktreePath, ["rev-parse", "HEAD"]).stdout;
+	const tree = runGit(worktreePath, ["rev-parse", `${sha}^{tree}`]).stdout;
+	return {
+		sha,
+		commitSha: sha,
+		commitId: sha,
+		tree,
+		status: "candidate",
+		taskId,
+		runId,
+		branch,
+		baseCommit,
+		repositoryRoot,
+	};
+}
+
+function classifyReviewConclusion(text) {
+	const value = text ?? "";
+	const explicit = value.match(
+		/REVIEW\s*:\s*(APPROVED?|LGTM|PASS(?:ED)?|REJECT(?:ED)?|CHANGES[_\s-]*REQUESTED|REQUEST[_\s-]*CHANGES|FAIL(?:ED)?|BLOCKED)/i,
+	);
+	if (explicit) {
+		return /^(?:APPROVED?|LGTM|PASS(?:ED)?)$/i.test(explicit[1]) ? "approved" : "rejected";
+	}
+	const rejection =
+		/(?:\bREJECT(?:ED)?\b|\bCHANGES[_\s-]*REQUESTED\b|\bREQUEST[_\s-]*CHANGES\b|\bNOT\s+APPROVED?\b|不通过|拒绝|需修改)/i;
+	if (rejection.test(value)) return "rejected";
+	return "approved";
+}
+
+function buildReviewPrompt(task, reviewContext) {
+	const candidate = reviewContext.candidateCommit;
+	const firstFile = reviewContext.reviewScope.changedFiles[0]?.path ?? "feature.txt";
+	const files = reviewContext.reviewScope.changedFiles.map((entry) => `${entry.status}:${entry.path}`).join(", ");
+	const lines = [
+		task && task.trim() ? task.trim() : "Review the candidate commit against its Base State and report a conclusion.",
+		"",
+		"## Explicit Review Binding",
+		`REVIEW_TARGET_COMMIT: ${candidate.sha}`,
+		`REVIEW_BASE_COMMIT: ${reviewContext.baseState?.commit ?? candidate.baseCommit}`,
+		`REVIEW_TARGET_TASK_ID: ${reviewContext.targetTaskId}`,
+		`REVIEW_TARGET_RUN_ID: ${reviewContext.targetRunId}`,
+		`REVIEW_CANDIDATE_BRANCH: ${candidate.branch}`,
+		`REVIEW_FILE: ${firstFile}`,
+		`REVIEW_SCOPE_FILES: ${files || "(none)"}`,
+		`REVIEW_SCOPE_DIFF_DIGEST: ${reviewContext.reviewScope.diffDigest}`,
+		...(reviewContext.requestedScope ? [`REVIEW_REQUESTED_SCOPE: ${reviewContext.requestedScope}`] : []),
+		"You are an independent reviewer in a separate Task Run and Executor. Do not modify files.",
+		"Review only this exact commit identity and scope, then state REVIEW: APPROVED or REVIEW: REJECTED with verification evidence.",
+	];
+	return lines.join("\n");
 }
 
 function persistRecord(runtime) {
@@ -342,6 +596,10 @@ function loadRuntime(scope, taskId) {
 		input: parsed.input ?? {},
 		card: parsed.card ?? {},
 		audit: Array.isArray(parsed.audit) ? parsed.audit : [],
+		approvals: Array.isArray(parsed.approvals) ? parsed.approvals : [],
+		generation: Number.isInteger(parsed.generation) ? parsed.generation : 0,
+		...(parsed.previousStatus ? { previousStatus: parsed.previousStatus } : {}),
+		...(parsed.cleanup ? { cleanup: parsed.cleanup } : {}),
 	};
 	const runtime = makeRuntime(scope, taskId, dir, record);
 	tasksById.set(taskId, runtime);
@@ -378,6 +636,16 @@ function cardView(runtime, extra = {}) {
 	const card = runtime.record.card;
 	return {
 		...card,
+		...(card.approval ? { approval: { ...card.approval } } : {}),
+		...(card.cleanup
+			? {
+					cleanup: {
+						...card.cleanup,
+						...(Array.isArray(card.cleanup.removed) ? { removed: [...card.cleanup.removed] } : {}),
+						...(Array.isArray(card.cleanup.kept) ? { kept: [...card.cleanup.kept] } : {}),
+					},
+				}
+			: {}),
 		workspace: { ...(card.workspace ?? {}) },
 		result: {
 			...(card.result ?? {}),
@@ -398,6 +666,140 @@ function cardView(runtime, extra = {}) {
 		audit: runtime.record.audit.map((entry) => ({ ...entry })),
 		...extra,
 	};
+}
+
+function publicApprovalView(approval) {
+	const view = {
+		requestId: approval.requestId,
+		status: approval.status,
+		sideEffect: approval.sideEffect,
+		action: approval.action,
+		target: approval.target,
+		summary: approval.summary,
+		impact: approval.impact,
+		parametersDigest: approval.parametersDigest,
+		requestedAt: approval.requestedAt,
+		requestedBy: approval.requestedBy,
+		expiresAt: approval.expiresAt,
+	};
+	for (const key of ["decidedAt", "decidedBy", "consumedAt", "consumed", "reason", "decision"]) {
+		if (approval[key] !== undefined) view[key] = approval[key];
+	}
+	return view;
+}
+
+function expireApproval(approval, nowMs = Date.now()) {
+	if (approval.status !== "pending") return false;
+	const expiresMs = Date.parse(approval.expiresAt ?? "");
+	if (Number.isFinite(expiresMs) && expiresMs > nowMs) return false;
+	approval.status = "expired";
+	approval.decidedAt = nowIso();
+	approval.reason = "Approval request expired before user confirmation";
+	return true;
+}
+
+function invalidatePendingApprovals(runtime, status, reason, sourceSession) {
+	const now = nowIso();
+	let invalidated;
+	for (const approval of runtime.record.approvals ?? []) {
+		if (approval.status !== "pending") continue;
+		approval.status = status;
+		approval.decidedAt = now;
+		approval.decidedBy = normalizeSession(sourceSession);
+		approval.reason = reason;
+		invalidated = approval;
+	}
+	if (invalidated && runtime.record.card?.approval?.requestId === invalidated.requestId) {
+		runtime.record.card = {
+			...runtime.record.card,
+			approval: publicApprovalView(invalidated),
+			updatedAt: now,
+		};
+	}
+	return invalidated;
+}
+
+function createApprovalRequest(
+	runtime,
+	{ action, sideEffect, target, summary, impact, parameters, sourceSession, previousStatus },
+) {
+	const card = runtime.record.card;
+	const now = nowIso();
+	runtime.record.approvals = Array.isArray(runtime.record.approvals) ? runtime.record.approvals : [];
+	const generation = runtime.record.generation ?? 0;
+	const digest = digestValue(parameters);
+
+	for (const approval of runtime.record.approvals) expireApproval(approval);
+
+	let approval = [...runtime.record.approvals]
+		.reverse()
+		.find(
+			(candidate) =>
+				candidate.status === "pending" &&
+				candidate.action === action &&
+				candidate.sideEffect === sideEffect &&
+				candidate.target === target &&
+				candidate.parametersDigest === digest &&
+				(candidate.generation ?? 0) === generation &&
+				candidate.runId === card.runId,
+		);
+
+	let created = false;
+	if (!approval) {
+		for (const candidate of runtime.record.approvals) {
+			if (candidate.status !== "pending") continue;
+			candidate.status = "superseded";
+			candidate.decidedAt = now;
+			candidate.decidedBy = normalizeSession(sourceSession);
+			candidate.reason = "Superseded by changed action parameters or target";
+		}
+		approval = {
+			requestId: `appr-${crypto.randomUUID()}`,
+			taskId: runtime.taskId,
+			runId: card.runId,
+			action,
+			sideEffect,
+			target,
+			summary,
+			impact,
+			parameters: { ...parameters },
+			parametersDigest: digest,
+			requestedAt: now,
+			requestedBy: normalizeSession(sourceSession),
+			expiresAt: new Date(Date.now() + approvalTtlMs()).toISOString(),
+			status: "pending",
+			generation,
+			previousStatus: previousStatus ?? (card.status === "awaiting-approval" ? runtime.record.previousStatus : card.status),
+		};
+		runtime.record.approvals.push(approval);
+		created = true;
+	}
+
+	const effectivePrevious =
+		approval.previousStatus ?? previousStatus ?? runtime.record.previousStatus ?? card.status;
+	if (effectivePrevious && effectivePrevious !== "awaiting-approval") {
+		runtime.record.previousStatus = effectivePrevious;
+	} else if (card.status !== "awaiting-approval" && card.status) {
+		runtime.record.previousStatus = card.status;
+	}
+
+	runtime.record.card = {
+		...card,
+		status: "awaiting-approval",
+		sideEffect,
+		approval: publicApprovalView(approval),
+		reason:
+			action === "cleanup"
+				? "Awaiting user approval for controlled-delivery side effect: cleanup"
+				: `Awaiting user approval for ${sideEffect} side effect: ${action}`,
+		nextActions: [
+			"Confirm or reject the pending approval in an active Pi UI; the action does not execute without user confirmation",
+		],
+		updatedAt: now,
+	};
+	persistRecord(runtime);
+	if (created) auditAction(runtime, `approval-requested:${action}`, sourceSession);
+	return approval;
 }
 
 function auditAction(runtime, action, sourceSession) {
@@ -943,8 +1345,9 @@ function resolveRunTimeoutMs(input) {
 function cardWorkspace(runtime, input, exec) {
 	const existing = runtime.record.card?.workspace ?? {};
 	const workspace = {
+		...existing,
 		strategy: existing.strategy ?? "read-only",
-		cwd: existing.cwd ?? input?.cwd ?? process.cwd(),
+		cwd: existing.cwd ?? input?.runCwd ?? input?.cwd ?? process.cwd(),
 	};
 	const sessionFile = existing.sessionFile ?? exec?.resolveSessionFile();
 	if (sessionFile) workspace.sessionFile = sessionFile;
@@ -1595,8 +1998,14 @@ function finalizeBlocked(runtime, reason, options = {}) {
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
+		sideEffect: existing.sideEffect,
+		approval: existing.approval,
+		cleanup: existing.cleanup,
 		workspace: { ...(existing.workspace ?? {}) },
 		output: existing.result?.output ?? "",
+		candidateCommit: existing.result?.candidateCommit ?? existing.candidateCommit,
+		reviewedCommit: existing.result?.reviewedCommit ?? existing.reviewedCommit,
+		review: existing.result?.review ?? existing.review,
 		validation: {
 			validator: options.validator ?? "task-dependency-gate-v1",
 			passed: false,
@@ -1619,12 +2028,172 @@ function finalizeBlocked(runtime, reason, options = {}) {
 	return cardView(runtime);
 }
 
+function evaluateReviewCompletion({
+	runtime,
+	existing,
+	workspace,
+	input,
+	finalText,
+	evidence,
+	limitations,
+	validationPassed,
+}) {
+	const reviewContext = input?.reviewContext;
+	if (!reviewContext) return {};
+	if (!validationPassed) return {};
+	if (
+		existing.role !== "reviewer" ||
+		existing.taskId === reviewContext.targetTaskId ||
+		existing.runId === reviewContext.targetRunId
+	) {
+		return {
+			status: "blocked",
+			reason: "Self-review is forbidden: review requires an independent reviewer Task Run and Executor",
+			nextActions: ["Create a separate reviewer Task Run for the candidate commit"],
+			validationPassed: false,
+		};
+	}
+	const target = findRuntime(runtime.scope, {
+		taskId: reviewContext.targetTaskId,
+		runId: reviewContext.targetRunId,
+	});
+	const targetCard = target?.record?.card;
+	const targetCandidate = targetCard?.result?.candidateCommit ?? targetCard?.candidateCommit;
+	if (
+		!target ||
+		targetCard?.status !== "completed" ||
+		!targetCandidate ||
+		targetCandidate.sha !== reviewContext.candidateCommit?.sha
+	) {
+		return {
+			status: "blocked",
+			reason: `Reviewed Commit binding failed: candidate commit ${reviewContext.candidateCommit?.sha ?? "unknown"} is no longer the completed implementer candidate`,
+			nextActions: ["Create a new implementer Task Run and request a fresh independent review"],
+			validationPassed: false,
+		};
+	}
+	if (
+		targetCard.workspace?.sessionFile &&
+		workspace.sessionFile &&
+		targetCard.workspace.sessionFile === workspace.sessionFile
+	) {
+		return {
+			status: "blocked",
+			reason: "Self-review is forbidden: reviewer must use an independent Task Run, Executor and session",
+			nextActions: ["Create a separate reviewer Task Run"],
+			validationPassed: false,
+		};
+	}
+	const repositoryRoot =
+		targetCard.workspace?.repositoryRoot ?? workspace.repositoryRoot ?? input.cwd;
+	const commitSha = targetCandidate.sha;
+	const commitCheck = runGit(repositoryRoot, ["cat-file", "-e", `${commitSha}^{commit}`], {
+		allowFailure: true,
+	});
+	if (!commitCheck.ok) {
+		return {
+			status: "blocked",
+			reason: `Reviewed Commit binding failed: commit ${commitSha} no longer exists in the repository`,
+			nextActions: ["Create a new implementer Task Run and request a fresh independent review"],
+			validationPassed: false,
+		};
+	}
+	const baseCommit = reviewContext.baseState?.commit ?? targetCandidate.baseCommit;
+	const scope = buildReviewScope(repositoryRoot, baseCommit, commitSha);
+	const originalScope = reviewContext.reviewScope ?? {};
+	const scopeMatches =
+		scope.diffDigest === originalScope.diffDigest &&
+		JSON.stringify(scope.changedFiles) === JSON.stringify(originalScope.changedFiles ?? []);
+	if (!scopeMatches) {
+		return {
+			status: "blocked",
+			reason: `Reviewed Commit binding failed: review scope for ${commitSha} drifted from the recorded scope`,
+			nextActions: ["Request a fresh review against the exact candidate commit"],
+			validationPassed: false,
+		};
+	}
+	const decision = classifyReviewConclusion(finalText);
+	const files = scope.changedFiles.map((entry) => `${entry.status}:${entry.path}`).join(", ") || "(none)";
+	const reviewEvidence = [
+		`Independent reviewer Task Run ${existing.taskId}/${existing.runId} (Executor session ${workspace.sessionFile}) is distinct from implementer Task Run ${reviewContext.targetTaskId}/${reviewContext.targetRunId}`,
+		`Commit identity bound: ${commitSha}`,
+		`Review scope bound: Base State ${baseCommit}..${commitSha}; files ${files}; diff digest ${scope.diffDigest}`,
+		...(targetCard.workspace?.sessionFile
+			? [`Implementer persistent session retained: ${targetCard.workspace.sessionFile}`]
+			: []),
+		`Review conclusion: ${decision}`,
+	];
+	evidence.push(...reviewEvidence);
+	const review = {
+		decision,
+		summary:
+			decision === "approved"
+				? "Reviewer approved the exact candidate commit and scope"
+				: "Reviewer rejected the candidate commit",
+		commit: { ...targetCandidate },
+		reviewScope: { ...scope },
+		targetTaskId: reviewContext.targetTaskId,
+		targetRunId: reviewContext.targetRunId,
+		targetRole: "implementer",
+		targetSessionFile: targetCard.workspace?.sessionFile ?? null,
+		reviewerTaskId: existing.taskId,
+		reviewerRunId: existing.runId,
+		reviewerRole: "reviewer",
+		reviewerSessionFile: workspace.sessionFile ?? null,
+		evaluatedAt: nowIso(),
+	};
+	if (decision !== "approved") {
+		pushUnique(limitations, "Reviewer did not approve the candidate commit; no Reviewed Commit was formed");
+		return {
+			review,
+			status: "blocked",
+			reason: `Reviewer rejected candidate commit ${commitSha}`,
+			nextActions: [
+				"Address the review findings with a new implementer Task Run; rejected candidate is not a Reviewed Commit",
+			],
+			validationPassed: false,
+		};
+	}
+	const tree = runGit(repositoryRoot, ["rev-parse", `${commitSha}^{tree}`]).stdout;
+	const reviewedCommit = {
+		sha: commitSha,
+		commitSha,
+		commitId: commitSha,
+		baseState: { ...(reviewContext.baseState ?? {}) },
+		commit: {
+			sha: commitSha,
+			tree,
+			branch: targetCandidate.branch,
+			baseCommit,
+		},
+		conclusion: "approved",
+		reviewConclusion: "approved",
+		reviewScope: { ...scope },
+		verificationEvidence: [...evidence],
+		reviewer: {
+			taskId: existing.taskId,
+			runId: existing.runId,
+			role: "reviewer",
+			sessionFile: workspace.sessionFile ?? null,
+		},
+		implementer: {
+			taskId: reviewContext.targetTaskId,
+			runId: reviewContext.targetRunId,
+			role: "implementer",
+			sessionFile: targetCard.workspace?.sessionFile ?? null,
+			candidateCommit: { ...targetCandidate },
+		},
+		reviewedAt: nowIso(),
+	};
+	return { review, reviewedCommit, status: "completed", validationPassed: true };
+}
+
 function finalizeNormal(runtime, exec, input, outcome) {
 	const existing = runtime.record.card;
 	const workspace = cardWorkspace(runtime, input, exec);
 	const sessionFile = workspace.sessionFile;
 	const finalText = outcome.finalText ?? "";
-	const failureReason = outcome.failureReason;
+	let failureReason = outcome.failureReason;
 	const evidence = [];
 	const limitations = [];
 	const dependencies = existing.dependencies ?? [];
@@ -1655,7 +2224,7 @@ function finalizeNormal(runtime, exec, input, outcome) {
 	if (stderr && failureReason) limitations.push(`Pi RPC stderr: ${stderr}`);
 
 	const detectedRefs = detectResultReferences({
-		cwd: input.cwd,
+		cwd: input.runCwd ?? input.cwd,
 		snapshot: outcome.snapshot,
 		existing,
 		finalText,
@@ -1671,16 +2240,75 @@ function finalizeNormal(runtime, exec, input, outcome) {
 		evidence.push(`Commit references recorded: ${commits.map((item) => item.ref).join(", ")}`);
 	}
 
-	const validationPassed =
+	let validationPassed =
 		!failureReason &&
 		Boolean(finalText.trim()) &&
 		Boolean(sessionFile && fs.existsSync(sessionFile) && fs.statSync(sessionFile).size > 0);
 
+	let candidateCommit = existing.result?.candidateCommit ?? existing.candidateCommit;
+	if (validationPassed && existing.role === "implementer" && workspace.isolation === "git-worktree") {
+		try {
+			const created = createCandidateCommit(workspace.worktree, {
+				taskId: existing.taskId,
+				runId: existing.runId,
+				branch: workspace.branch,
+				baseCommit: workspace.baseState?.commit,
+				repositoryRoot: workspace.repositoryRoot,
+			});
+			if (created) {
+				candidateCommit = created;
+				evidence.push(
+					`Candidate commit created: ${created.sha} on branch ${created.branch} from Base State ${created.baseCommit}`,
+				);
+			} else {
+				pushUnique(limitations, "Implementer produced no file changes; no candidate commit was created");
+			}
+			if (/reviewed\s+commit/i.test(finalText)) {
+				evidence.push(
+					"Implementation output cannot declare a Reviewed Commit; a separate reviewer Task Run is required",
+				);
+			}
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			failureReason = `Candidate commit creation failed: ${reason}`;
+			validationPassed = false;
+			evidence.push(`Candidate commit creation failed: ${reason}`);
+		}
+	}
+
 	let status = failureReason ? "failed" : "completed";
 	let reason = failureReason;
+	let nextActions =
+		status === "completed"
+			? []
+			: [
+					status === "blocked"
+						? "Resolve the blocked reason before retrying"
+						: "Inspect the run evidence; retry creates a new Task Run",
+				];
 	if (status === "completed" && !validationPassed) {
 		status = "blocked";
 		reason = `Result Validator rejected the Task Run: ${limitations.join("; ") || "missing evidence"}`;
+	}
+	let review;
+	let reviewedCommit;
+	if (status === "completed" && validationPassed && input?.reviewContext) {
+		const reviewResult = evaluateReviewCompletion({
+			runtime,
+			existing,
+			workspace,
+			input,
+			finalText,
+			evidence,
+			limitations,
+			validationPassed,
+		});
+		if (reviewResult.status) status = reviewResult.status;
+		if (reviewResult.reason) reason = reviewResult.reason;
+		if (reviewResult.nextActions) nextActions = reviewResult.nextActions;
+		if (reviewResult.validationPassed !== undefined) validationPassed = reviewResult.validationPassed;
+		review = reviewResult.review;
+		reviewedCommit = reviewResult.reviewedCommit;
 	}
 
 	runtime.record.card = makeCard({
@@ -1694,22 +2322,21 @@ function finalizeNormal(runtime, exec, input, outcome) {
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
+		sideEffect: existing.sideEffect,
+		approval: existing.approval,
+		cleanup: existing.cleanup,
 		workspace,
 		output: finalText,
+		candidateCommit,
+		reviewedCommit,
+		review,
 		validation: {
 			validator: "minimal-read-only-v1",
 			passed: validationPassed,
 			evidence,
 		},
 		limitations,
-		nextActions:
-			status === "completed"
-				? []
-				: [
-						status === "blocked"
-							? "Resolve the blocked reason before retrying"
-							: "Inspect the run evidence; retry creates a new Task Run",
-					],
+		nextActions,
 		reason,
 		sourceSession: existing.sourceSession,
 		dependencies,
@@ -1717,6 +2344,7 @@ function finalizeNormal(runtime, exec, input, outcome) {
 		commits,
 		createdAt: existing.createdAt,
 	});
+	if (reviewedCommit) reviewedCommit.verificationEvidence = [...evidence];
 	persistRecord(runtime);
 	notifyWaiters(runtime);
 	return cardView(runtime);
@@ -1741,8 +2369,14 @@ function finalizeFailed(runtime, exec, input, error) {
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
+		sideEffect: existing.sideEffect,
+		approval: existing.approval,
+		cleanup: existing.cleanup,
 		workspace,
 		output: existing.result?.output || exec?.getPartialText?.() || "",
+		candidateCommit: existing.result?.candidateCommit ?? existing.candidateCommit,
+		reviewedCommit: existing.result?.reviewedCommit ?? existing.reviewedCommit,
+		review: existing.result?.review ?? existing.review,
 		validation: { validator: "minimal-read-only-v1", passed: false, evidence },
 		limitations,
 		nextActions: ["Inspect the failure reason and start a new Task Run"],
@@ -1780,8 +2414,14 @@ function finalizeSuspended(runtime, exec, input, pauseResult) {
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
+		sideEffect: existing.sideEffect,
+		approval: existing.approval,
+		cleanup: existing.cleanup,
 		workspace,
 		output,
+		candidateCommit: existing.result?.candidateCommit ?? existing.candidateCommit,
+		reviewedCommit: existing.result?.reviewedCommit ?? existing.reviewedCommit,
+		review: existing.result?.review ?? existing.review,
 		validation: { validator: "minimal-read-only-v1", passed: false, evidence },
 		limitations,
 		nextActions: ["Use resume to continue this Task Run"],
@@ -1857,8 +2497,14 @@ function finalizeTerminated(runtime, exec, input, terminal) {
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
+		sideEffect: existing.sideEffect,
+		approval: existing.approval,
+		cleanup: existing.cleanup,
 		workspace,
 		output: partial,
+		candidateCommit: existing.result?.candidateCommit ?? existing.candidateCommit,
+		reviewedCommit: existing.result?.reviewedCommit ?? existing.reviewedCommit,
+		review: existing.result?.review ?? existing.review,
 		validation: { validator: "minimal-read-only-v1", passed: false, evidence },
 		limitations,
 		nextActions: ["Create a new Task Run to redo this work"],
@@ -1968,6 +2614,9 @@ function startRunLoop(runtime, input, prompt) {
 					providerSelection: existing.providerSelection,
 					bundle: existing.bundle,
 					capabilities: existing.capabilities,
+					sideEffect: existing.sideEffect,
+					approval: existing.approval,
+					cleanup: existing.cleanup,
 					workspace,
 					validation: { validator: "minimal-read-only-v1", passed: false, evidence: [`Supervisor failed to run Task Run: ${reason}`] },
 					limitations: ["Task Run state could not be finalized"],
@@ -2012,18 +2661,19 @@ async function runLoop(runtime, input, prompt) {
 	const timeoutMs = resolveRunTimeoutMs(input);
 	let timeoutTimer;
 	let exec;
+	const resultCwd = input.runCwd ?? input.cwd;
 	const snapshot =
 		roleProfile.workspaceStrategy && roleProfile.workspaceStrategy !== "read-only"
 			? {
-					files: captureWorkspaceSnapshot(input.cwd),
-					gitHead: captureGitHead(input.cwd),
+					files: captureWorkspaceSnapshot(resultCwd),
+					gitHead: captureGitHead(resultCwd),
 				}
 			: undefined;
 
 	try {
 		exec = createRpcExecutor({
 			runAgentDir: agentDir,
-			cwd: input.cwd,
+			cwd: input.runCwd ?? input.cwd,
 			model: input.model,
 			thinkingLevel: input.thinkingLevel,
 			roleProfile,
@@ -2238,8 +2888,14 @@ function maybeStartQueuedDependency(runtime) {
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
+		sideEffect: existing.sideEffect,
+		approval: existing.approval,
+		cleanup: existing.cleanup,
 		workspace: { ...(existing.workspace ?? {}) },
 		output: existing.result?.output ?? "",
+		candidateCommit: existing.result?.candidateCommit ?? existing.candidateCommit,
+		reviewedCommit: existing.result?.reviewedCommit ?? existing.reviewedCommit,
+		review: existing.result?.review ?? existing.review,
 		validation: {
 			validator: existing.validation?.validator ?? "capability-provider-preflight-v1",
 			passed: false,
@@ -2254,18 +2910,199 @@ function maybeStartQueuedDependency(runtime) {
 		createdAt: existing.createdAt,
 	});
 	persistRecord(runtime);
+	const dependencyTaskIds = specs.map((spec) => spec.taskId);
 	const releaseInput = {
 		...input,
 		dependencySpecs: specs,
 		explicitReferences,
-		dependencyTaskIds: specs.map((spec) => spec.taskId),
+		dependencyTaskIds,
+		dependencyReferences: referenceCheck.references,
 	};
-	startRunLoop(runtime, releaseInput, buildTaskPrompt(input.task ?? "", dependencyViews, referenceCheck.references));
+	const hasApprovalSideEffect =
+		existing.sideEffect === "controlled-delivery" || existing.sideEffect === "external-action";
+	if (hasApprovalSideEffect) {
+		createApprovalRequest(runtime, {
+			action: "run",
+			sideEffect: existing.sideEffect,
+			target: existing.provider,
+			summary: `Run ${existing.role} task using Provider ${existing.provider}`,
+			impact: `Starts a Pi RPC Executor that may perform a ${existing.sideEffect} side effect: ${input.task ?? ""}`,
+			parameters: {
+				action: "run",
+				taskId: existing.taskId,
+				runId: existing.runId,
+				role: existing.role,
+				provider: existing.provider,
+				bundle: existing.bundle,
+				capabilities: existing.capabilities,
+				task: input.task ?? "",
+				cwd: input.cwd,
+				...(dependencyTaskIds.length > 0 ? { dependsOn: dependencyTaskIds } : {}),
+				...(explicitReferences.length > 0 ? { references: explicitReferences } : {}),
+			},
+			sourceSession: existing.sourceSession,
+			previousStatus: "running",
+		});
+		return;
+	}
+	const taskPrompt = buildTaskPrompt(input.task ?? "", dependencyViews, referenceCheck.references);
+	const prompt = input.reviewContext ? buildReviewPrompt(taskPrompt, input.reviewContext) : taskPrompt;
+	startRunLoop(runtime, releaseInput, prompt);
+}
+
+function normalizeReviewScopeParam(value) {
+	if (value === undefined || value === null) return undefined;
+	if (typeof value === "string") return value.trim() || undefined;
+	if (Array.isArray(value)) return value.map((item) => String(item)).join(", ");
+	if (typeof value === "object") return JSON.stringify(value);
+	return String(value);
+}
+
+function pickNonEmptyString(...values) {
+	for (const value of values) {
+		if (typeof value === "string" && value.trim()) return value.trim();
+	}
+	return undefined;
+}
+
+function detectReviewIntent(params, action, cwd, roleName) {
+	const explicitAction = action === "review";
+	if (!explicitAction && roleName !== "reviewer") return undefined;
+	let targetTaskId = pickNonEmptyString(params.targetTaskId, params.reviewTaskId);
+	let targetRunId = pickNonEmptyString(params.targetRunId, params.reviewRunId);
+	let commit = pickNonEmptyString(params.commit, params.candidateCommit);
+	if (explicitAction || action === "run" || action === "start") {
+		targetTaskId = targetTaskId ?? pickNonEmptyString(params.taskId);
+		targetRunId = targetRunId ?? pickNonEmptyString(params.runId);
+	}
+	if (!explicitAction && roleName === "reviewer" && !targetTaskId && !targetRunId && !commit) {
+		const text = typeof params.task === "string" ? params.task : "";
+		const idMatch = text.match(/\b(task-[0-9a-fA-F-]{8,}|run-[0-9a-fA-F-]{8,})\b/);
+		if (idMatch) {
+			if (idMatch[1].startsWith("task-")) targetTaskId = idMatch[1];
+			else targetRunId = idMatch[1];
+		} else {
+			const shaMatch = text.match(/\b[0-9a-f]{40}\b/);
+			if (shaMatch) {
+				commit = shaMatch[0];
+				const scope = makeScope(cwd);
+				const found = loadScopeRuntimes(scope).find((runtime) => {
+					const candidate =
+						runtime.record.card?.result?.candidateCommit ?? runtime.record.card?.candidateCommit;
+					return candidate?.sha === commit;
+				});
+				if (found) targetTaskId = found.taskId;
+			}
+		}
+	}
+	if (!explicitAction && !targetTaskId && !targetRunId && !commit) return undefined;
+	return {
+		targetTaskId,
+		targetRunId,
+		commit,
+		requestedScope: normalizeReviewScopeParam(params.reviewScope ?? params.scope),
+	};
+}
+
+function resolveReviewTarget(intent, scope) {
+	if (!intent.targetTaskId && !intent.targetRunId && !intent.commit) {
+		return {
+			ok: false,
+			reason: "Review requires a target implementer Task ID, Run ID or candidate commit",
+			nextActions: ["Pass the implementer Task ID/Run ID from its Result Card"],
+		};
+	}
+	let target = findRuntime(scope, { taskId: intent.targetTaskId, runId: intent.targetRunId });
+	if (!target && intent.commit) {
+		target = loadScopeRuntimes(scope).find((runtime) => {
+			const candidate = runtime.record.card?.result?.candidateCommit ?? runtime.record.card?.candidateCommit;
+			return candidate?.sha === intent.commit;
+		});
+	}
+	if (!target) {
+		return {
+			ok: false,
+			reason: "Review target Task Run not found in current Task Scope",
+			nextActions: ["Use status/list to select a completed implementer Task Run in this Task Scope"],
+		};
+	}
+	const card = target.record.card;
+	if (card.role !== "implementer") {
+		return {
+			ok: false,
+			reason: `Review target ${target.taskId}/${card.runId} is a ${card.role} Task Run, not an implementer candidate; self-review and non-candidate targets are blocked`,
+			nextActions: ["Request review only for a completed implementer Task Run with a candidate commit"],
+		};
+	}
+	if (card.status !== "completed") {
+		return {
+			ok: false,
+			reason: `Cannot review ${card.status} implementer Task Run ${target.taskId}; only completed candidate commits can be reviewed`,
+			nextActions: ["Create a new implementer Task Run that completes with a candidate commit"],
+		};
+	}
+	const candidate = card.result?.candidateCommit ?? card.candidateCommit;
+	if (!candidate?.sha) {
+		return {
+			ok: false,
+			reason: `Implementer Task Run ${target.taskId} has no candidate commit to review`,
+			nextActions: ["Create a new implementer Task Run that produces a candidate commit"],
+		};
+	}
+	if (intent.commit && intent.commit.toLowerCase() !== candidate.sha.toLowerCase()) {
+		return {
+			ok: false,
+			reason: `Review commit identity mismatch: requested ${intent.commit} does not match candidate commit ${candidate.sha}`,
+			nextActions: ["Pass the exact candidate commit identity from the implementer Result Card"],
+		};
+	}
+	const repositoryRoot = card.workspace?.repositoryRoot ?? target.record.input?.cwd;
+	if (!repositoryRoot) {
+		return {
+			ok: false,
+			reason: `Candidate commit ${candidate.sha} has no recorded repository for review`,
+			nextActions: ["Create a new implementer Task Run in a Git repository"],
+		};
+	}
+	const commitCheck = runGit(repositoryRoot, ["cat-file", "-e", `${candidate.sha}^{commit}`], {
+		allowFailure: true,
+	});
+	if (!commitCheck.ok) {
+		return {
+			ok: false,
+			reason: `Candidate commit ${candidate.sha} no longer exists in repository ${repositoryRoot}`,
+			nextActions: ["Create a new implementer Task Run and request a fresh review"],
+		};
+	}
+	const baseState = { ...(card.workspace?.baseState ?? {}) };
+	if (!baseState.kind) baseState.kind = "git";
+	if (!baseState.commit) baseState.commit = candidate.baseCommit;
+	if (!baseState.repositoryRoot) baseState.repositoryRoot = repositoryRoot;
+	let reviewScope;
+	try {
+		reviewScope = buildReviewScope(repositoryRoot, baseState.commit, candidate.sha);
+	} catch (error) {
+		const reason = error instanceof Error ? error.message : String(error);
+		return {
+			ok: false,
+			reason: `Cannot compute review scope for candidate commit ${candidate.sha}: ${reason}`,
+			nextActions: ["Verify the Base State and candidate commit in the target repository"],
+		};
+	}
+	return {
+		ok: true,
+		target,
+		candidate,
+		repositoryRoot,
+		baseState,
+		scope: reviewScope,
+		requestedScope: intent.requestedScope,
+	};
 }
 
 function createTaskRun(params, action) {
-	const roleName = typeof params.role === "string" && params.role ? params.role : "scout";
-	const task = typeof params.task === "string" ? params.task : "";
+	let roleName = typeof params.role === "string" && params.role ? params.role : "scout";
+	let task = typeof params.task === "string" ? params.task : "";
 	const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : process.cwd();
 	const model = params.model;
 	const thinkingLevel = typeof params.thinkingLevel === "string" ? params.thinkingLevel : undefined;
@@ -2273,6 +3110,19 @@ function createTaskRun(params, action) {
 	const rawTimeout = params.timeoutMs ?? params.timeout;
 	const timeoutMs =
 		rawTimeout !== undefined && rawTimeout !== null ? parseTimeoutMs({ timeoutMs: rawTimeout }) : undefined;
+
+	const intent = detectReviewIntent(params, action, cwd, roleName);
+	let reviewIntent;
+	if (
+		action === "review" ||
+		(roleName === "reviewer" && intent && (intent.targetTaskId || intent.targetRunId || intent.commit))
+	) {
+		reviewIntent = intent ?? { requestedScope: normalizeReviewScopeParam(params.reviewScope ?? params.scope) };
+		roleName = "reviewer";
+		if (!task.trim()) {
+			task = "Review the candidate commit against its Base State and report a conclusion.";
+		}
+	}
 	const roleProfile = BUILTIN_ROLES[roleName];
 	const normalizedDependencies = normalizeTaskDependencies(params);
 	const dependencySpecs = normalizedDependencies.specs;
@@ -2286,36 +3136,62 @@ function createTaskRun(params, action) {
 	const baseWorkspace = { strategy: roleProfile?.workspaceStrategy ?? "read-only", cwd };
 	const timeoutFields = timeoutMs !== undefined ? { timeoutMs } : {};
 
-	const blocked = validateTaskParams({ roleName, task, model, cwd });
-	if (blocked) {
+	const registerBlocked = ({
+		reason,
+		nextActions,
+		validator = "minimal-read-only-v1",
+		evidence,
+		limitations = ["Task did not complete"],
+		workspace = baseWorkspace,
+		selectionInfo,
+		dependencies,
+	}) => {
+		const cardExtras = selectionInfo
+			? {
+					...(selectionInfo.bundle ? { bundle: selectionInfo.bundle } : {}),
+					...(selectionInfo.capabilities ? { capabilities: selectionInfo.capabilities } : {}),
+					...(selectionInfo.candidates ? { candidates: selectionInfo.candidates } : {}),
+					...(selectionInfo.requestedProvider ? { requestedProvider: selectionInfo.requestedProvider } : {}),
+				}
+			: {};
 		const card = makeCard({
 			taskId,
 			runId,
 			status: "blocked",
 			role: roleName,
 			model,
-			workspace: baseWorkspace,
+			...cardExtras,
+			workspace,
 			validation: {
-				validator: "minimal-read-only-v1",
+				validator,
 				passed: false,
-				evidence: [blocked.reason],
+				evidence: [...new Set(evidence ?? [reason])],
 			},
-			limitations: ["Task did not complete"],
-			nextActions: blocked.nextActions,
-			reason: blocked.reason,
+			limitations,
+			nextActions,
+			reason,
 			sourceSession,
+			...(dependencies ? { dependencies } : {}),
 		});
 		const record = {
 			version: 1,
 			scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
-			input: { ...params, cwd, ...timeoutFields, ...dependencyFields },
+			input: {
+				...params,
+				role: roleName,
+				task,
+				cwd,
+				...timeoutFields,
+				...dependencyFields,
+				...(selectionInfo?.selectionInput ?? {}),
+			},
 			card,
 			audit: [],
 		};
 		const runtime = registerRuntime(scope, taskId, record);
 		auditAction(runtime, action, sourceSession);
 		return runtime;
-	}
+	};
 
 	const dependencyState = resolveTaskDependencies(scope, dependencySpecs);
 	const dependencyFailures = dependencyFailureReasons(dependencyState);
@@ -2343,13 +3219,32 @@ function createTaskRun(params, action) {
 		const record = {
 			version: 1,
 			scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
-			input: { ...params, cwd, ...timeoutFields, ...dependencyFields },
+			input: { ...params, role: roleName, task, cwd, ...timeoutFields, ...dependencyFields },
 			card,
 			audit: [],
 		};
 		const runtime = registerRuntime(scope, taskId, record);
 		auditAction(runtime, action, sourceSession);
 		return runtime;
+	}
+
+	const blocked = validateTaskParams({ roleName, task, model, cwd });
+	if (blocked) {
+		return registerBlocked({ reason: blocked.reason, nextActions: blocked.nextActions });
+	}
+
+	let reviewPreflight;
+	if (reviewIntent) {
+		reviewPreflight = resolveReviewTarget(reviewIntent, scope);
+		if (!reviewPreflight.ok) {
+			return registerBlocked({
+				reason: reviewPreflight.reason,
+				nextActions: reviewPreflight.nextActions,
+				validator: "code-workspace-review-v1",
+				evidence: [reviewPreflight.reason],
+				limitations: ["Task Run was blocked before independent reviewer Executor start"],
+			});
+		}
 	}
 
 	const requestedCapabilities = collectRequestedCapabilities(params);
@@ -2372,57 +3267,105 @@ function createTaskRun(params, action) {
 
 	if (!selection.ok) {
 		const evidence = [selection.reason, ...(selection.evidence ?? [])].filter(Boolean);
-		const card = makeCard({
-			taskId,
-			runId,
-			status: "blocked",
-			role: roleName,
-			model,
-			bundle: selection.bundle,
-			capabilities: selection.requiredCapabilities,
-			candidates: selection.candidates,
-			requestedProvider: selection.requestedProvider ?? requestedProvider,
-			workspace: baseWorkspace,
-			validation: {
-				validator: "capability-provider-preflight-v1",
-				passed: false,
-				evidence: [...new Set(evidence)],
-			},
-			limitations: ["Task Run was blocked before Executor start"],
-			nextActions: selection.nextActions ?? ["Use action providers to inspect the Provider Registry"],
+		return registerBlocked({
 			reason: selection.reason,
-			sourceSession,
+			nextActions: selection.nextActions ?? ["Use action providers to inspect the Provider Registry"],
+			validator: "capability-provider-preflight-v1",
+			evidence,
+			limitations: ["Task Run was blocked before Executor start"],
 			dependencies: dependencyState.resolved.map((upstream) => dependencyCardView(upstream.record.card)),
-		});
-		const record = {
-			version: 1,
-			scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
-			input: {
-				...params,
-				cwd,
-				...timeoutFields,
-				...dependencyFields,
-				selection: {
-					requiredCapabilities: selection.requiredCapabilities,
-					bundle: selection.bundle,
-					requestedProvider: selection.requestedProvider ?? requestedProvider,
+			selectionInfo: {
+				bundle: selection.bundle,
+				capabilities: selection.requiredCapabilities,
+				candidates: selection.candidates,
+				requestedProvider: selection.requestedProvider ?? requestedProvider,
+				selectionInput: {
+					selection: {
+						requiredCapabilities: selection.requiredCapabilities,
+						bundle: selection.bundle,
+						requestedProvider: selection.requestedProvider ?? requestedProvider,
+					},
 				},
 			},
-			card,
-			audit: [],
-		};
-		const runtime = registerRuntime(scope, taskId, record);
-		auditAction(runtime, action, sourceSession);
-		return runtime;
+		});
 	}
+
+	let workspace = baseWorkspace;
+	if (CODE_ROLES.has(roleName)) {
+		const gitInfo = reviewPreflight
+			? {
+					repositoryRoot: reviewPreflight.repositoryRoot,
+					baseCommit: reviewPreflight.baseState?.commit ?? reviewPreflight.candidate.baseCommit,
+					baseBranch: reviewPreflight.baseState?.branch ?? null,
+					dirty: Boolean(reviewPreflight.baseState?.dirty),
+					statusEntries: reviewPreflight.baseState?.workspaceState?.entries ?? [],
+				}
+			: detectGitWorkspace(cwd);
+		if (gitInfo) {
+			if (!gitInfo.baseCommit) {
+				return registerBlocked({
+					reason: "Git repository has no Base State commit for this code Task Run",
+					nextActions: ["Commit a Base State before delegating a code Task Run"],
+					validator: "code-workspace-review-v1",
+					evidence: ["Git repository HEAD could not be resolved"],
+					limitations: ["Task Run was blocked before Run Workspace allocation"],
+				});
+			}
+			try {
+				const baseState = reviewPreflight
+					? {
+							...(reviewPreflight.baseState ?? {}),
+							kind: "git",
+							commit: gitInfo.baseCommit,
+							repositoryRoot: reviewPreflight.repositoryRoot,
+						}
+					: baseStateFromGit(gitInfo);
+				workspace = createGitRunWorkspace({
+					runtimeDir: taskDir(scope, taskId),
+					runId,
+					roleStrategy: roleProfile?.workspaceStrategy ?? "read-only",
+					startCommit: reviewPreflight ? reviewPreflight.candidate.sha : gitInfo.baseCommit,
+					baseState,
+					branchPrefix: reviewPreflight ? "review" : "run",
+				});
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				return registerBlocked({
+					reason: `Run Workspace Git worktree creation failed: ${reason}`,
+					nextActions: ["Verify the Git repository Base State and worktree support"],
+					validator: "code-workspace-review-v1",
+					evidence: [reason],
+					limitations: ["Task Run was blocked before Executor start"],
+				});
+			}
+		}
+	}
+
+	const reviewContext = reviewPreflight?.ok
+		? {
+				targetTaskId: reviewPreflight.target.taskId,
+				targetRunId: reviewPreflight.target.record.card.runId,
+				targetRole: "implementer",
+				candidateCommit: reviewPreflight.candidate,
+				baseState: reviewPreflight.baseState,
+				reviewScope: reviewPreflight.scope,
+				...(reviewPreflight.requestedScope ? { requestedScope: reviewPreflight.requestedScope } : {}),
+			}
+		: undefined;
 
 	const provider = selection.provider;
 	const providerView = selection.providerView;
+	const sideEffect = provider.sideEffect ?? "read";
+	const requiresApproval = sideEffect === "controlled-delivery" || sideEffect === "external-action";
 	const selectionInput = {
 		...params,
+		role: roleName,
+		task,
 		cwd,
+		runCwd: workspace.cwd,
 		...timeoutFields,
 		...dependencyFields,
+		...(reviewContext ? { reviewContext } : {}),
 		selection: {
 			provider,
 			providerId: provider.id,
@@ -2454,13 +3397,29 @@ function createTaskRun(params, action) {
 			},
 			bundle: selection.bundle,
 			capabilities: selection.requiredCapabilities,
-			workspace: baseWorkspace,
+			sideEffect,
+			workspace,
+			...(reviewContext
+				? {
+						review: {
+							decision: "pending",
+							targetTaskId: reviewContext.targetTaskId,
+							targetRunId: reviewContext.targetRunId,
+							commit: reviewContext.candidateCommit,
+						},
+					}
+				: {}),
 			validation: {
 				validator: "capability-provider-preflight-v1",
 				passed: false,
 				evidence: [
 					`Task Run queued waiting for upstream dependencies: ${dependencyState.pending.map((item) => item.taskId).join(", ")}`,
 					`Provider ${provider.id} selected (${selection.autoSelected ? "single candidate auto-selected" : "explicit selection"}); Capability Probe passed`,
+					...(workspace.isolation === "git-worktree"
+						? [
+								`Git worktree ${workspace.worktree} on branch ${workspace.branch} from Base State ${workspace.baseState?.commit}`,
+							]
+						: []),
 				],
 			},
 			limitations: ["Task Run is queued waiting for upstream dependencies"],
@@ -2474,6 +3433,8 @@ function createTaskRun(params, action) {
 			input: selectionInput,
 			card,
 			audit: [],
+			approvals: [],
+			generation: 0,
 		};
 		const runtime = registerRuntime(scope, taskId, record);
 		auditAction(runtime, action, sourceSession);
@@ -2501,7 +3462,8 @@ function createTaskRun(params, action) {
 			},
 			bundle: selection.bundle,
 			capabilities: selection.requiredCapabilities,
-			workspace: baseWorkspace,
+			sideEffect,
+			workspace,
 			validation: {
 				validator: "task-dependency-gate-v1",
 				passed: false,
@@ -2519,16 +3481,24 @@ function createTaskRun(params, action) {
 			input: selectionInput,
 			card,
 			audit: [],
+			approvals: [],
+			generation: 0,
 		};
 		const runtime = registerRuntime(scope, taskId, record);
 		auditAction(runtime, action, sourceSession);
 		return runtime;
 	}
 
+	selectionInput.dependencyReferences = referenceCheck.references;
 	const dependencies = dependencyState.resolved.map((upstream) => dependencyCardView(upstream.record.card));
 	const preflightEvidence = [
-		"Task Run started in background",
+		requiresApproval
+			? `Task Run awaits approval for ${sideEffect} side effect before Executor start`
+			: "Task Run started in background",
 		`Provider ${provider.id} selected (${selection.autoSelected ? "single candidate auto-selected" : "explicit selection"}); Capability Probe passed`,
+		...(workspace.isolation === "git-worktree"
+			? [`Git worktree ${workspace.worktree} on branch ${workspace.branch} from Base State ${workspace.baseState?.commit}`]
+			: []),
 		...(dependencies.length > 0
 			? [`Upstream dependencies satisfied: ${dependencies.map((item) => item.taskId).join(", ")}`]
 			: []),
@@ -2539,7 +3509,7 @@ function createTaskRun(params, action) {
 	const card = makeCard({
 		taskId,
 		runId,
-		status: "running",
+		status: requiresApproval ? "awaiting-approval" : "running",
 		role: roleName,
 		model,
 		provider: provider.id,
@@ -2553,13 +3523,19 @@ function createTaskRun(params, action) {
 		},
 		bundle: selection.bundle,
 		capabilities: selection.requiredCapabilities,
-		workspace: baseWorkspace,
+		sideEffect,
+		workspace,
+		...(reviewContext ? { review: { decision: "pending", targetTaskId: reviewContext.targetTaskId, targetRunId: reviewContext.targetRunId, commit: reviewContext.candidateCommit } } : {}),
 		validation: {
 			validator: "capability-provider-preflight-v1",
 			passed: false,
 			evidence: preflightEvidence,
 		},
-		nextActions: ["Use status or await to observe this Task Run"],
+		nextActions: [
+			requiresApproval
+				? "Confirm or reject the pending approval in an active Pi UI"
+				: "Use status or await to observe this Task Run",
+		],
 		sourceSession,
 		dependencies,
 	});
@@ -2569,11 +3545,324 @@ function createTaskRun(params, action) {
 		input: selectionInput,
 		card,
 		audit: [],
+		approvals: [],
+		generation: 0,
 	};
 	const runtime = registerRuntime(scope, taskId, record);
 	auditAction(runtime, action, sourceSession);
-	startRunLoop(runtime, selectionInput, buildTaskPrompt(task, dependencies, referenceCheck.references));
+	if (requiresApproval) {
+		createApprovalRequest(runtime, {
+			action: "run",
+			sideEffect,
+			target: provider.id,
+			summary: `Run ${roleName} task using Provider ${provider.id}`,
+			impact: `Starts a Pi RPC Executor that may perform a ${sideEffect} side effect: ${task}`,
+			parameters: {
+				action: "run",
+				taskId,
+				runId,
+				role: roleName,
+				provider: provider.id,
+				bundle: selection.bundle,
+				capabilities: selection.requiredCapabilities,
+				task,
+				cwd,
+				...(dependencyTaskIds.length > 0 ? { dependsOn: dependencyTaskIds } : {}),
+				...(explicitReferences.length > 0 ? { references: explicitReferences } : {}),
+			},
+			sourceSession,
+			previousStatus: "running",
+		});
+		return runtime;
+	}
+	const taskPrompt = buildTaskPrompt(task, dependencies, referenceCheck.references);
+	const prompt = reviewContext ? buildReviewPrompt(taskPrompt, reviewContext) : taskPrompt;
+	startRunLoop(runtime, selectionInput, prompt);
 	return runtime;
+}
+
+function performCleanupArtifacts(runtime, sourceSession) {
+	const runDir = path.resolve(runtime.dir, "run");
+	const taskRoot = path.resolve(runtime.dir);
+	if (runDir !== path.join(taskRoot, "run")) {
+		throw new Error("Refusing to cleanup a path outside Supervisor-owned Task Run storage");
+	}
+	const existed = fs.existsSync(runDir);
+	if (existed) fs.rmSync(runDir, { recursive: true, force: true });
+	const cleanup = {
+		status: "completed",
+		action: "cleanup",
+		target: runDir,
+		removed: existed ? [runDir] : [],
+		kept: [path.join(taskRoot, "task.json")],
+		decidedBy: normalizeSession(sourceSession),
+		executedAt: nowIso(),
+		sideEffect: "controlled-delivery",
+	};
+	runtime.record.cleanup = cleanup;
+	return cleanup;
+}
+
+async function handleApply(params) {
+	const scope = makeScope(params.cwd);
+	const runtime = findRuntime(scope, params);
+	const sourceSession = normalizeSession(params.sourceSession);
+	const action = typeof params.action === "string" ? params.action.trim() : "";
+	if (!runtime) return notFoundCard(scope, params, `apply:${action || "unknown"}`);
+	if (action === "cleanup") {
+		auditAction(runtime, "cleanup", sourceSession);
+		const status = runtime.record.card.status;
+		if (status === "running" || status === "queued") {
+			return cardView(runtime, {
+				reason: `Cannot cleanup ${status} Task Run; cancel it first so the controlled action is not executed in parallel`,
+			});
+		}
+		if (status === "awaiting-approval") {
+			const approvals = [...(runtime.record.approvals ?? [])].reverse();
+			const awaitingRun = approvals.find((item) => item.action === "run" && item.status !== "superseded");
+			const awaitingCleanup = approvals.find((item) => item.action === "cleanup" && item.status !== "superseded");
+			if (awaitingRun && !awaitingCleanup) {
+				return cardView(runtime, {
+					reason: "Cannot cleanup while a Task Run approval is awaiting decision; cancel the Task Run first",
+				});
+			}
+		}
+		const runDir = path.resolve(runtime.dir, "run");
+		let target = runDir;
+		if (typeof params.target === "string" && params.target.trim()) {
+			const requestedTarget = path.resolve(params.target.trim());
+			if (requestedTarget !== runDir && !requestedTarget.startsWith(`${runDir}${path.sep}`)) {
+				return cardView(runtime, {
+					reason: "cleanup target must be Supervisor-owned Task Run artifacts, never a project or external target",
+				});
+			}
+			target = requestedTarget;
+		}
+		const previousStatus =
+			status === "awaiting-approval"
+				? runtime.record.previousStatus ??
+					[...(runtime.record.approvals ?? [])].reverse().find((item) => item.previousStatus)?.previousStatus ??
+					"completed"
+				: status;
+		const parameters = {
+			action: "cleanup",
+			taskId: runtime.taskId,
+			runId: runtime.record.card.runId,
+			target,
+		};
+		createApprovalRequest(runtime, {
+			action: "cleanup",
+			sideEffect: "controlled-delivery",
+			target,
+			summary: `Cleanup Task Run artifacts and persistent session for ${runtime.taskId}/${runtime.record.card.runId}`,
+			impact:
+				"Removes Supervisor-owned Run artifacts, session and staged workspace; retains Task record summary and never touches delivered project targets.",
+			parameters,
+			sourceSession,
+			previousStatus,
+		});
+		return cardView(runtime);
+	}
+	if (action === "promote" || action === "integrate") {
+		auditAction(runtime, `apply:${action}`, sourceSession);
+		return cardView(runtime, {
+			status: "blocked",
+			reason: `${action} is not available yet; only subagent_apply cleanup is implemented`,
+		});
+	}
+	return cardView(runtime, { reason: `Unknown subagent_apply action: ${action}` });
+}
+
+async function handleApprove(params) {
+	const scope = makeScope(params.cwd);
+	const runtime = findRuntime(scope, params);
+	const sourceSession = normalizeSession(params.sourceSession);
+	if (!runtime) return notFoundCard(scope, params, "approve");
+	auditAction(runtime, "approve", sourceSession);
+	const card = runtime.record.card;
+	if (card.status !== "awaiting-approval") {
+		return cardView(runtime, {
+			reason: `Cannot approve an action for ${card.status} Task Run; no pending approval is active`,
+		});
+	}
+	const requestId =
+		typeof params.requestId === "string"
+			? params.requestId
+			: typeof params.approvalRequestId === "string"
+				? params.approvalRequestId
+				: "";
+	const approval = [...(runtime.record.approvals ?? [])]
+		.reverse()
+		.find((item) => item.requestId === requestId);
+	if (!approval) {
+		return cardView(runtime, { reason: "Approval request was not found for this Task Run" });
+	}
+	if (approval.status !== "pending") {
+		return cardView(runtime, { reason: `Approval request is ${approval.status} and cannot be reused` });
+	}
+	if (
+		approval.runId !== card.runId ||
+		(approval.generation ?? 0) !== (runtime.record.generation ?? 0) ||
+		approval.sideEffect !== card.sideEffect
+	) {
+		return cardView(runtime, { reason: "Approval request binding no longer matches this Task Run" });
+	}
+	if (approval.parameters && digestValue(approval.parameters) !== approval.parametersDigest) {
+		return cardView(runtime, { reason: "Approval request parameter digest does not match" });
+	}
+	if (expireApproval(approval)) {
+		runtime.record.card = {
+			...card,
+			approval: publicApprovalView(approval),
+			updatedAt: nowIso(),
+		};
+		persistRecord(runtime);
+		auditAction(runtime, "approval-expired", sourceSession);
+		return cardView(runtime, { reason: "Approval request expired before user confirmation" });
+	}
+
+	// The approval credential is minted inside the Supervisor, bound to this
+	// Task Run/action/target/parameter digest/expiry, and consumed immediately.
+	// It is never persisted in raw form and never returned to the model.
+	const rawCredential = crypto.randomBytes(32).toString("hex");
+	const credential = {
+		requestId: approval.requestId,
+		digest: digestValue(rawCredential),
+		expiresAt: approval.expiresAt,
+		used: false,
+	};
+	if (credential.used || Date.now() > Date.parse(credential.expiresAt)) {
+		return cardView(runtime, { reason: "Approval credential is expired or already consumed" });
+	}
+	credential.used = true;
+	const now = nowIso();
+	approval.status = "approved";
+	approval.decision = "approved";
+	approval.decidedAt = now;
+	approval.decidedBy = normalizeSession(sourceSession);
+	approval.consumedAt = now;
+	approval.consumed = true;
+	approval.consumptionDigest = credential.digest;
+	runtime.record.card = {
+		...card,
+		approval: publicApprovalView(approval),
+		updatedAt: now,
+	};
+	persistRecord(runtime);
+	auditAction(runtime, "approval-approved", sourceSession);
+
+	if (approval.action === "cleanup") {
+		const cleanup = performCleanupArtifacts(runtime, sourceSession);
+		const existing = runtime.record.card;
+		const previous =
+			approval.previousStatus && approval.previousStatus !== "awaiting-approval"
+				? approval.previousStatus
+				: runtime.record.previousStatus ?? "completed";
+		const evidence = [...(existing.validation?.evidence ?? [])];
+		pushUnique(
+			evidence,
+			`Approved controlled-delivery cleanup removed Task Run artifacts: ${cleanup.removed.join(", ") || "none (already absent)"}`,
+		);
+		const updated = {
+			...existing,
+			status: previous,
+			sideEffect: approval.sideEffect,
+			approval: publicApprovalView(approval),
+			cleanup,
+			updatedAt: nowIso(),
+			validation: { ...(existing.validation ?? {}), evidence },
+			nextActions: [],
+		};
+		delete updated.reason;
+		runtime.record.card = updated;
+		delete runtime.record.previousStatus;
+		persistRecord(runtime);
+		auditAction(runtime, "cleanup:executed", sourceSession);
+		notifyWaiters(runtime);
+		return cardView(runtime);
+	}
+
+	if (approval.action === "run") {
+		const existing = runtime.record.card;
+		const evidence = [...(existing.validation?.evidence ?? [])];
+		pushUnique(
+			evidence,
+			`Approved ${approval.sideEffect} side effect in active Pi UI; single-use credential consumed and Task Run started`,
+		);
+		const updated = {
+			...existing,
+			status: "running",
+			approval: publicApprovalView(approval),
+			updatedAt: nowIso(),
+			validation: { ...(existing.validation ?? {}), evidence },
+			nextActions: ["Use status or await to observe this Task Run"],
+		};
+		delete updated.reason;
+		runtime.record.card = updated;
+		delete runtime.record.previousStatus;
+		persistRecord(runtime);
+		const input = runtime.record.input ?? {};
+		const taskPrompt = buildTaskPrompt(
+			typeof input.task === "string" ? input.task : "",
+			existing.dependencies ?? [],
+			Array.isArray(input.dependencyReferences) ? input.dependencyReferences : [],
+		);
+		const prompt = input.reviewContext ? buildReviewPrompt(taskPrompt, input.reviewContext) : taskPrompt;
+		startRunLoop(runtime, input, prompt);
+		return cardView(runtime);
+	}
+
+	return cardView(runtime, { reason: `Unsupported approved action: ${approval.action}` });
+}
+
+async function handleReject(params) {
+	const scope = makeScope(params.cwd);
+	const runtime = findRuntime(scope, params);
+	const sourceSession = normalizeSession(params.sourceSession);
+	if (!runtime) return notFoundCard(scope, params, "reject");
+	auditAction(runtime, "reject", sourceSession);
+	const card = runtime.record.card;
+	const requestId =
+		typeof params.requestId === "string"
+			? params.requestId
+			: typeof params.approvalRequestId === "string"
+				? params.approvalRequestId
+				: "";
+	const approval = [...(runtime.record.approvals ?? [])]
+		.reverse()
+		.find((item) => item.requestId === requestId);
+	if (!approval) {
+		return cardView(runtime, { reason: "Approval request was not found for this Task Run" });
+	}
+	if (approval.status !== "pending") {
+		return cardView(runtime, { reason: `Approval request is ${approval.status} and cannot be changed` });
+	}
+	if (expireApproval(approval)) {
+		runtime.record.card = {
+			...card,
+			approval: publicApprovalView(approval),
+			updatedAt: nowIso(),
+		};
+		persistRecord(runtime);
+		auditAction(runtime, "approval-expired", sourceSession);
+		return cardView(runtime, { reason: "Approval request expired before user confirmation" });
+	}
+	const now = nowIso();
+	approval.status = "rejected";
+	approval.decision = "rejected";
+	approval.decidedAt = now;
+	approval.decidedBy = normalizeSession(sourceSession);
+	approval.reason = "User rejected approval; the action was not executed and the Task Run remains awaiting-approval";
+	runtime.record.card = {
+		...card,
+		status: "awaiting-approval",
+		approval: publicApprovalView(approval),
+		reason: "User rejected approval; the action was not executed and the Task Run remains awaiting-approval",
+		updatedAt: now,
+	};
+	persistRecord(runtime);
+	auditAction(runtime, "approval-rejected", sourceSession);
+	return cardView(runtime);
 }
 
 async function handlePause(params) {
@@ -2626,6 +3915,7 @@ async function handleResume(params) {
 		);
 	}
 	const cwd = input.cwd ?? workspace.cwd ?? process.cwd();
+	const runCwd = workspace.cwd ?? input.runCwd ?? cwd;
 	const model = input.model ?? card.model;
 	if (!model) {
 		return finalizeFailed(
@@ -2637,6 +3927,8 @@ async function handleResume(params) {
 	}
 
 	const existing = runtime.record.card;
+	invalidatePendingApprovals(runtime, "superseded", "Task Run was resumed; old approval is no longer valid", sourceSession);
+	runtime.record.generation = (runtime.record.generation ?? 0) + 1;
 	const evidence = [...(existing.validation?.evidence ?? [])];
 	evidence.push("Task Run resumed from suspended state; reopening the same Pi session and Run Workspace");
 	const limitations = (existing.limitations ?? []).filter(
@@ -2653,8 +3945,14 @@ async function handleResume(params) {
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
-		workspace: { ...workspace, strategy: workspace.strategy ?? "read-only", cwd },
+		sideEffect: existing.sideEffect,
+		approval: existing.approval,
+		cleanup: existing.cleanup,
+		workspace: { ...workspace, strategy: workspace.strategy ?? "read-only", cwd: runCwd },
 		output: existing.result?.output ?? "",
+		candidateCommit: existing.result?.candidateCommit ?? existing.candidateCommit,
+		reviewedCommit: existing.result?.reviewedCommit ?? existing.reviewedCommit,
+		review: existing.result?.review ?? existing.review,
 		validation: {
 			validator: existing.validation?.validator ?? "minimal-read-only-v1",
 			passed: false,
@@ -2674,10 +3972,12 @@ async function handleResume(params) {
 		role: input.role ?? existing.role,
 		task: input.task ?? "",
 		cwd,
+		runCwd,
 		model,
 		thinkingLevel: input.thinkingLevel,
 	};
-	startRunLoop(runtime, resumeInput, RESUME_PROMPT);
+	const prompt = input.reviewContext ? buildReviewPrompt(RESUME_PROMPT, input.reviewContext) : RESUME_PROMPT;
+	startRunLoop(runtime, resumeInput, prompt);
 	return cardView(runtime);
 }
 
@@ -2697,14 +3997,64 @@ async function handleCancel(params) {
 		await runPromise;
 		return cardView(runtime);
 	}
+	invalidatePendingApprovals(runtime, "cancelled", "Task Run was cancelled; pending approval was not granted", sourceSession);
 	return finalizeTerminated(runtime, runtime.executor, runtime.record.input ?? {}, {
 		kind: "cancelled",
 		previousStatus: status,
 	});
 }
 
+function existingRunForAction(params, scope, action) {
+	if (!params.taskId && !params.runId) return undefined;
+	const runtime = findRuntime(scope, params);
+	if (!runtime) return notFoundCard(scope, params, action);
+	const sourceSession = normalizeSession(params.sourceSession);
+	auditAction(runtime, action, sourceSession);
+	const status = runtime.record.card.status;
+	if (status === "awaiting-approval") {
+		for (const approval of runtime.record.approvals ?? []) expireApproval(approval);
+		const pending = [...(runtime.record.approvals ?? [])]
+			.reverse()
+			.find((approval) => approval.status === "pending" && approval.action === "run");
+		if (pending) return cardView(runtime);
+		const previousRunApproval = [...(runtime.record.approvals ?? [])]
+			.reverse()
+			.find((approval) => approval.action === "run" && approval.parameters);
+		if (previousRunApproval) {
+			createApprovalRequest(runtime, {
+				action: "run",
+				sideEffect: previousRunApproval.sideEffect,
+				target: previousRunApproval.target,
+				summary: previousRunApproval.summary,
+				impact: previousRunApproval.impact,
+				parameters: previousRunApproval.parameters,
+				sourceSession,
+				previousStatus: "running",
+			});
+			return cardView(runtime);
+		}
+	}
+	return cardView(runtime, {
+		reason: `Task Run is already ${status}; old approvals cannot be reused and new work requires a new Task Run`,
+	});
+}
+
 async function handleRun(params) {
+	const scope = makeScope(params.cwd);
+	const existing = existingRunForAction(params, scope, "run");
+	if (existing) return existing;
 	const runtime = createTaskRun(params, "run");
+	if (
+		!TERMINAL_STATUSES.has(runtime.record.card.status) &&
+		runtime.record.card.status !== "awaiting-approval"
+	) {
+		await waitForTerminal(runtime, undefined);
+	}
+	return cardView(runtime);
+}
+
+async function handleReview(params) {
+	const runtime = createTaskRun(params, "review");
 	if (!TERMINAL_STATUSES.has(runtime.record.card.status)) {
 		await waitForTerminal(runtime, undefined);
 	}
@@ -2712,6 +4062,9 @@ async function handleRun(params) {
 }
 
 function handleStart(params) {
+	const scope = makeScope(params.cwd);
+	const existing = existingRunForAction(params, scope, "start");
+	if (existing) return existing;
 	const runtime = createTaskRun(params, "start");
 	return cardView(runtime);
 }
@@ -2770,6 +4123,8 @@ async function handleRequest(request) {
 			return handleProviders(request.params ?? {});
 		case "run":
 			return await handleRun(request.params ?? {});
+		case "review":
+			return await handleReview(request.params ?? {});
 		case "start":
 			return handleStart(request.params ?? {});
 		case "status":
@@ -2784,6 +4139,12 @@ async function handleRequest(request) {
 			return await handleResume(request.params ?? {});
 		case "cancel":
 			return await handleCancel(request.params ?? {});
+		case "apply":
+			return await handleApply(request.params ?? {});
+		case "approve":
+			return await handleApprove(request.params ?? {});
+		case "reject":
+			return await handleReject(request.params ?? {});
 		case "shutdown":
 			setImmediate(() => shutdown());
 			return { ok: true };

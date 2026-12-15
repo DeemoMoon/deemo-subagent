@@ -59,7 +59,7 @@ function load(): {
 describe("subagent 装配", () => {
 	test("注册新的 subagent 工具（不再使用旧 single/parallel/chain schema）", () => {
 		const { tools } = load();
-		assert.deepEqual([...tools.keys()], ["subagent"]);
+		assert.deepEqual([...tools.keys()], ["subagent", "subagent_apply"]);
 		const tool = tools.get("subagent");
 		assert.ok(tool?.parameters?.properties);
 		assert.deepEqual(
@@ -67,13 +67,18 @@ describe("subagent 装配", () => {
 			[
 				"action",
 				"bundle",
+				"candidateCommit",
 				"capabilities",
 				"capability",
+				"commit",
 				"dependsOn",
 				"provider",
 				"references",
+				"reviewScope",
 				"role",
 				"runId",
+				"targetRunId",
+				"targetTaskId",
 				"task",
 				"taskId",
 				"timeout",
@@ -85,9 +90,18 @@ describe("subagent 装配", () => {
 		}
 	});
 
+	test("注册 subagent_apply 工具并暴露 promote/integrate/cleanup", () => {
+		const tool = load().tools.get("subagent_apply");
+		assert.ok(tool?.parameters?.properties);
+		assert.deepEqual(Object.keys(tool.parameters.properties).sort(), ["action", "runId", "target", "taskId"]);
+		for (const action of ["promote", "integrate", "cleanup"]) {
+			assert.match(tool?.description ?? "", new RegExp(action));
+		}
+	});
+
 	test("description 说明 run/start/status/await/list 与 Result Card", () => {
 		const tool = load().tools.get("subagent");
-		for (const action of ["providers", "run", "start", "status", "await", "list"]) {
+		for (const action of ["providers", "run", "review", "start", "status", "await", "list"]) {
 			assert.match(tool?.description ?? "", new RegExp(action));
 		}
 		assert.match(tool?.description ?? "", /Result Card/i);
