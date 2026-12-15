@@ -533,7 +533,7 @@ describe("Ticket 04：暂停、恢复、取消与超时生命周期", () => {
 					action: "start",
 					role: "scout",
 					task: "HANG_TASK Read fixture.txt and report its exact contents.",
-					timeoutMs: 400,
+					timeoutMs: 1000,
 				},
 				ctx,
 			);
