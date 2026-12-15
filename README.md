@@ -35,6 +35,7 @@ bash scripts/sync-to-live.sh --apply  # 备份 → 覆盖 → 逐文件校验 �
 |---|---|
 | `scripts/check-drift.sh` | 仓库 ⇄ 部署目录一致性检查（不一致 exit 1） |
 | `scripts/pull-upstream.sh` | 从 pi 自带示例拉取上游版本（默认 dry-run） |
+| `scripts/session-summary.sh` | 摘要 Pi 会话日志（供 retrospective 使用；默认读 `$PI_SESSION_FILE`） |
 | `scripts/hooks/pre-commit` | 提交前跑测试（`git config core.hooksPath scripts/hooks` 启用） |
 
 ## 不在本仓库的东西

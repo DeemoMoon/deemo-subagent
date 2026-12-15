@@ -2,7 +2,15 @@
 
 ## [Unreleased]
 
-### 配置（仓库外，`~/.pi/agent/agents/`）
+### 工程
++- `tests/run.sh` 识别 pnpm 全局 shim 与其扁平运行时依赖；`bash tests/run.sh` 在当前
++  Pi 1.10 安装布局下可直接运行，不再依赖手工构造 `PI_PACKAGE_DIR`。
++- 添加 GitHub Actions：安装固定的 Pi 1.10.0 后执行 shell 语法检查和单测，避免只依赖
++  本机的 pre-commit hook。
++- 新增 `scripts/session-summary.sh`：只读地摘要会话里的用户文本、工具调用/结果和可见回复，
++  供 retrospective 使用而不输出 system prompt 或 thinking。
++
++### 配置（仓库外，`~/.pi/agent/agents/`）
 - 移除 `examiner`（试卷/教案审查，固定 `workbuddy/kimi-k3-1`）：可用 agent 回到上游示例的
   scout/planner/reviewer/worker。这个目录不在仓库、也不参与同步，改动只影响本机；
   原文件备份在 `backups/agent-examiner-*.tgz`（要从 `[0.1.0]` 那份记录恢复，解压即回）。

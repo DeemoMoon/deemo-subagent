@@ -1,0 +1,7 @@
+# 显式 Capability Bundle 与 Provider Registry
+
+子任务既不能静默继承用户环境中的任意扩展、技能和 MCP，也不应把某台机器上恰好存在的程序写死为产品能力。我们决定由 **Capability Bundle** 显式声明可注入的资源与工具，由 **Provider Descriptor** 和 **Capability Probe** 描述并验证当前可用实现，再由 **Provider Registry** 生成合格候选。父 agent 在获授权候选中选择 Provider；选定后把该 Provider 的具体 Pi tools/resources 注入 child，不允许 ambient 继承或运行时静默换 Provider。
+
+**Considered Options**: 使用 child Pi 的默认发现和全局工具集合；在 Role Profile 中写死可执行文件名称；向 child 暴露一个泛化的万能 Provider 调用工具。显式 Bundle 和具名 Provider 让任务保持工具无关，同时保留选择权和可审计性。
+
+**Consequences**: Provider 必须有可验证 descriptor 和 probe；缺能力、候选不唯一或选择失效时在创建 Run 前返回 `blocked`。更换 Provider 必须创建新的 Task Run；新增工具链只需增加或替换 Provider 实现。
