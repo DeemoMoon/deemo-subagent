@@ -20,7 +20,22 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
-import { BUILTIN_ROLES, collectRequestedCapabilities, listRegistry, resolveProviderSelection } from "./capabilities.mjs";
+import {
+	BUILTIN_ROLES,
+	collectRequestedCapabilities,
+	listRegistry,
+	loadRoleProfiles,
+	resolveProviderSelection,
+} from "./capabilities.mjs";
+import {
+	HARD_MAX_DELEGATION_DEPTH,
+	formatModelRef,
+	loadModelRegistry,
+	loadSubagentConfig,
+	modelAllowedByList,
+	normalizeModelRef,
+	publicConfigView,
+} from "./config.mjs";
 
 const PROTOCOL_VERSION = 1;
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
@@ -78,6 +93,14 @@ try {
 // taskId -> runtime { taskId, scope, dir, record, waiters }
 const tasksById = new Map();
 const activeTaskIds = new Set();
+
+// Scheduler state: active Executors count against the per-workspace and
+// per-Supervisor slots; queued Task Runs are FIFO within a workspace and
+// round-robin across workspaces.
+const activeRunsByTask = new Map();
+const queuedByWorkspace = new Map();
+const workspaceOrder = [];
+let lastServedWorkspace;
 
 let idleTimer;
 function touchIdle() {
@@ -254,6 +277,7 @@ function makeRuntime(scope, taskId, dir, record) {
 		controlWaiters: new Set(),
 		executor: undefined,
 		runPromise: undefined,
+		queueEntry: undefined,
 	};
 }
 
@@ -501,6 +525,8 @@ function createRpcExecutor({
 	runDir,
 	runId,
 	existingSessionFile,
+	delegationDepth,
+	taskId,
 }) {
 	const promptPath = path.join(runDir, "role-prompt.md");
 	let promptText = roleProfile.systemPrompt;
@@ -556,6 +582,10 @@ function createRpcExecutor({
 
 	const invocation = getPiInvocation(args);
 	const childEnv = { ...process.env, PI_CODING_AGENT_DIR: runAgentDir };
+	if (Number.isFinite(delegationDepth)) {
+		childEnv.PI_SUBAGENT_DELEGATION_DEPTH = String(delegationDepth);
+	}
+	if (typeof taskId === "string" && taskId) childEnv.PI_SUBAGENT_TASK_ID = taskId;
 	const proc = spawn(invocation.command, invocation.args, {
 		cwd,
 		shell: false,
@@ -589,6 +619,8 @@ function createRpcExecutor({
 	let lastAssistantError;
 	let streamText = "";
 	let accumulatedText = "";
+	let totalTokens = 0;
+	let assistantTurns = 0;
 
 	const emitEvent = (event) => {
 		for (const waiter of [...eventWaiters]) waiter(event);
@@ -618,6 +650,22 @@ function createRpcExecutor({
 			if (delta?.type === "text_delta" && typeof delta.delta === "string") streamText += delta.delta;
 		}
 		if (record?.type === "message_end" && record.message?.role === "assistant") {
+			assistantTurns++;
+			const usage = record.message.usage ?? record.message.usageMetadata;
+			if (usage && typeof usage === "object") {
+				const direct = Number(usage.totalTokens ?? usage.total_tokens ?? usage.total);
+				const inputTokens = Number(
+					usage.input ?? usage.inputTokens ?? usage.promptTokens ?? usage.prompt_tokens ?? 0,
+				);
+				const outputTokens = Number(
+					usage.output ?? usage.outputTokens ?? usage.completionTokens ?? usage.completion_tokens ?? 0,
+				);
+				const tokens = Number.isFinite(direct)
+					? direct
+					: (Number.isFinite(inputTokens) ? inputTokens : 0) +
+						(Number.isFinite(outputTokens) ? outputTokens : 0);
+				if (Number.isFinite(tokens) && tokens > 0) totalTokens += tokens;
+			}
 			if (record.message.stopReason === "error" || record.message.errorMessage) {
 				lastAssistantError = record.message.errorMessage || "Assistant turn failed";
 			}
@@ -748,6 +796,7 @@ function createRpcExecutor({
 			if (value) sessionFile = value;
 		},
 		getActualModel: () => actualModel,
+		getUsage: () => ({ totalTokens, assistantTurns }),
 		getStderr: () => stderr.trim(),
 		isClosed: () => closed,
 		getCloseInfo: () => closeInfo,
@@ -878,6 +927,8 @@ function resolveRunTimeoutMs(input) {
 		const parsed = Number(raw);
 		return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
 	}
+	const configured = Number(input?.effectiveConfig?.timeoutMs);
+	if (Number.isFinite(configured) && configured > 0) return configured;
 	return defaultRunTimeoutMs();
 }
 
@@ -900,10 +951,23 @@ function finalizeNormal(runtime, exec, input, outcome) {
 	const existing = runtime.record.card;
 	const workspace = cardWorkspace(runtime, input, exec);
 	const sessionFile = workspace.sessionFile;
-	const finalText = outcome.finalText ?? "";
+	const rawFinalText = outcome.finalText ?? "";
+	let finalText = rawFinalText;
 	const failureReason = outcome.failureReason;
-	const evidence = [];
-	const limitations = [];
+	const evidence = [...(existing.validation?.evidence ?? [])];
+	const limitations = [...(existing.limitations ?? [])];
+	const summaryMaxChars = Number(input?.effectiveConfig?.summaryMaxChars ?? input?.summaryMaxChars);
+	if (
+		Number.isFinite(summaryMaxChars) &&
+		summaryMaxChars > 0 &&
+		rawFinalText.length > summaryMaxChars
+	) {
+		finalText = rawFinalText.slice(0, summaryMaxChars);
+		evidence.push(
+			`Result summary truncated to ${summaryMaxChars} characters from ${rawFinalText.length} characters`,
+		);
+		pushUnique(limitations, `Result summary truncated to ${summaryMaxChars} characters`);
+	}
 	if (existing.provider) {
 		evidence.push(`Selected Provider fixed for this Task Run: ${existing.provider}`);
 	}
@@ -915,25 +979,42 @@ function finalizeNormal(runtime, exec, input, outcome) {
 	if (sessionFile && fs.existsSync(sessionFile)) {
 		const size = fs.statSync(sessionFile).size;
 		evidence.push(`Persistent Pi session saved: ${sessionFile} (${size} bytes)`);
-		if (size <= 0) limitations.push("Persistent Pi session file is empty");
+		if (size <= 0) pushUnique(limitations, "Persistent Pi session file is empty");
 	} else {
-		limitations.push("Persistent Pi session file was not found");
+		pushUnique(limitations, "Persistent Pi session file was not found");
 	}
 	if (finalText.trim()) {
 		evidence.push(`Assistant response captured (${finalText.trim().length} chars)`);
 	} else {
-		limitations.push("Assistant response was empty");
+		pushUnique(limitations, "Assistant response was empty");
 	}
 	const stderr = exec?.getStderr?.() ?? "";
 	if (stderr && failureReason) limitations.push(`Pi RPC stderr: ${stderr}`);
 
+	const usage = exec?.getUsage?.() ?? { totalTokens: 0, assistantTurns: 0 };
+	const maxTokens = Number(input?.effectiveConfig?.maxTokens);
+	const maxTurns = Number(input?.effectiveConfig?.maxTurns);
+	let budgetFailure;
+	if (Number.isFinite(maxTokens) && maxTokens > 0 && usage.totalTokens > maxTokens) {
+		budgetFailure = `Task Run exceeded token budget: ${usage.totalTokens} tokens > ${maxTokens}`;
+	}
+	if (Number.isFinite(maxTurns) && maxTurns > 0 && usage.assistantTurns > maxTurns) {
+		const reason = `Task Run exceeded turn budget: ${usage.assistantTurns} assistant turns > ${maxTurns}`;
+		budgetFailure = budgetFailure ? `${budgetFailure}; ${reason}` : reason;
+	}
+	if (budgetFailure) {
+		evidence.push(budgetFailure);
+		pushUnique(limitations, budgetFailure);
+	}
+
 	const validationPassed =
 		!failureReason &&
+		!budgetFailure &&
 		Boolean(finalText.trim()) &&
 		Boolean(sessionFile && fs.existsSync(sessionFile) && fs.statSync(sessionFile).size > 0);
 
-	let status = failureReason ? "failed" : "completed";
-	let reason = failureReason;
+	let status = failureReason ? "failed" : budgetFailure ? "blocked" : "completed";
+	let reason = failureReason ?? budgetFailure;
 	if (status === "completed" && !validationPassed) {
 		status = "blocked";
 		reason = `Result Validator rejected the Task Run: ${limitations.join("; ") || "missing evidence"}`;
@@ -1053,12 +1134,12 @@ function finalizeTerminated(runtime, exec, input, terminal) {
 
 	if (terminal.kind === "timed-out") {
 		evidence.push(`Task Run timed out after ${terminal.timeoutMs}ms`);
+	} else if (terminal.previousStatus === "suspended") {
+		evidence.push("Cancel requested while suspended; no Executor process was running");
+	} else if (terminal.previousStatus === "queued") {
+		evidence.push("Cancel requested while queued; no Executor process was running");
 	} else {
-		evidence.push(
-			terminal.previousStatus === "suspended"
-				? "Cancel requested while suspended; no Executor process was running"
-				: "Cancel requested; sent graceful termination to the Executor process group",
-		);
+		evidence.push("Cancel requested; sent graceful termination to the Executor process group");
 	}
 	if (terminal.termination) {
 		if (terminal.termination.forced) {
@@ -1119,6 +1200,12 @@ function finalizeTerminated(runtime, exec, input, terminal) {
 }
 
 async function pauseExecutor(runtime, exec) {
+	// Preserve any in-flight streamed output before aborting the turn when the
+	// RPC child has already started receiving a response.
+	const partialDeadline = Date.now() + 200;
+	while (Date.now() < partialDeadline && !exec.getPartialText().trim()) {
+		await delay(10);
+	}
 	try {
 		await exec.abortTurn();
 	} catch (error) {
@@ -1187,8 +1274,110 @@ async function handleControlOutcome(runtime, exec, input, initialControl, timeou
 	}
 }
 
-function startRunLoop(runtime, input, prompt) {
+function activeCountForWorkspace(workspaceKey) {
+	let count = 0;
+	for (const entry of activeRunsByTask.values()) {
+		if (entry.workspaceKey === workspaceKey) count++;
+	}
+	return count;
+}
+
+function removeFromWorkspaceQueue(runtime) {
+	const key = runtime.scope.key;
+	const queue = queuedByWorkspace.get(key);
+	if (!queue) return false;
+	const index = queue.findIndex(
+		(entry) => entry.runtime === runtime || entry.runtime.taskId === runtime.taskId,
+	);
+	if (index < 0) return false;
+	queue.splice(index, 1);
+	if (queue.length === 0) {
+		queuedByWorkspace.delete(key);
+		const orderIndex = workspaceOrder.indexOf(key);
+		if (orderIndex >= 0) workspaceOrder.splice(orderIndex, 1);
+	}
+	runtime.queueEntry = undefined;
+	return true;
+}
+
+function pickNextQueued(config) {
+	const maxPerWorkspace = config.scheduling.maxRunningPerWorkspace;
+	const eligible = [];
+	for (const key of [...workspaceOrder]) {
+		const queue = queuedByWorkspace.get(key);
+		if (!queue || queue.length === 0) continue;
+		if (activeCountForWorkspace(key) >= maxPerWorkspace) continue;
+		eligible.push(key);
+	}
+	if (eligible.length === 0) return undefined;
+	let key = eligible[0];
+	if (lastServedWorkspace && key === lastServedWorkspace && eligible.length > 1) {
+		key = eligible[1];
+	}
+	const queue = queuedByWorkspace.get(key);
+	const entry = queue.shift();
+	if (queue.length === 0) {
+		queuedByWorkspace.delete(key);
+		const orderIndex = workspaceOrder.indexOf(key);
+		if (orderIndex >= 0) workspaceOrder.splice(orderIndex, 1);
+	} else {
+		const orderIndex = workspaceOrder.indexOf(key);
+		if (orderIndex >= 0) {
+			workspaceOrder.splice(orderIndex, 1);
+			workspaceOrder.push(key);
+		}
+	}
+	lastServedWorkspace = key;
+	return entry;
+}
+
+function scheduleQueued() {
+	const config = loadSubagentConfig({ agentDir });
+	const maxPerSupervisor = config.scheduling.maxRunningPerSupervisor;
+	while (activeRunsByTask.size < maxPerSupervisor) {
+		const entry = pickNextQueued(config);
+		if (!entry) break;
+		const { runtime, input, prompt, workspaceKey } = entry;
+		runtime.queueEntry = undefined;
+		if (runtime.record.card.status === "queued") {
+			runtime.record.card.status = "running";
+			const evidence = [...(runtime.record.card.validation?.evidence ?? [])];
+			pushUnique(evidence, "Executor slot acquired; Task Run started in background");
+			runtime.record.card.validation = {
+				...(runtime.record.card.validation ?? {}),
+				evidence,
+			};
+			runtime.record.card.updatedAt = nowIso();
+			persistRecord(runtime);
+		}
+		startRunLoop(runtime, input, prompt, workspaceKey);
+	}
+}
+
+function enqueueRun(runtime, input, prompt) {
+	const key = runtime.scope.key;
+	removeFromWorkspaceQueue(runtime);
+	if (runtime.record.card.status !== "queued" && runtime.record.card.status !== "suspended") {
+		runtime.record.card.status = "queued";
+		runtime.record.card.updatedAt = nowIso();
+	}
+	const entry = { runtime, input, prompt, workspaceKey: key };
+	runtime.queueEntry = entry;
+	let queue = queuedByWorkspace.get(key);
+	if (!queue) {
+		queue = [];
+		queuedByWorkspace.set(key, queue);
+	}
+	if (!workspaceOrder.includes(key)) workspaceOrder.push(key);
+	queue.push(entry);
 	activeTaskIds.add(runtime.taskId);
+	persistRecord(runtime);
+	scheduleQueued();
+}
+
+function startRunLoop(runtime, input, prompt, workspaceKey = runtime.scope.key) {
+	activeTaskIds.add(runtime.taskId);
+	activeRunsByTask.set(runtime.taskId, { workspaceKey, runtime });
 	if (idleTimer) {
 		clearTimeout(idleTimer);
 		idleTimer = undefined;
@@ -1228,7 +1417,9 @@ function startRunLoop(runtime, input, prompt) {
 			runtime.runPromise = undefined;
 			runtime.executor = undefined;
 			activeTaskIds.delete(runtime.taskId);
+			activeRunsByTask.delete(runtime.taskId);
 			notifyWaiters(runtime);
+			scheduleQueued();
 			touchIdle();
 		});
 	runtime.runPromise = promise;
@@ -1245,7 +1436,11 @@ async function runLoop(runtime, input, prompt) {
 		/* best effort */
 	}
 
-	const roleProfile = BUILTIN_ROLES[input.role];
+	const roleProfiles = loadRoleProfiles({ agentDir, cwd: input.cwd });
+	const roleProfile =
+		input.roleProfile ??
+		roleProfiles[input.role] ??
+		BUILTIN_ROLES[input.role];
 	const provider = input?.selection?.provider ?? runtime.record.input?.selection?.provider;
 	if (!roleProfile) throw new Error(`Unknown Role Profile: ${input.role}`);
 	if (!input.model) throw new Error("No model selected for the Delegated Task");
@@ -1265,6 +1460,8 @@ async function runLoop(runtime, input, prompt) {
 			runDir,
 			runId,
 			existingSessionFile: runtime.record.card?.workspace?.sessionFile,
+			delegationDepth: input.delegationDepth ?? 1,
+			taskId: runtime.taskId,
 		});
 		runtime.executor = exec;
 
@@ -1277,6 +1474,37 @@ async function runLoop(runtime, input, prompt) {
 
 		const state = await exec.sendCommand("get_state");
 		exec.captureState(state);
+		const reportedStateModel =
+			state?.model &&
+			typeof state.model.provider === "string" &&
+			typeof state.model.id === "string"
+				? { provider: state.model.provider, id: state.model.id }
+				: undefined;
+		if (reportedStateModel) {
+			if (
+				input.model &&
+				(reportedStateModel.provider !== input.model.provider ||
+					reportedStateModel.id !== input.model.id)
+			) {
+				throw new Error(
+					`Pi Executor reported model ${formatModelRef(reportedStateModel)} instead of selected ${formatModelRef(input.model)}; refusing silent model fallback`,
+				);
+			}
+			runtime.record.card.model = reportedStateModel;
+		}
+		const startEvidence = [...(runtime.record.card.validation?.evidence ?? [])];
+		pushUnique(
+			startEvidence,
+			reportedStateModel
+				? `Actual Executor model reported by Pi RPC: ${formatModelRef(reportedStateModel)}`
+				: `Model selected before Executor start: ${formatModelRef(input.model)}`,
+		);
+		runtime.record.card.validation = {
+			...(runtime.record.card.validation ?? {}),
+			evidence: startEvidence,
+		};
+		runtime.record.card.updatedAt = nowIso();
+		persistRecord(runtime);
 		await exec.sendCommand("set_auto_retry", { enabled: false });
 
 		if (runtime.controlRequested) {
@@ -1339,82 +1567,383 @@ async function runLoop(runtime, input, prompt) {
 	}
 }
 
-function validateTaskParams({ roleName, task, model, cwd }) {
-	if (!task.trim()) {
-		return {
-			reason: "Task input is empty",
-			nextActions: ["Provide a non-empty task description"],
-		};
+function allowedMaxDepthForRole(role, config) {
+	const roleMax = Number(role?.maxDelegationDepth);
+	if (Number.isInteger(roleMax) && roleMax >= 1) {
+		return Math.min(HARD_MAX_DELEGATION_DEPTH, roleMax);
 	}
-	if (!BUILTIN_ROLES[roleName]) {
-		return {
-			reason: `Unknown Role Profile: ${roleName}. Available: ${Object.keys(BUILTIN_ROLES).join(", ")}`,
-			nextActions: ["Choose an available read-only Role Profile"],
-		};
+	const configured = Number(config?.scheduling?.maxDelegationDepth);
+	return Math.min(
+		HARD_MAX_DELEGATION_DEPTH,
+		Math.max(1, Number.isFinite(configured) ? Math.floor(configured) : 1),
+	);
+}
+
+function resolveTaskDepth(params, scope) {
+	const raw = params.delegationDepth ?? params.depth;
+	if (raw !== undefined && raw !== null && raw !== "") {
+		const parsed = Number(raw);
+		if (!Number.isInteger(parsed) || parsed < 1) {
+			return { error: `Invalid delegation depth: ${String(raw)}` };
+		}
+		return { depth: parsed };
 	}
-	if (!model || typeof model.provider !== "string" || typeof model.id !== "string") {
+	if (typeof params.parentTaskId === "string" && params.parentTaskId.trim()) {
+		const parent = loadRuntime(scope, params.parentTaskId.trim());
+		if (!parent) {
+			return { error: `Parent Task not found in current Task Scope: ${params.parentTaskId.trim()}` };
+		}
+		const parentDepth = Number(parent.record.input?.delegationDepth ?? 1);
+		return { depth: (Number.isFinite(parentDepth) ? parentDepth : 1) + 1 };
+	}
+	if (typeof params.parentRunId === "string" && params.parentRunId.trim()) {
+		const parent = loadScopeRuntimes(scope).find(
+			(runtime) => runtime.record.card?.runId === params.parentRunId.trim(),
+		);
+		if (!parent) {
+			return { error: `Parent Task Run not found in current Task Scope: ${params.parentRunId.trim()}` };
+		}
+		const parentDepth = Number(parent.record.input?.delegationDepth ?? 1);
+		return { depth: (Number.isFinite(parentDepth) ? parentDepth : 1) + 1 };
+	}
+	if (params.parentDelegationDepth !== undefined && params.parentDelegationDepth !== null) {
+		const parentDepth = Number(params.parentDelegationDepth);
+		if (Number.isFinite(parentDepth) && parentDepth >= 0) {
+			return { depth: Math.floor(parentDepth) + 1 };
+		}
+	}
+	return { depth: 1 };
+}
+
+function modelRefComplete(ref) {
+	return Boolean(ref && typeof ref.provider === "string" && ref.provider && typeof ref.id === "string" && ref.id);
+}
+
+function resolveTaskModel({ params, role, config, agentDir }) {
+	const registry = loadModelRegistry(agentDir);
+	const hasParentModel = params.parentModel !== undefined && params.parentModel !== null;
+	const parentRef = normalizeModelRef(hasParentModel ? params.parentModel : params.model);
+	const requestedRaw =
+		params.requestedModel !== undefined && params.requestedModel !== null
+			? params.requestedModel
+			: !hasParentModel && params.selectedModel !== undefined
+				? params.selectedModel
+				: undefined;
+	const completeRef = (ref, fallbackProvider) => {
+		if (!ref) return ref;
+		if (ref.id && !ref.provider) {
+			let provider = fallbackProvider;
+			if (!provider) {
+				const matches = registry.models.filter((entry) => entry.id === ref.id);
+				if (matches.length === 1) provider = matches[0].provider;
+			}
+			if (provider) return { provider, id: ref.id };
+		}
+		return ref;
+	};
+	const requestedRef = completeRef(normalizeModelRef(requestedRaw), parentRef?.provider);
+	const roleDefaultRef = completeRef(normalizeModelRef(role.defaultModel), parentRef?.provider);
+	const configDefaultRef = completeRef(
+		normalizeModelRef(config.models.defaultModel),
+		parentRef?.provider,
+	);
+
+	let selectedRef;
+	let source;
+	if (requestedRef) {
+		if (!modelRefComplete(requestedRef)) {
+			return {
+				ok: false,
+				reason: `Invalid model selection: ${typeof requestedRaw === "string" ? requestedRaw : JSON.stringify(requestedRaw)}; expected provider/id`,
+				evidence: ["Model selection must name a provider and model id"],
+				model: requestedRef,
+				source: "task",
+			};
+		}
+		selectedRef = requestedRef;
+		source = "task-narrowed";
+	} else if (roleDefaultRef) {
+		if (!modelRefComplete(roleDefaultRef)) {
+			return {
+				ok: false,
+				reason: `Role Profile ${role.name} declares an invalid default model: ${formatModelRef(roleDefaultRef)}`,
+				evidence: ["Role Profile default model must name provider/id"],
+				model: parentRef,
+				source: "role-default",
+			};
+		}
+		selectedRef = roleDefaultRef;
+		source = "role-default";
+	} else if (configDefaultRef) {
+		if (!modelRefComplete(configDefaultRef)) {
+			return {
+				ok: false,
+				reason: `Agent configuration declares an invalid default model: ${formatModelRef(configDefaultRef)}`,
+				evidence: ["Configured default model must name provider/id"],
+				model: parentRef,
+				source: "config-default",
+			};
+		}
+		selectedRef = configDefaultRef;
+		source = "config-default";
+	} else if (modelRefComplete(parentRef)) {
+		selectedRef = parentRef;
+		source = "inherited-parent";
+	} else {
 		return {
+			ok: false,
 			reason: "No model selected for the Delegated Task",
-			nextActions: ["Select an available model in the parent Pi session"],
+			evidence: ["Select an available model in the parent Pi session"],
+			model: parentRef,
+			source: "missing",
 		};
 	}
-	if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+
+	const selectedLabel = formatModelRef(selectedRef);
+	if (role.allowedModels?.length && !modelAllowedByList(selectedRef, role.allowedModels)) {
 		return {
-			reason: `Task workspace does not exist: ${cwd}`,
-			nextActions: ["Run the task from an existing workspace directory"],
+			ok: false,
+			reason: `Model ${selectedLabel} is not allowed by Role Profile ${role.name}; allowed models: ${role.allowedModels.map((item) => formatModelRef(item) ?? String(item)).join(", ")}`,
+			evidence: [`Role Profile ${role.name} model allowlist rejected ${selectedLabel}`],
+			model: selectedRef,
+			source,
 		};
 	}
-	return undefined;
+	if (config.models.allowedModels?.length && !modelAllowedByList(selectedRef, config.models.allowedModels)) {
+		return {
+			ok: false,
+			reason: `Model ${selectedLabel} is not allowed by agent model configuration; allowed models: ${config.models.allowedModels.map((item) => formatModelRef(item) ?? String(item)).join(", ")}`,
+			evidence: [`Agent model allowlist rejected ${selectedLabel}`],
+			model: selectedRef,
+			source,
+		};
+	}
+
+	const registryEntry = registry.find(selectedRef);
+	if (registry.configured && !registryEntry) {
+		return {
+			ok: false,
+			reason: `Model ${selectedLabel} is not available in the configured model registry; refusing silent fallback`,
+			evidence: [`Requested model ${selectedLabel} is not present in models.json`],
+			model: selectedRef,
+			source,
+		};
+	}
+
+	const selectedCost = registryEntry?.cost?.known ? registryEntry.cost.score : undefined;
+	const configuredCostLimits = [];
+	const roleCostLimit = Number(
+		role.maxCost ?? role.modelMaxCost ?? role.modelCostLimit ?? role.budget?.maxCost ?? role.budget?.maxModelCost,
+	);
+	if (Number.isFinite(roleCostLimit) && roleCostLimit >= 0) {
+		configuredCostLimits.push({ label: `Role Profile ${role.name} cost limit`, limit: roleCostLimit });
+	}
+	if (config.budget.maxCost !== undefined && config.budget.maxCost !== null) {
+		configuredCostLimits.push({ label: "configured budget maxCost", limit: Number(config.budget.maxCost) });
+	}
+	if (
+		config.models.maxCost !== undefined &&
+		config.models.maxCost !== null &&
+		Number(config.models.maxCost) !== Number(config.budget.maxCost)
+	) {
+		configuredCostLimits.push({
+			label: "configured model maxCost",
+			limit: Number(config.models.maxCost),
+		});
+	}
+	if (configuredCostLimits.length === 0 && parentRef && modelRefComplete(parentRef)) {
+		const parentEntry = registry.find(parentRef);
+		if (parentEntry?.cost?.known && parentEntry.cost.score !== undefined) {
+			configuredCostLimits.push({
+				label: `parent model ${formatModelRef(parentRef)} cost limit`,
+				limit: parentEntry.cost.score,
+			});
+		}
+	}
+	if (selectedCost !== undefined) {
+		for (const { label, limit } of configuredCostLimits) {
+			if (Number.isFinite(limit) && selectedCost > limit) {
+				return {
+					ok: false,
+					reason: `Model ${selectedLabel} cost ${selectedCost} exceeds ${label} ${limit}`,
+					evidence: [`Model budget rejected ${selectedLabel}: cost ${selectedCost} > ${limit}`],
+					model: selectedRef,
+					source,
+				};
+			}
+		}
+	}
+
+	const evidence = [`Model selected before Executor start: ${selectedLabel} (${source})`];
+	if (registryEntry) evidence.push(`Model available in configured registry: ${selectedLabel}`);
+	return {
+		ok: true,
+		model: selectedRef,
+		source,
+		entry: registryEntry,
+		evidence,
+	};
+}
+
+function applyRoleToolPolicy(provider, providerView, role, depth, allowedMaxDepth) {
+	const originalTools = Array.isArray(provider?.tools) ? provider.tools : [];
+	const canUseSubagent = Boolean(role?.allowSubagent) && depth < allowedMaxDepth;
+	const roleAllowedTools =
+		Array.isArray(role?.allowedTools) && role.allowedTools.length > 0
+			? role.allowedTools
+			: Array.isArray(role?.tools) && role.tools.length > 0
+				? role.tools
+				: undefined;
+	const filtered = originalTools.filter((tool) => {
+		if (tool === "subagent") return canUseSubagent;
+		if (tool === "subagent_apply") return Boolean(role?.allowSubagentApply);
+		if (roleAllowedTools && !roleAllowedTools.includes(tool)) {
+			return false;
+		}
+		return true;
+	});
+	const removed = originalTools.filter((tool) => !filtered.includes(tool));
+	const effectiveProvider = { ...(provider ?? {}), tools: filtered };
+	const effectiveView = {
+		...(providerView ?? {}),
+		tools: [...filtered],
+	};
+	return {
+		provider: effectiveProvider,
+		providerView: effectiveView,
+		removed,
+		...(removed.length > 0 ? { evidence: `Child tool allowlist constrained by Role Profile ${role.name}: removed ${removed.join(", ")}` } : {}),
+	};
 }
 
 function createTaskRun(params, action) {
 	const roleName = typeof params.role === "string" && params.role ? params.role : "scout";
 	const task = typeof params.task === "string" ? params.task : "";
 	const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : process.cwd();
-	const model = params.model;
 	const thinkingLevel = typeof params.thinkingLevel === "string" ? params.thinkingLevel : undefined;
 	const sourceSession = normalizeSession(params.sourceSession);
-	const rawTimeout = params.timeoutMs ?? params.timeout;
-	const timeoutMs =
-		rawTimeout !== undefined && rawTimeout !== null ? parseTimeoutMs({ timeoutMs: rawTimeout }) : undefined;
-	const roleProfile = BUILTIN_ROLES[roleName];
-
+	const config = loadSubagentConfig({ agentDir });
+	const roleProfiles = loadRoleProfiles({ agentDir, cwd });
+	const roleProfile = roleProfiles[roleName];
 	const scope = makeScope(cwd);
 	const taskId = `task-${crypto.randomUUID()}`;
 	const runId = `run-${crypto.randomUUID()}`;
 	const baseWorkspace = { strategy: roleProfile?.workspaceStrategy ?? "read-only", cwd };
-	const timeoutFields = timeoutMs !== undefined ? { timeoutMs } : {};
 
-	const blocked = validateTaskParams({ roleName, task, model, cwd });
-	if (blocked) {
+	const rawTimeout = params.timeoutMs ?? params.timeout;
+	let timeoutMs =
+		rawTimeout !== undefined && rawTimeout !== null
+			? parseTimeoutMs({ timeoutMs: rawTimeout })
+			: config.defaults.timeoutMs;
+	if (
+		config.defaults.maxTimeoutMs !== undefined &&
+		config.defaults.maxTimeoutMs !== null &&
+		timeoutMs > config.defaults.maxTimeoutMs
+	) {
+		timeoutMs = config.defaults.maxTimeoutMs;
+	}
+	if (!Number.isFinite(timeoutMs) || timeoutMs < 0) timeoutMs = config.defaults.timeoutMs;
+	const effectiveConfig = {
+		timeoutMs,
+		maxTimeoutMs: config.defaults.maxTimeoutMs,
+		summaryMaxChars: config.defaults.summaryMaxChars,
+		maxTokens: config.budget.maxTokens,
+		maxCost: config.budget.maxCost ?? config.models.maxCost,
+		maxTurns: config.budget.maxTurns,
+	};
+	const timeoutFields = { timeoutMs };
+	const parentModelRef = normalizeModelRef(params.parentModel ?? params.model);
+
+	const makeBlockedRuntime = ({ reason, evidence, nextActions, validator, extraCard, inputExtra }) => {
 		const card = makeCard({
 			taskId,
 			runId,
 			status: "blocked",
 			role: roleName,
-			model,
+			model: extraCard?.model ?? parentModelRef,
+			...(extraCard ?? {}),
 			workspace: baseWorkspace,
 			validation: {
-				validator: "minimal-read-only-v1",
+				validator: validator ?? "scheduling-policy-v1",
 				passed: false,
-				evidence: [blocked.reason],
+				evidence: [reason, ...(evidence ?? [])].filter(Boolean),
 			},
-			limitations: ["Task did not complete"],
-			nextActions: blocked.nextActions,
-			reason: blocked.reason,
+			limitations: ["Task Run was blocked before Executor start"],
+			nextActions: nextActions ?? ["Inspect the blocked reason and start a new Task Run"],
+			reason,
 			sourceSession,
 		});
 		const record = {
 			version: 1,
 			scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
-			input: { ...params, cwd, ...timeoutFields },
+			input: { ...params, cwd, ...timeoutFields, effectiveConfig, roleProfile, ...(inputExtra ?? {}) },
 			card,
 			audit: [],
 		};
 		const runtime = registerRuntime(scope, taskId, record);
 		auditAction(runtime, action, sourceSession);
 		return runtime;
+	};
+
+	let blocked;
+	if (!task.trim()) {
+		blocked = {
+			reason: "Task input is empty",
+			nextActions: ["Provide a non-empty task description"],
+		};
+	} else if (!roleProfile) {
+		blocked = {
+			reason: `Unknown Role Profile: ${roleName}. Available: ${Object.keys(roleProfiles).join(", ")}`,
+			nextActions: ["Choose an available Role Profile"],
+		};
+	} else if (!roleProfile.bundle && !(roleProfile.bundles?.length > 0)) {
+		blocked = {
+			reason: `Role Profile ${roleName} does not declare an allowed Capability Bundle`,
+			nextActions: ["Configure a valid Capability Bundle for the Role Profile"],
+		};
+	} else if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+		blocked = {
+			reason: `Task workspace does not exist: ${cwd}`,
+			nextActions: ["Run the task from an existing workspace directory"],
+		};
 	}
+	if (blocked) {
+		return makeBlockedRuntime({
+			reason: blocked.reason,
+			nextActions: blocked.nextActions,
+			validator: "minimal-read-only-v1",
+		});
+	}
+
+	const depthResult = resolveTaskDepth(params, scope);
+	if (depthResult.error) {
+		return makeBlockedRuntime({ reason: depthResult.error });
+	}
+	const delegationDepth = depthResult.depth;
+	const allowedMaxDepth = allowedMaxDepthForRole(roleProfile, config);
+	if (delegationDepth > allowedMaxDepth) {
+		return makeBlockedRuntime({
+			reason: `Delegation depth ${delegationDepth} exceeds maximum allowed depth ${allowedMaxDepth} for Role Profile ${roleName}`,
+			evidence: [`Default maximum delegation depth is 1; explicit Role Profile allowance is at most ${HARD_MAX_DELEGATION_DEPTH}`],
+			nextActions: ["Reduce delegation depth or explicitly allow depth 2 in the Role Profile"],
+			inputExtra: { delegationDepth },
+		});
+	}
+
+	const modelResolution = resolveTaskModel({ params, role: roleProfile, config, agentDir });
+	if (!modelResolution.ok) {
+		return makeBlockedRuntime({
+			reason: modelResolution.reason,
+			evidence: modelResolution.evidence,
+			extraCard: {
+				...(modelResolution.model ? { model: modelResolution.model } : {}),
+				bundle: roleProfile.bundle,
+				capabilities: roleProfile.capabilities,
+			},
+			inputExtra: { delegationDepth },
+		});
+	}
+	const selectedModel = modelResolution.model;
 
 	const requestedCapabilities = collectRequestedCapabilities(params);
 	const requestedProvider =
@@ -1441,7 +1970,7 @@ function createTaskRun(params, action) {
 			runId,
 			status: "blocked",
 			role: roleName,
-			model,
+			model: selectedModel,
 			bundle: selection.bundle,
 			capabilities: selection.requiredCapabilities,
 			candidates: selection.candidates,
@@ -1464,6 +1993,9 @@ function createTaskRun(params, action) {
 				...params,
 				cwd,
 				...timeoutFields,
+				effectiveConfig,
+				roleProfile,
+				delegationDepth,
 				selection: {
 					requiredCapabilities: selection.requiredCapabilities,
 					bundle: selection.bundle,
@@ -1478,14 +2010,27 @@ function createTaskRun(params, action) {
 		return runtime;
 	}
 
-	const provider = selection.provider;
-	const providerView = selection.providerView;
+	const toolPolicy = applyRoleToolPolicy(
+		selection.provider,
+		selection.providerView,
+		roleProfile,
+		delegationDepth,
+		allowedMaxDepth,
+	);
+	const provider = toolPolicy.provider;
+	const providerView = toolPolicy.providerView;
+	const evidence = [
+		...modelResolution.evidence,
+		`Provider ${provider.id} selected (${selection.autoSelected ? "single candidate auto-selected" : "explicit selection"}); Capability Probe passed`,
+		`Delegation depth ${delegationDepth} within allowed maximum ${allowedMaxDepth}`,
+		...(toolPolicy.evidence ? [toolPolicy.evidence] : []),
+	];
 	const card = makeCard({
 		taskId,
 		runId,
-		status: "running",
+		status: "queued",
 		role: roleName,
-		model,
+		model: selectedModel,
 		provider: provider.id,
 		providerDescriptor: providerView,
 		providerSelection: {
@@ -1494,6 +2039,7 @@ function createTaskRun(params, action) {
 			capabilities: selection.requiredCapabilities,
 			autoSelected: selection.autoSelected,
 			probe: selection.probe,
+			...(toolPolicy.removed.length > 0 ? { restrictedTools: toolPolicy.removed } : {}),
 		},
 		bundle: selection.bundle,
 		capabilities: selection.requiredCapabilities,
@@ -1501,10 +2047,7 @@ function createTaskRun(params, action) {
 		validation: {
 			validator: "capability-provider-preflight-v1",
 			passed: false,
-			evidence: [
-				"Task Run started in background",
-				`Provider ${provider.id} selected (${selection.autoSelected ? "single candidate auto-selected" : "explicit selection"}); Capability Probe passed`,
-			],
+			evidence,
 		},
 		nextActions: ["Use status or await to observe this Task Run"],
 		sourceSession,
@@ -1513,6 +2056,11 @@ function createTaskRun(params, action) {
 		...params,
 		cwd,
 		...timeoutFields,
+		effectiveConfig,
+		roleProfile,
+		delegationDepth,
+		model: selectedModel,
+		parentModel: parentModelRef,
 		selection: {
 			provider,
 			providerId: provider.id,
@@ -1522,6 +2070,7 @@ function createTaskRun(params, action) {
 			requiredCapabilities: selection.requiredCapabilities,
 			autoSelected: selection.autoSelected,
 			probe: selection.probe,
+			...(toolPolicy.removed.length > 0 ? { restrictedTools: toolPolicy.removed } : {}),
 		},
 	};
 	const record = {
@@ -1533,7 +2082,7 @@ function createTaskRun(params, action) {
 	};
 	const runtime = registerRuntime(scope, taskId, record);
 	auditAction(runtime, action, sourceSession);
-	startRunLoop(runtime, input, task);
+	enqueueRun(runtime, input, task);
 	return runtime;
 }
 
@@ -1606,7 +2155,7 @@ async function handleResume(params) {
 	runtime.record.card = makeCard({
 		taskId: existing.taskId,
 		runId: existing.runId,
-		status: "running",
+		status: "queued",
 		role: existing.role,
 		model: existing.model ?? model,
 		provider: existing.provider,
@@ -1635,7 +2184,7 @@ async function handleResume(params) {
 		model,
 		thinkingLevel: input.thinkingLevel,
 	};
-	startRunLoop(runtime, resumeInput, RESUME_PROMPT);
+	enqueueRun(runtime, resumeInput, RESUME_PROMPT);
 	return cardView(runtime);
 }
 
@@ -1648,6 +2197,10 @@ async function handleCancel(params) {
 	const status = runtime.record.card.status;
 	if (TERMINAL_STATUSES.has(status)) {
 		return cardView(runtime, { reason: `Cannot cancel ${status} Task Run; it is already terminal` });
+	}
+	if (status === "queued" || runtime.queueEntry) {
+		removeFromWorkspaceQueue(runtime);
+		activeTaskIds.delete(runtime.taskId);
 	}
 	const runPromise = runtime.runPromise;
 	if (status === "running" && runPromise) {
@@ -1710,17 +2263,23 @@ function handleList(params) {
 }
 
 function handleProviders(params) {
-	return listRegistry({
+	const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : process.cwd();
+	const result = listRegistry({
 		agentDir,
-		cwd: typeof params.cwd === "string" && params.cwd ? params.cwd : process.cwd(),
+		cwd,
 		roleName: typeof params.role === "string" ? params.role : undefined,
 		bundle: typeof params.bundle === "string" ? params.bundle : undefined,
 		capability: params.capability,
 		capabilities: params.capabilities,
 	});
+	const config = loadSubagentConfig({ agentDir });
+	return { ...result, config: publicConfigView(config) };
 }
 
 async function handleRequest(request) {
+	if (["run", "start", "status", "await", "list", "resume"].includes(request.method)) {
+		scheduleQueued();
+	}
 	switch (request.method) {
 		case "ping":
 			return { protocol: PROTOCOL_VERSION, pid: process.pid, agentDir };

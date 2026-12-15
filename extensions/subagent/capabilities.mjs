@@ -10,6 +10,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { loadSubagentConfig, normalizeRolePolicy } from "./config.mjs";
 
 const BUILTIN_TOOL_NAMES = new Set([
 	"read",
@@ -1005,7 +1006,24 @@ function roleView(role) {
 		bundles: role.bundles ?? [role.bundle],
 		capabilities: [...(role.capabilities ?? [role.bundle])],
 		workspaceStrategy: role.workspaceStrategy,
+		...(role.defaultModel !== undefined ? { defaultModel: role.defaultModel } : {}),
+		...(role.allowedModels?.length ? { allowedModels: [...role.allowedModels] } : {}),
+		...(role.maxDelegationDepth !== undefined ? { maxDelegationDepth: role.maxDelegationDepth } : {}),
+		...(role.allowSubagent ? { allowSubagent: true } : {}),
+		...(role.allowedSubagents?.length ? { allowedSubagents: [...role.allowedSubagents] } : {}),
 	};
+}
+
+export function loadRoleProfiles({ agentDir, cwd }) {
+	const config = loadSubagentConfig({ agentDir });
+	const roles = {};
+	for (const [name, role] of Object.entries(BUILTIN_ROLES)) {
+		roles[name] = normalizeRolePolicy({}, role);
+	}
+	for (const [name, rawRole] of Object.entries(config.roles ?? {})) {
+		roles[name] = normalizeRolePolicy(rawRole, roles[name] ?? {});
+	}
+	return roles;
 }
 
 function providerMatchesCapabilities(provider, requiredCapabilities) {
@@ -1051,7 +1069,8 @@ export function listRegistry({ agentDir, cwd, roleName, bundle, capability, capa
 		...collectRequestedCapabilities({ capability, capabilities }),
 	]);
 	const requestedBundle = typeof bundle === "string" && bundle.trim() ? bundle.trim() : undefined;
-	const role = typeof roleName === "string" && roleName.trim() ? BUILTIN_ROLES[roleName.trim()] : undefined;
+	const roleProfiles = loadRoleProfiles({ agentDir, cwd });
+	const role = typeof roleName === "string" && roleName.trim() ? roleProfiles[roleName.trim()] : undefined;
 
 	let providerEntries = registry.providers.map((provider) => {
 		const probe = evaluateProviderProbe(provider);
@@ -1077,7 +1096,7 @@ export function listRegistry({ agentDir, cwd, roleName, bundle, capability, capa
 
 	return {
 		bundles: registry.bundles.map(bundleView),
-		roles: registry.roles.map(roleView),
+		roles: Object.values(roleProfiles).map(roleView),
 		providers: providerEntries.map(({ view }) => view),
 		count: providerEntries.length,
 		...(registry.configErrors.length > 0 ? { configErrors: registry.configErrors } : {}),
@@ -1105,11 +1124,12 @@ export function resolveProviderSelection({
 	requestedBundle,
 }) {
 	const registry = buildRegistry({ agentDir, cwd });
-	const role = BUILTIN_ROLES[roleName];
+	const roleProfiles = loadRoleProfiles({ agentDir, cwd });
+	const role = roleProfiles[roleName];
 	if (!role) {
 		return {
 			ok: false,
-			reason: `Unknown Role Profile: ${roleName}. Available: ${Object.keys(BUILTIN_ROLES).join(", ")}`,
+			reason: `Unknown Role Profile: ${roleName}. Available: ${Object.keys(roleProfiles).join(", ")}`,
 			nextActions: ["Choose an available Role Profile"],
 			requiredCapabilities: [],
 			bundle: undefined,
@@ -1301,6 +1321,9 @@ export function resolveProviderSelection({
 	};
 }
 
-export function resolveRole(roleName) {
+export function resolveRole(roleName, options = {}) {
+	if (options && typeof options === "object" && options.agentDir) {
+		return loadRoleProfiles(options)[roleName];
+	}
 	return BUILTIN_ROLES[roleName];
 }

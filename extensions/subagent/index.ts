@@ -82,6 +82,33 @@ const SubagentParams = Type.Object({
 		Type.String({ description: 'Role Profile name (scout, planner, reviewer, implementer, researcher, author, analyst). Default: "scout".' }),
 	),
 	task: Type.Optional(Type.String({ description: "Task input for the Delegated Task (run/start)." })),
+	model: Type.Optional(
+		Type.Union(
+			[
+				Type.String(),
+				Type.Object({ provider: Type.String(), id: Type.String() }),
+			],
+			{
+				description:
+					'Optional narrower model selection ("provider/id" or {provider,id}) within the Role Profile allowlist and parent budget. Default: inherit parent model; unavailable or disallowed models are blocked without silent fallback.',
+			},
+		),
+	),
+	depth: Type.Optional(
+		Type.Number({
+			description:
+				"Delegation depth for this Task Run; default 1, explicit Role Profile/config allowance at most 2. Exceeding the Supervisor limit is blocked before Executor start.",
+		}),
+	),
+	delegationDepth: Type.Optional(
+		Type.Number({ description: "Alias for depth (delegation depth, default 1, maximum 2)." }),
+	),
+	parentTaskId: Type.Optional(
+		Type.String({ description: "Optional parent Task ID in the same Task Scope used to compute delegation depth." }),
+	),
+	parentRunId: Type.Optional(
+		Type.String({ description: "Optional parent Run ID in the same Task Scope used to compute delegation depth." }),
+	),
 	taskId: Type.Optional(Type.String({ description: "Stable Task ID returned by start/run." })),
 	runId: Type.Optional(Type.String({ description: "Stable Task Run ID returned by start/run." })),
 	provider: Type.Optional(
@@ -258,6 +285,8 @@ export default function (pi: ExtensionAPI) {
 			'"resume" to reopen the same Pi session and Run Workspace for a suspended Task Run, and "cancel" to terminate the Executor process group into terminal cancelled.',
 			"Failed, timed-out, blocked, completed, and cancelled Task Runs cannot be resumed or retried automatically; redo with a new Task Run.",
 			"Select Provider via the provider parameter when multiple candidates exist; the selected concrete Pi tools/resources are injected for that Run only.",
+			"Tasks are scheduled with configurable defaults (4 running Executors per workspace, 8 per Supervisor, FIFO per workspace and round-robin across workspaces); suspended and awaiting-approval Runs do not occupy slots.",
+			"Delegation depth defaults to 1 and is explicitly allowed at most 2; models inherit the parent and may only narrow within Role Profile and parent budget bounds, and the actual Executor model is recorded.",
 			"Results are concise Result Cards (status, role, provider, workspace/session reference, validation evidence, limitations, next actions).",
 		].join(" "),
 		parameters: SubagentParams,
@@ -271,10 +300,16 @@ export default function (pi: ExtensionAPI) {
 			const timeoutMs = params.timeoutMs ?? params.timeout;
 
 			try {
-				const model =
+				const parentModel =
 					ctx?.model && typeof ctx.model.provider === "string" && typeof ctx.model.id === "string"
 						? { provider: ctx.model.provider, id: ctx.model.id }
 						: undefined;
+				const requestedModel =
+					typeof params.model === "string" && params.model.trim()
+						? params.model.trim()
+						: params.model && typeof params.model === "object"
+							? params.model
+							: undefined;
 				const agentDir = getAgentDir();
 
 				if (action === "list") {
@@ -308,9 +343,11 @@ export default function (pi: ExtensionAPI) {
 					sourceSession,
 					role,
 					task,
-					model,
+					parentModel,
+					model: parentModel,
 					thinkingLevel: ctx?.thinkingLevel,
 				};
+				if (requestedModel !== undefined) payload.requestedModel = requestedModel;
 				if (params.taskId) payload.taskId = params.taskId;
 				if (params.runId) payload.runId = params.runId;
 				if (timeoutMs !== undefined) payload.timeoutMs = timeoutMs;
@@ -318,6 +355,21 @@ export default function (pi: ExtensionAPI) {
 				if (params.bundle) payload.bundle = params.bundle;
 				if (params.capability) payload.capability = params.capability;
 				if (params.capabilities) payload.capabilities = params.capabilities;
+				const rawDepth = (params as any).depth ?? (params as any).delegationDepth;
+				if (rawDepth !== undefined && rawDepth !== null) payload.delegationDepth = rawDepth;
+				if ((params as any).parentTaskId) payload.parentTaskId = (params as any).parentTaskId;
+				if ((params as any).parentRunId) payload.parentRunId = (params as any).parentRunId;
+				if (
+					rawDepth === undefined &&
+					!(params as any).parentTaskId &&
+					!(params as any).parentRunId &&
+					process.env.PI_SUBAGENT_DELEGATION_DEPTH !== undefined
+				) {
+					const parentDepth = Number(process.env.PI_SUBAGENT_DELEGATION_DEPTH);
+					if (Number.isFinite(parentDepth) && parentDepth >= 0) {
+						payload.parentDelegationDepth = parentDepth;
+					}
+				}
 
 				const card = (await callSupervisor(agentDir, action, payload)) as ResultCard;
 				if (action === "start" && !isTerminal(card.status) && ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
