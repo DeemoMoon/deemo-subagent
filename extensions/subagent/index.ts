@@ -32,15 +32,32 @@ export interface ResultCard {
 	capabilities?: string[];
 	candidates?: unknown[];
 	requestedProvider?: string;
+	sideEffect?: string;
+	approval?: Record<string, unknown>;
+	cleanup?: Record<string, unknown>;
 	workspace: {
 		strategy: string;
 		cwd: string;
 		sessionFile?: string;
+		isolation?: string;
+		worktree?: string;
+		branch?: string;
+		repositoryRoot?: string;
+		baseState?: Record<string, unknown>;
 	};
 	result: {
 		output: string;
 		references: string[];
+		artifacts?: Array<Record<string, unknown>>;
+		commits?: Array<Record<string, unknown>>;
+		candidateCommit?: Record<string, unknown>;
+		reviewedCommit?: Record<string, unknown>;
+		review?: Record<string, unknown>;
 	};
+	artifacts?: Array<Record<string, unknown>>;
+	commits?: Array<Record<string, unknown>>;
+	references?: string[];
+	dependencies?: Array<Record<string, unknown>>;
 	validation: {
 		validator: string;
 		passed: boolean;
@@ -72,10 +89,10 @@ interface ProvidersResult {
 
 const SubagentParams = Type.Object({
 	action: StringEnum(
-		["providers", "run", "start", "status", "await", "list", "pause", "resume", "cancel"] as const,
+		["providers", "run", "review", "start", "status", "await", "list", "pause", "resume", "cancel"] as const,
 		{
 			description:
-				'Subagent action: "providers" lists the explicit Capability Bundles, Role Profiles and Provider Registry with Capability Probe results; "run" creates and waits, "start" creates a background Task Run and returns its Task/Run ID immediately, "status"/"await" inspect one Task Run, "list" lists Task Runs in the current Task Scope, "pause" suspends a running Task Run after confirming the Pi session is saved, "resume" reopens the same Pi session and Run Workspace for a suspended Task Run, and "cancel" terminates the Executor process group and enters the terminal cancelled state.',
+				'Subagent action: "providers" lists the explicit Capability Bundles, Role Profiles and Provider Registry with Capability Probe results; "run" creates and waits, "review" explicitly creates an independent reviewer Task Run for a completed implementer candidate commit, "start" creates a background Task Run and returns its Task/Run ID immediately, "status"/"await" inspect one Task Run, "list" lists Task Runs in the current Task Scope, "pause" suspends a running Task Run after confirming the Pi session is saved, "resume" reopens the same Pi session and Run Workspace for a suspended Task Run, and "cancel" terminates the Executor process group and enters the terminal cancelled state.',
 		},
 	),
 	role: Type.Optional(
@@ -109,8 +126,13 @@ const SubagentParams = Type.Object({
 	parentRunId: Type.Optional(
 		Type.String({ description: "Optional parent Run ID in the same Task Scope used to compute delegation depth." }),
 	),
-	taskId: Type.Optional(Type.String({ description: "Stable Task ID returned by start/run." })),
-	runId: Type.Optional(Type.String({ description: "Stable Task Run ID returned by start/run." })),
+	taskId: Type.Optional(Type.String({ description: "Stable Task ID returned by start/run; for review, the implementer candidate Task ID." })),
+	runId: Type.Optional(Type.String({ description: "Stable Task Run ID returned by start/run; for review, the implementer candidate Run ID." })),
+	commit: Type.Optional(Type.String({ description: "Exact candidate commit identity to review (must match the implementer Run candidate commit)." })),
+	reviewScope: Type.Optional(Type.String({ description: "Optional review scope note/paths; exact Base State..commit scope and diff digest are always bound." })),
+	targetTaskId: Type.Optional(Type.String({ description: "Alias for the implementer Task ID targeted by review." })),
+	targetRunId: Type.Optional(Type.String({ description: "Alias for the implementer Run ID targeted by review." })),
+	candidateCommit: Type.Optional(Type.String({ description: "Alias for the exact candidate commit identity to review." })),
 	provider: Type.Optional(
 		Type.String({ description: "Provider ID selected from the Provider Registry (run/start); fixed for the Task Run." }),
 	),
@@ -123,6 +145,18 @@ const SubagentParams = Type.Object({
 	bundle: Type.Optional(
 		Type.String({ description: "Capability Bundle option within the Role Profile's allowed bundles." }),
 	),
+	dependsOn: Type.Optional(
+		Type.Array(Type.Any(), {
+			description:
+				"Structured dependencies on upstream Task IDs (strings or objects with taskId/runId and explicit artifact/commit references). Downstream starts only after every upstream succeeds and validates; upstream stdout, logs and hidden history are never forwarded.",
+		}),
+	),
+	references: Type.Optional(
+		Type.Array(Type.Any(), {
+			description:
+				"Explicit upstream artifact/commit handles (or reference objects) consumed by this Task Run; required when an upstream dependency produced artifact/commit references.",
+		}),
+	),
 	timeoutMs: Type.Optional(
 		Type.Number({
 			description:
@@ -130,6 +164,16 @@ const SubagentParams = Type.Object({
 		}),
 	),
 	timeout: Type.Optional(Type.Number({ description: "Alias for timeoutMs." })),
+});
+
+const SubagentApplyParams = Type.Object({
+	action: StringEnum(["promote", "integrate", "cleanup"] as const, {
+		description:
+			'Controlled delivery/apply action: "cleanup" removes Supervisor-owned Task Run artifacts/session after Approval Policy confirmation; "promote" and "integrate" are controlled-delivery entry points.',
+	}),
+	taskId: Type.Optional(Type.String({ description: "Stable Task ID returned by subagent start/run." })),
+	runId: Type.Optional(Type.String({ description: "Stable Task Run ID returned by subagent start/run." })),
+	target: Type.Optional(Type.String({ description: "Declared target for controlled delivery actions." })),
 });
 
 const TERMINAL_STATUSES = new Set([
@@ -191,7 +235,10 @@ function failedCard(
 		status: extra.status ?? "failed",
 		role,
 		workspace: { strategy: "read-only", cwd: "" },
-		result: { output: "", references: [] },
+		result: { output: "", references: [], artifacts: [], commits: [] },
+		artifacts: [],
+		commits: [],
+		references: [],
 		validation: { validator: "minimal-read-only-v1", passed: false, evidence: [reason] },
 		limitations: [task ? "Task did not complete" : "Task input was empty"],
 		nextActions: ["Inspect the failure reason and retry with a new Task Run"],
@@ -260,12 +307,66 @@ function isProvidersResult(value: any): value is ProvidersResult {
 	return Boolean(value) && Array.isArray(value.providers) && Array.isArray(value.bundles);
 }
 
+function approvalPromptFor(card: ResultCard): { title: string; message: string } {
+	const approval = (card.approval ?? {}) as Record<string, any>;
+	const sideEffect = String(approval.sideEffect ?? card.sideEffect ?? "controlled-delivery");
+	const action = String(approval.action ?? "action");
+	const title = `Approve ${sideEffect}: ${action}`;
+	const lines = [
+		`Task Run: ${card.taskId} / ${card.runId}`,
+		`Action: ${action}`,
+		`Side Effect: ${sideEffect}`,
+		`Target: ${approval.target ?? card.workspace?.cwd ?? ""}`,
+		`Summary: ${approval.summary ?? ""}`,
+	];
+	if (approval.impact) lines.push(`Impact: ${approval.impact}`);
+	if (approval.expiresAt) lines.push(`Expires: ${approval.expiresAt}`);
+	lines.push("Confirm to execute this single approved action, or reject to keep it awaiting approval.");
+	return { title, message: lines.join("\n") };
+}
+
+async function resolvePendingApproval(
+	agentDir: string,
+	card: ResultCard,
+	ctx: any,
+	sourceSession: string,
+	cwd: string,
+): Promise<{ card: ResultCard; approved: boolean; prompted: boolean }> {
+	const approval = card.approval as Record<string, any> | undefined;
+	if (
+		card.status !== "awaiting-approval" ||
+		!approval ||
+		approval.status !== "pending" ||
+		typeof approval.requestId !== "string"
+	) {
+		return { card, approved: false, prompted: false };
+	}
+	if (!ctx?.hasUI || typeof ctx?.ui?.confirm !== "function") {
+		return { card, approved: false, prompted: false };
+	}
+	const { title, message } = approvalPromptFor(card);
+	let decision = false;
+	try {
+		decision = (await ctx.ui.confirm(title, message)) === true;
+	} catch {
+		decision = false;
+	}
+	const next = (await callSupervisor(agentDir, decision ? "approve" : "reject", {
+		cwd: card.workspace?.cwd ?? cwd,
+		taskId: card.taskId,
+		runId: card.runId,
+		requestId: approval.requestId,
+		sourceSession,
+	})) as ResultCard;
+	return { card: next, approved: decision, prompted: true };
+}
+
 export default function (pi: ExtensionAPI) {
 	const notifiedTasks = new Set<string>();
 
 	// Tool execute results cannot set runtime error state directly, so patch it through the result hook.
 	pi.on("tool_result", (event) => {
-		if (event.toolName !== "subagent") return;
+		if (event.toolName !== "subagent" && event.toolName !== "subagent_apply") return;
 		const details = event.details as { status?: string } | undefined;
 		if (!details?.status) return;
 		if (!ERROR_STATUSES.has(details.status)) return;
@@ -278,22 +379,25 @@ export default function (pi: ExtensionAPI) {
 		description: [
 			"Delegate bounded Task Runs to an independent Pi-native subagent.",
 			'Use action "providers" to inspect explicit Capability Bundles, Role Profiles and the Provider Registry with Capability Probe results,',
-			'"run" to create and await a Role Profile with explicit Provider selection preflight, "start" to create a background Task Run and return stable Task/Run IDs immediately,',
+			'"run" to create and await a Role Profile with explicit Provider selection preflight, "review" to explicitly create an independent reviewer Task Run for a completed implementer candidate commit (never auto-dispatched, never self-reviewed), "start" to create a background Task Run and return stable Task/Run IDs immediately,',
 			'"status" and "await" to inspect a Task Run across parent sessions (await timeout returns current status without cancelling),',
 			'"list" to list Task Runs in the current Task Scope,',
 			'"pause" to abort the current turn, confirm the Pi session is saved, and suspend the Task Run without occupying an Executor,',
 			'"resume" to reopen the same Pi session and Run Workspace for a suspended Task Run, and "cancel" to terminate the Executor process group into terminal cancelled.',
 			"Failed, timed-out, blocked, completed, and cancelled Task Runs cannot be resumed or retried automatically; redo with a new Task Run.",
+			"Code Task Runs use an isolated Git worktree/branch from their recorded Base State; implementer Runs produce candidate commits only, and only an independent reviewer Task Run can form a Reviewed Commit bound to exact commit identity, review scope and verification evidence.",
 			"Select Provider via the provider parameter when multiple candidates exist; the selected concrete Pi tools/resources are injected for that Run only.",
 			"Tasks are scheduled with configurable defaults (4 running Executors per workspace, 8 per Supervisor, FIFO per workspace and round-robin across workspaces); suspended and awaiting-approval Runs do not occupy slots.",
 			"Delegation depth defaults to 1 and is explicitly allowed at most 2; models inherit the parent and may only narrow within Role Profile and parent budget bounds, and the actual Executor model is recorded.",
-			"Results are concise Result Cards (status, role, provider, workspace/session reference, validation evidence, limitations, next actions).",
+			"Declare dependsOn to gate a downstream Task Run on successful, validated upstream Task Runs; downstream receives structured Result Cards, validation evidence and explicit artifact/commit references, never upstream stdout, logs or hidden history.",
+			"Side Effects read and isolated-write run without per-file approval; controlled-delivery and external-action remain awaiting-approval until an active Pi UI confirms them.",
+			"Results are concise Result Cards (status, role, provider, workspace/session reference, result/artifact/commit references, candidate/Reviewed Commit handles, validation evidence, limitations, next actions).",
 		].join(" "),
 		parameters: SubagentParams,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const action = params.action;
-			const role = params.role ?? "scout";
+			const role = action === "review" ? "reviewer" : (params.role ?? "scout");
 			const task = params.task ?? "";
 			const sourceSession = getParentSessionId(ctx);
 			const cwd = getSessionCwd(ctx);
@@ -350,6 +454,11 @@ export default function (pi: ExtensionAPI) {
 				if (requestedModel !== undefined) payload.requestedModel = requestedModel;
 				if (params.taskId) payload.taskId = params.taskId;
 				if (params.runId) payload.runId = params.runId;
+				if (params.commit) payload.commit = params.commit;
+				if (params.candidateCommit) payload.candidateCommit = params.candidateCommit;
+				if (params.reviewScope) payload.reviewScope = params.reviewScope;
+				if (params.targetTaskId) payload.targetTaskId = params.targetTaskId;
+				if (params.targetRunId) payload.targetRunId = params.targetRunId;
 				if (timeoutMs !== undefined) payload.timeoutMs = timeoutMs;
 				if (params.provider) payload.provider = params.provider;
 				if (params.bundle) payload.bundle = params.bundle;
@@ -370,8 +479,40 @@ export default function (pi: ExtensionAPI) {
 						payload.parentDelegationDepth = parentDepth;
 					}
 				}
+				if (params.dependsOn) payload.dependsOn = params.dependsOn;
+				if (params.references) payload.references = params.references;
+				const extras = params as Record<string, unknown>;
+				for (const key of ["refs", "artifactRefs", "commitRefs"]) {
+					if (extras[key] !== undefined) payload[key] = extras[key];
+				}
 
-				const card = (await callSupervisor(agentDir, action, payload)) as ResultCard;
+				let card = (await callSupervisor(agentDir, action, payload)) as ResultCard;
+				if (
+					card.status === "awaiting-approval" &&
+					card.approval?.status === "pending" &&
+					(action === "run" || action === "start" || action === "await")
+				) {
+					const resolved = await resolvePendingApproval(agentDir, card, ctx, sourceSession, cwd);
+					card = resolved.card;
+					if (resolved.approved && action === "run" && !isTerminal(card.status)) {
+						card = (await callSupervisor(agentDir, "await", {
+							cwd: card.workspace?.cwd ?? cwd,
+							sourceSession,
+							taskId: card.taskId,
+							runId: card.runId,
+							internal: true,
+						})) as ResultCard;
+					}
+					if (resolved.approved && action === "await" && !isTerminal(card.status)) {
+						card = (await callSupervisor(agentDir, "await", {
+							cwd: card.workspace?.cwd ?? cwd,
+							sourceSession,
+							taskId: card.taskId,
+							runId: card.runId,
+							...(timeoutMs !== undefined ? { timeoutMs } : {}),
+						})) as ResultCard;
+					}
+				}
 				if (action === "start" && !isTerminal(card.status) && ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
 					watchBackgroundTask(agentDir, card, ctx, notifiedTasks);
 				}
@@ -481,6 +622,100 @@ export default function (pi: ExtensionAPI) {
 				const preview =
 					card.result.output.length > 120 ? `${card.result.output.slice(0, 120)}...` : card.result.output;
 				text += `\n${theme.fg("toolOutput", preview)}`;
+			}
+			return new Text(text, 0, 0);
+		},
+	});
+
+	pi.registerTool({
+		name: "subagent_apply",
+		label: "Subagent Apply",
+		description: [
+			"Execute controlled delivery or cleanup actions for a Delegated Task Run.",
+			"Side Effects read and isolated-write need no per-file approval; controlled-delivery and external-action require a single-use Approval Policy confirmation in an active Pi UI.",
+			'Use action "cleanup" to remove Supervisor-owned Task Run artifacts/session after user confirmation; without an active Pi UI confirmation the Task Run remains awaiting-approval and nothing is deleted.',
+			"Approval credentials are minted and consumed inside the Supervisor and are never returned to the model or reusable after resume, retry, or parameter changes.",
+			'"promote" and "integrate" are controlled-delivery entry points for later delivery workflows.',
+		].join(" "),
+		parameters: SubagentApplyParams,
+
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const action = params.action;
+			const sourceSession = getParentSessionId(ctx);
+			const cwd = getSessionCwd(ctx);
+			try {
+				const forbidden = Object.keys(params ?? {}).find((key) => /token|secret|credential/i.test(key));
+				if (forbidden) {
+					const card = failedCard(
+						"Approval credentials are issued internally and cannot be supplied to subagent_apply",
+						"",
+						"",
+						{ taskId: params.taskId, runId: params.runId, sourceSession, status: "blocked" },
+					);
+					return {
+						content: [{ type: "text", text: JSON.stringify(card, null, 2) }],
+						details: card,
+					};
+				}
+				const agentDir = getAgentDir();
+				const payload: Record<string, unknown> = { action, cwd, sourceSession };
+				if (params.taskId) payload.taskId = params.taskId;
+				if (params.runId) payload.runId = params.runId;
+				if (params.target) payload.target = params.target;
+
+				let card = (await callSupervisor(agentDir, "apply", payload)) as ResultCard;
+				if (card.status === "awaiting-approval" && card.approval?.status === "pending") {
+					const resolved = await resolvePendingApproval(agentDir, card, ctx, sourceSession, cwd);
+					card = resolved.card;
+				}
+				notifyCompletionOnce(ctx, card, notifiedTasks);
+				return {
+					content: [{ type: "text", text: JSON.stringify(card, null, 2) }],
+					details: card,
+				};
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				const card = failedCard(reason, "", "", {
+					taskId: params.taskId,
+					runId: params.runId,
+					sourceSession,
+				});
+				return {
+					content: [{ type: "text", text: JSON.stringify(card, null, 2) }],
+					details: card,
+				};
+			}
+		},
+
+		renderCall(args, theme, _context) {
+			let text =
+				theme.fg("toolTitle", theme.bold("subagent_apply ")) + theme.fg("accent", args.action || "cleanup");
+			if (args.taskId) text += theme.fg("muted", ` ${args.taskId}`);
+			if (args.target) text += theme.fg("dim", ` -> ${args.target}`);
+			return new Text(text, 0, 0);
+		},
+
+		renderResult(result, { expanded }, theme, _context) {
+			const card = result.details as ResultCard | undefined;
+			if (!card) {
+				const text = result.content[0];
+				return new Text(text?.type === "text" ? text.text : "(no output)", 0, 0);
+			}
+			const statusColor =
+				card.status === "completed" || card.status === "complete-with-limitations"
+					? "success"
+					: card.status === "awaiting-approval" || card.status === "blocked"
+						? "warning"
+						: "error";
+			let text =
+				theme.fg(statusColor, card.status) +
+				theme.fg("muted", ` ${card.taskId ?? ""} / ${card.runId ?? ""}`);
+			if (card.reason) text += `\n${theme.fg("warning", card.reason)}`;
+			if (expanded && card.approval) {
+				text += `\n${theme.fg("dim", `Approval: ${JSON.stringify(card.approval)}`)}`;
+			}
+			if (card.cleanup) {
+				text += `\n${theme.fg("dim", `Cleanup: ${card.cleanup.status ?? ""}`)}`;
 			}
 			return new Text(text, 0, 0);
 		},
