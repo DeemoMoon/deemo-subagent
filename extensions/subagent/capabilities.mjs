@@ -468,6 +468,12 @@ function normalizeProvider(rawProvider, options) {
 		extensions: resources.extensions,
 		skills: resources.skills,
 		inlineResources: resources.inlineResources,
+		limitations: normalizeList(
+			rawProvider.limitations ??
+				rawProvider.knownLimitations ??
+				rawProvider.known_limitations ??
+				bundleDefaults.limitations,
+		),
 		probe: rawProvider.probe ?? rawProvider.capabilityProbe ?? rawProvider.availability ?? bundleDefaults.probe,
 	};
 	return descriptor;
@@ -966,6 +972,9 @@ export function providerDescriptor(provider) {
 		inputResources: [...(provider.inputResources ?? [])],
 		extensions: [...(provider.extensions ?? [])],
 		skills: [...(provider.skills ?? [])],
+		...(Array.isArray(provider.limitations) && provider.limitations.length > 0
+			? { limitations: [...provider.limitations] }
+			: {}),
 	};
 	return descriptor;
 }
