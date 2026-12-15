@@ -40,7 +40,13 @@ export interface ResultCard {
 	result: {
 		output: string;
 		references: string[];
+		artifacts?: Array<Record<string, unknown>>;
+		commits?: Array<Record<string, unknown>>;
 	};
+	artifacts?: Array<Record<string, unknown>>;
+	commits?: Array<Record<string, unknown>>;
+	references?: string[];
+	dependencies?: Array<Record<string, unknown>>;
 	validation: {
 		validator: string;
 		passed: boolean;
@@ -95,6 +101,18 @@ const SubagentParams = Type.Object({
 	),
 	bundle: Type.Optional(
 		Type.String({ description: "Capability Bundle option within the Role Profile's allowed bundles." }),
+	),
+	dependsOn: Type.Optional(
+		Type.Array(Type.Any(), {
+			description:
+				"Structured dependencies on upstream Task IDs (strings or objects with taskId/runId and explicit artifact/commit references). Downstream starts only after every upstream succeeds and validates; upstream stdout, logs and hidden history are never forwarded.",
+		}),
+	),
+	references: Type.Optional(
+		Type.Array(Type.Any(), {
+			description:
+				"Explicit upstream artifact/commit handles (or reference objects) consumed by this Task Run; required when an upstream dependency produced artifact/commit references.",
+		}),
 	),
 	timeoutMs: Type.Optional(
 		Type.Number({
@@ -164,7 +182,10 @@ function failedCard(
 		status: extra.status ?? "failed",
 		role,
 		workspace: { strategy: "read-only", cwd: "" },
-		result: { output: "", references: [] },
+		result: { output: "", references: [], artifacts: [], commits: [] },
+		artifacts: [],
+		commits: [],
+		references: [],
 		validation: { validator: "minimal-read-only-v1", passed: false, evidence: [reason] },
 		limitations: [task ? "Task did not complete" : "Task input was empty"],
 		nextActions: ["Inspect the failure reason and retry with a new Task Run"],
@@ -258,7 +279,8 @@ export default function (pi: ExtensionAPI) {
 			'"resume" to reopen the same Pi session and Run Workspace for a suspended Task Run, and "cancel" to terminate the Executor process group into terminal cancelled.',
 			"Failed, timed-out, blocked, completed, and cancelled Task Runs cannot be resumed or retried automatically; redo with a new Task Run.",
 			"Select Provider via the provider parameter when multiple candidates exist; the selected concrete Pi tools/resources are injected for that Run only.",
-			"Results are concise Result Cards (status, role, provider, workspace/session reference, validation evidence, limitations, next actions).",
+			"Declare dependsOn to gate a downstream Task Run on successful, validated upstream Task Runs; downstream receives structured Result Cards, validation evidence and explicit artifact/commit references, never upstream stdout, logs or hidden history.",
+			"Results are concise Result Cards (status, role, provider, workspace/session reference, result/artifact/commit references, validation evidence, limitations, next actions).",
 		].join(" "),
 		parameters: SubagentParams,
 
@@ -318,6 +340,12 @@ export default function (pi: ExtensionAPI) {
 				if (params.bundle) payload.bundle = params.bundle;
 				if (params.capability) payload.capability = params.capability;
 				if (params.capabilities) payload.capabilities = params.capabilities;
+				if (params.dependsOn) payload.dependsOn = params.dependsOn;
+				if (params.references) payload.references = params.references;
+				const extras = params as Record<string, unknown>;
+				for (const key of ["refs", "artifactRefs", "commitRefs"]) {
+					if (extras[key] !== undefined) payload[key] = extras[key];
+				}
 
 				const card = (await callSupervisor(agentDir, action, payload)) as ResultCard;
 				if (action === "start" && !isTerminal(card.status) && ctx?.hasUI && typeof ctx?.ui?.notify === "function") {

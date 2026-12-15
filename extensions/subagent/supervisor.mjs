@@ -15,7 +15,7 @@
  * process group after a grace period, and terminal states cannot resume.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -164,6 +164,38 @@ function isValidTaskId(taskId) {
 	return typeof taskId === "string" && /^[A-Za-z0-9._-]+$/.test(taskId) && !taskId.includes("..");
 }
 
+function cloneJson(value) {
+	return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+
+function mergeByRef(existing, incoming) {
+	const result = [];
+	const seen = new Set();
+	const add = (item) => {
+		if (!item) return;
+		const key = typeof item === "string" ? item : item.ref ?? item.sha ?? item.path ?? JSON.stringify(item);
+		if (seen.has(key)) return;
+		seen.add(key);
+		result.push(cloneJson(item));
+	};
+	for (const item of existing ?? []) add(item);
+	for (const item of incoming ?? []) add(item);
+	return result;
+}
+
+function uniqueRefs(values) {
+	const result = [];
+	const seen = new Set();
+	for (const value of values) {
+		if (typeof value !== "string" || !value.trim()) continue;
+		const trimmed = value.trim();
+		if (seen.has(trimmed)) continue;
+		seen.add(trimmed);
+		result.push(trimmed);
+	}
+	return result;
+}
+
 function makeCard({
 	taskId,
 	runId,
@@ -184,10 +216,23 @@ function makeCard({
 	nextActions,
 	reason,
 	sourceSession,
+	dependencies,
+	artifacts,
+	commits,
+	references,
 	createdAt,
 	updatedAt,
 }) {
 	const timestamp = nowIso();
+	const artifactList = mergeByRef([], artifacts);
+	const commitList = mergeByRef([], commits);
+	const dependencyList = cloneJson(dependencies) ?? [];
+	const referenceList = uniqueRefs([
+		workspace.sessionFile,
+		...(Array.isArray(references) ? references : []),
+		...artifactList.map((item) => item.ref),
+		...commitList.map((item) => item.ref),
+	]);
 	return {
 		taskId,
 		runId,
@@ -202,9 +247,15 @@ function makeCard({
 		...(candidates ? { candidates } : {}),
 		...(requestedProvider ? { requestedProvider } : {}),
 		workspace,
+		artifacts: artifactList,
+		commits: commitList,
+		references: referenceList,
+		dependencies: dependencyList,
 		result: {
 			output: output ?? "",
-			references: workspace.sessionFile ? [workspace.sessionFile] : [],
+			references: referenceList,
+			artifacts: cloneJson(artifactList),
+			commits: cloneJson(commitList),
 		},
 		validation: validation ?? { validator: "minimal-read-only-v1", passed: false, evidence: [] },
 		limitations: limitations ?? [],
@@ -254,6 +305,8 @@ function makeRuntime(scope, taskId, dir, record) {
 		controlWaiters: new Set(),
 		executor: undefined,
 		runPromise: undefined,
+		dependencyWatchers: [],
+		dependencyCheckScheduled: false,
 	};
 }
 
@@ -329,7 +382,13 @@ function cardView(runtime, extra = {}) {
 		result: {
 			...(card.result ?? {}),
 			references: [...(card.result?.references ?? [])],
+			artifacts: cloneJson(card.result?.artifacts ?? card.artifacts ?? []) ?? [],
+			commits: cloneJson(card.result?.commits ?? card.commits ?? []) ?? [],
 		},
+		artifacts: cloneJson(card.artifacts ?? card.result?.artifacts ?? []) ?? [],
+		commits: cloneJson(card.commits ?? card.result?.commits ?? []) ?? [],
+		references: [...(card.references ?? card.result?.references ?? [])],
+		dependencies: cloneJson(card.dependencies ?? []) ?? [],
 		validation: {
 			...(card.validation ?? {}),
 			evidence: [...(card.validation?.evidence ?? [])],
@@ -896,6 +955,670 @@ function pushUnique(list, value) {
 	if (value && !list.includes(value)) list.push(value);
 }
 
+function referenceTokens(value) {
+	const tokens = [];
+	const add = (candidate) => {
+		if (typeof candidate === "string" && candidate.trim()) tokens.push(candidate.trim());
+	};
+	if (typeof value === "string") {
+		add(value);
+	} else if (value && typeof value === "object") {
+		for (const key of ["ref", "id", "sha", "path", "relativePath", "digest"]) add(value[key]);
+		if (typeof value.sha === "string" && value.sha.trim() && !tokens.includes(`commit:${value.sha.trim()}`)) {
+			tokens.push(`commit:${value.sha.trim()}`);
+		}
+	}
+	return uniqueRefs(tokens);
+}
+
+function normalizeReferenceValues(...sources) {
+	const values = [];
+	for (const source of sources) {
+		if (source === undefined || source === null) continue;
+		if (Array.isArray(source)) {
+			for (const item of source) if (item !== undefined && item !== null) values.push(item);
+		} else {
+			values.push(source);
+		}
+	}
+	return values;
+}
+
+function normalizeTaskDependencies(params) {
+	const specs = [];
+	const references = [];
+	const addReference = (value) => {
+		if (value === undefined || value === null) return;
+		if (Array.isArray(value)) {
+			for (const item of value) addReference(item);
+			return;
+		}
+		references.push(cloneJson(value));
+	};
+	const collectEntryReferences = (entry) => {
+		for (const key of [
+			"references",
+			"reference",
+			"refs",
+			"requiredReferences",
+			"artifactRefs",
+			"commitRefs",
+			"artifact",
+			"artifacts",
+			"commit",
+			"commits",
+		]) {
+			if (entry[key] !== undefined) addReference(entry[key]);
+		}
+	};
+
+	const rawDeps = params.dependsOn ?? params.depends_on;
+	if (rawDeps !== undefined && rawDeps !== null) {
+		const list = Array.isArray(rawDeps) ? rawDeps : [rawDeps];
+		for (const entry of list) {
+			if (typeof entry === "string" && entry.trim()) {
+				specs.push({ taskId: entry.trim() });
+				continue;
+			}
+			if (!entry || typeof entry !== "object") continue;
+			collectEntryReferences(entry);
+			const taskId = entry.taskId ?? entry.task_id ?? entry.id ?? entry.task ?? entry.runId ?? entry.run_id ?? entry.ref;
+			if (typeof taskId === "string" && taskId.trim()) specs.push({ taskId: taskId.trim() });
+		}
+	}
+	for (const key of ["references", "reference", "refs", "requiredReferences", "artifactRefs", "commitRefs"]) {
+		if (params[key] !== undefined) addReference(params[key]);
+	}
+	const seen = new Set();
+	const uniqueSpecs = [];
+	for (const spec of specs) {
+		if (seen.has(spec.taskId)) continue;
+		seen.add(spec.taskId);
+		uniqueSpecs.push(spec);
+	}
+	return { specs: uniqueSpecs, references };
+}
+
+function isSuccessfulDependencyCard(card) {
+	if (!card) return false;
+	if (!["completed", "complete-with-limitations"].includes(card.status)) return false;
+	return card.validation?.passed === true;
+}
+
+function dependencyCardView(card) {
+	const artifacts = cloneJson(card.artifacts ?? card.result?.artifacts ?? []) ?? [];
+	const commits = cloneJson(card.commits ?? card.result?.commits ?? []) ?? [];
+	const sessionFile = card.workspace?.sessionFile;
+	const references = uniqueRefs([
+		...(card.result?.references ?? []).filter((ref) => ref !== sessionFile && !String(ref).endsWith(".jsonl")),
+		...artifacts.map((item) => item.ref),
+		...commits.map((item) => item.ref),
+	]);
+	return {
+		taskId: card.taskId,
+		runId: card.runId,
+		status: card.status,
+		role: card.role,
+		...(card.model ? { model: cloneJson(card.model) } : {}),
+		...(card.provider ? { provider: card.provider } : {}),
+		...(card.bundle ? { bundle: card.bundle } : {}),
+		...(card.capabilities ? { capabilities: [...card.capabilities] } : {}),
+		workspace: {
+			strategy: card.workspace?.strategy,
+			cwd: card.workspace?.cwd,
+		},
+		result: {
+			references,
+			artifacts: cloneJson(artifacts),
+			commits: cloneJson(commits),
+		},
+		artifacts,
+		commits,
+		validation: {
+			validator: card.validation?.validator ?? "minimal-read-only-v1",
+			passed: Boolean(card.validation?.passed),
+			evidence: [...(card.validation?.evidence ?? [])],
+		},
+		limitations: [...(card.limitations ?? [])],
+		nextActions: [...(card.nextActions ?? [])],
+		...(card.reason ? { reason: card.reason } : {}),
+		...(card.createdAt ? { createdAt: card.createdAt } : {}),
+		...(card.updatedAt ? { updatedAt: card.updatedAt } : {}),
+	};
+}
+
+function findDependencyRuntime(scope, identifier) {
+	if (typeof identifier !== "string" || !identifier.trim()) return undefined;
+	const wanted = identifier.trim();
+	if (isValidTaskId(wanted)) {
+		const direct = loadRuntime(scope, wanted);
+		if (direct && (direct.taskId === wanted || direct.record.card?.taskId === wanted)) return direct;
+	}
+	for (const runtime of loadScopeRuntimes(scope)) {
+		if (runtime.taskId === wanted) return runtime;
+		if (runtime.record.card?.taskId === wanted || runtime.record.card?.runId === wanted) return runtime;
+	}
+	return undefined;
+}
+
+function resolveTaskDependencies(scope, specs) {
+	const resolved = [];
+	const missing = [];
+	const pending = [];
+	const failed = [];
+	for (const spec of specs) {
+		const runtime = findDependencyRuntime(scope, spec.taskId);
+		if (!runtime) {
+			missing.push(spec.taskId);
+			continue;
+		}
+		resolved.push(runtime);
+		const card = runtime.record.card ?? {};
+		if (TERMINAL_STATUSES.has(card.status)) {
+			if (!isSuccessfulDependencyCard(card)) failed.push({ runtime, spec, card });
+		} else {
+			pending.push(runtime);
+		}
+	}
+	return { resolved, missing, pending, failed };
+}
+
+function dependencyHandleInfo(card) {
+	const artifacts = card.artifacts ?? card.result?.artifacts ?? [];
+	const commits = card.commits ?? card.result?.commits ?? [];
+	const artifactRefs = new Set();
+	const commitRefs = new Set();
+	const tokens = new Map();
+	const addTokens = (values, ref, kind) => {
+		for (const token of uniqueRefs(values)) {
+			if (!tokens.has(token)) tokens.set(token, { ref, kind });
+			if (kind === "artifact") artifactRefs.add(ref);
+			else commitRefs.add(ref);
+		}
+	};
+	for (const artifact of artifacts) {
+		const ref = artifact.ref ?? artifact.id;
+		if (!ref) continue;
+		addTokens(
+			[
+				artifact.ref,
+				artifact.id,
+				artifact.path,
+				artifact.relativePath,
+				artifact.digest,
+			],
+			ref,
+			"artifact",
+		);
+	}
+	for (const commit of commits) {
+		const ref = commit.ref ?? (commit.sha ? `commit:${commit.sha}` : undefined);
+		if (!ref) continue;
+		addTokens(
+			[
+				commit.ref,
+				commit.sha,
+				commit.id,
+				commit.sha ? `commit:${commit.sha}` : undefined,
+			],
+			ref,
+			"commit",
+		);
+	}
+	return { artifactRefs, commitRefs, tokens, hasHandles: artifacts.length + commits.length > 0 };
+}
+
+function validateExplicitReferences(upstreamRuntimes, explicitReferences) {
+	const entries = upstreamRuntimes.map((runtime) => {
+		const card = runtime.record.card ?? {};
+		return { runtime, card, info: dependencyHandleInfo(card) };
+	});
+	const inputValues = normalizeReferenceValues(explicitReferences);
+	const inputTokens = [];
+	const tokenSources = [];
+	for (const value of inputValues) {
+		const tokens = referenceTokens(value);
+		if (tokens.length === 0) {
+			tokenSources.push({ value, tokens: [] });
+			continue;
+		}
+		for (const token of tokens) inputTokens.push(token);
+		tokenSources.push({ value, tokens });
+	}
+	const unmatched = [];
+	const matchedByUpstream = new Map();
+	for (const source of tokenSources) {
+		if (source.tokens.length === 0) {
+			unmatched.push(JSON.stringify(source.value));
+			continue;
+		}
+		let anyMatched = false;
+		for (const token of source.tokens) {
+			let tokenMatched = false;
+			for (const entry of entries) {
+				if (entry.info.tokens.has(token)) {
+					tokenMatched = true;
+					let set = matchedByUpstream.get(entry.runtime.taskId);
+					if (!set) {
+						set = new Set();
+						matchedByUpstream.set(entry.runtime.taskId, set);
+					}
+					set.add(entry.info.tokens.get(token).ref);
+				}
+			}
+			if (!tokenMatched) {
+				const taskRef = entries.some(
+					(entry) => entry.runtime.taskId === token || entry.card.runId === token,
+				);
+				if (taskRef) tokenMatched = true;
+			}
+			if (tokenMatched) anyMatched = true;
+		}
+		if (!anyMatched) unmatched.push(source.tokens[0]);
+	}
+	if (unmatched.length > 0) {
+		return {
+			ok: false,
+			reason: `Explicit reference is not an artifact/commit handle from an upstream dependency Result Card: ${uniqueRefs(unmatched).join(", ")}`,
+			evidence: [`Unrecognized explicit references: ${uniqueRefs(unmatched).join(", ")}`],
+			references: uniqueRefs(inputTokens),
+		};
+	}
+	for (const entry of entries) {
+		if (!entry.info.hasHandles) continue;
+		const matched = matchedByUpstream.get(entry.runtime.taskId);
+		if (!matched || matched.size === 0) {
+			const available = uniqueRefs([
+				...entry.info.artifactRefs,
+				...entry.info.commitRefs,
+			]);
+			return {
+				ok: false,
+				reason: `Downstream Task Run must explicitly reference an artifact or commit from upstream ${entry.runtime.taskId}; available: ${available.join(", ")}`,
+				evidence: [
+					`Upstream ${entry.runtime.taskId} produced artifact/commit references but the downstream Task Run did not explicitly reference one`,
+				],
+				references: uniqueRefs(inputTokens),
+			};
+		}
+	}
+	return { ok: true, references: uniqueRefs(inputTokens) };
+}
+
+function buildTaskPrompt(task, dependencyCards, explicitReferences) {
+	if (!dependencyCards || dependencyCards.length === 0) return task;
+	const payload = {
+		dependencies: dependencyCards,
+		explicitReferences: explicitReferences ?? [],
+	};
+	return [
+		task,
+		"",
+		"## Explicit Upstream Dependency Result Cards",
+		"Only the following structured Result Cards, validation evidence and explicit artifact/commit references from upstream Task Runs are provided. Upstream stdout, logs, session transcripts, and hidden history are intentionally not included.",
+		JSON.stringify(payload, null, 2),
+	].join("\n");
+}
+
+function sha256File(file) {
+	return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+}
+
+function captureWorkspaceSnapshot(cwd) {
+	const files = new Map();
+	if (!cwd || !fs.existsSync(cwd)) return files;
+	const stack = [cwd];
+	while (stack.length > 0) {
+		const dir = stack.pop();
+		let entries = [];
+		try {
+			entries = fs.readdirSync(dir, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const entry of entries) {
+			if (entry.name === ".git" || entry.name === "node_modules") continue;
+			const full = path.join(dir, entry.name);
+			if (entry.isDirectory()) {
+				stack.push(full);
+				continue;
+			}
+			if (!entry.isFile()) continue;
+			try {
+				const stat = fs.statSync(full);
+				const relativePath = path.relative(cwd, full).split(path.sep).join("/");
+				files.set(relativePath, {
+					path: full,
+					relativePath,
+					size: stat.size,
+					digest: sha256File(full),
+				});
+			} catch {
+				/* skip unreadable entries */
+			}
+		}
+	}
+	return files;
+}
+
+function isolatedGitEnv() {
+	const env = { ...process.env };
+	for (const key of [
+		"GIT_DIR",
+		"GIT_WORK_TREE",
+		"GIT_INDEX_FILE",
+		"GIT_OBJECT_DIRECTORY",
+		"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+		"GIT_COMMON_DIR",
+		"GIT_PREFIX",
+	]) {
+		delete env[key];
+	}
+	return env;
+}
+
+function captureGitHead(cwd) {
+	if (!cwd || !fs.existsSync(cwd)) return undefined;
+	try {
+		const result = spawnSync("git", ["-C", cwd, "rev-parse", "HEAD"], {
+			encoding: "utf-8",
+			timeout: 3000,
+			env: isolatedGitEnv(),
+		});
+		if (result.status !== 0) return undefined;
+		const head = String(result.stdout ?? "").trim();
+		return /^[a-f0-9]{40}$/i.test(head) ? head : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function detectArtifactReferences(cwd, beforeFiles, taskId, runId) {
+	const afterFiles = captureWorkspaceSnapshot(cwd);
+	const artifacts = [];
+	for (const [relativePath, after] of afterFiles.entries()) {
+		const before = beforeFiles?.get(relativePath);
+		if (before && before.digest === after.digest && before.size === after.size) continue;
+		const ref = `artifact:${taskId}:${relativePath}`;
+		artifacts.push({
+			ref,
+			id: ref,
+			type: "artifact",
+			path: after.path,
+			relativePath,
+			digest: `sha256:${after.digest}`,
+			size: after.size,
+			taskId,
+			runId,
+		});
+	}
+	artifacts.sort((a, b) => (a.relativePath < b.relativePath ? -1 : a.relativePath > b.relativePath ? 1 : 0));
+	return artifacts;
+}
+
+function gitOutput(cwd, args) {
+	try {
+		const result = spawnSync("git", ["-C", cwd, ...args], {
+			encoding: "utf-8",
+			timeout: 3000,
+			env: isolatedGitEnv(),
+		});
+		if (result.status !== 0) return undefined;
+		return String(result.stdout ?? "").trim();
+	} catch {
+		return undefined;
+	}
+}
+
+function detectCommitReferences(cwd, beforeHead, taskId, runId) {
+	const afterHead = captureGitHead(cwd);
+	if (!afterHead || afterHead === beforeHead) return [];
+	let shas = [];
+	if (beforeHead) {
+		const range = gitOutput(cwd, ["rev-list", `${beforeHead}..${afterHead}`]);
+		shas = range ? range.split("\n").map((line) => line.trim()).filter(Boolean) : [afterHead];
+	} else {
+		shas = [afterHead];
+	}
+	const branch = gitOutput(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
+	return shas.map((sha) => {
+		const message = gitOutput(cwd, ["show", "-s", "--format=%s", sha]) ?? "";
+		const ref = `commit:${sha}`;
+		return {
+			ref,
+			id: sha,
+			type: "commit",
+			sha,
+			...(branch && branch !== "HEAD" ? { branch } : {}),
+			...(message ? { message } : {}),
+			taskId,
+			runId,
+		};
+	});
+}
+
+function parseStructuredResultReferences(finalText) {
+	if (typeof finalText !== "string" || !finalText.trim()) return [];
+	const candidates = [];
+	const trimmed = finalText.trim();
+	if (trimmed.startsWith("{") && trimmed.endsWith("}")) candidates.push(trimmed);
+	const fencePattern = /```(?:json)?\s*([\s\S]*?)```/gi;
+	let match;
+	while ((match = fencePattern.exec(finalText)) !== null) {
+		if (match[1]?.trim()) candidates.push(match[1].trim());
+	}
+	const parsed = [];
+	for (const candidate of candidates) {
+		let value;
+		try {
+			value = JSON.parse(candidate);
+		} catch {
+			continue;
+		}
+		if (!value || typeof value !== "object") continue;
+		parsed.push(value);
+	}
+	if (parsed.length === 0) {
+		const start = finalText.indexOf("{");
+		const end = finalText.lastIndexOf("}");
+		if (start >= 0 && end > start) {
+			try {
+				const value = JSON.parse(finalText.slice(start, end + 1));
+				if (value && typeof value === "object") parsed.push(value);
+			} catch {
+				/* not structured JSON */
+			}
+		}
+	}
+	return parsed;
+}
+
+function normalizeParsedArtifacts(rawList, { cwd, taskId, runId }) {
+	const result = [];
+	if (!Array.isArray(rawList)) return result;
+	for (const raw of rawList) {
+		if (typeof raw === "string" && raw.trim()) {
+			const candidate = path.isAbsolute(raw) ? raw : path.resolve(cwd, raw);
+			const exists = fs.existsSync(candidate) && fs.statSync(candidate).isFile();
+			const relativePath = path.relative(cwd, candidate).split(path.sep).join("/");
+			const ref = `artifact:${taskId}:${relativePath || raw}`;
+			result.push({
+				ref,
+				id: ref,
+				type: "artifact",
+				path: candidate,
+				relativePath: relativePath || raw,
+				...(exists
+					? { digest: `sha256:${sha256File(candidate)}`, size: fs.statSync(candidate).size }
+					: {}),
+				taskId,
+				runId,
+			});
+			continue;
+		}
+		if (!raw || typeof raw !== "object") continue;
+		const rawPath = raw.path ?? raw.file ?? raw.relativePath;
+		const candidate = typeof rawPath === "string" && rawPath ? path.resolve(cwd, rawPath) : undefined;
+		const relativePath =
+			typeof raw.relativePath === "string" && raw.relativePath
+				? raw.relativePath
+				: candidate
+					? path.relative(cwd, candidate).split(path.sep).join("/")
+					: undefined;
+		const ref =
+			typeof raw.ref === "string" && raw.ref.trim()
+				? raw.ref.trim()
+				: `artifact:${taskId}:${relativePath ?? raw.id ?? `artifact-${result.length + 1}`}`;
+		let digest = typeof raw.digest === "string" ? raw.digest : undefined;
+		let size = typeof raw.size === "number" ? raw.size : undefined;
+		if (!digest && candidate && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+			digest = `sha256:${sha256File(candidate)}`;
+			size = fs.statSync(candidate).size;
+		}
+		result.push({
+			ref,
+			id: typeof raw.id === "string" ? raw.id : ref,
+			type: "artifact",
+			...(candidate ? { path: candidate } : {}),
+			...(relativePath ? { relativePath } : {}),
+			...(digest ? { digest } : {}),
+			...(size !== undefined ? { size } : {}),
+			taskId,
+			runId,
+		});
+	}
+	return result;
+}
+
+function normalizeParsedCommits(rawList, { taskId, runId }) {
+	const result = [];
+	if (!Array.isArray(rawList)) return result;
+	for (const raw of rawList) {
+		if (typeof raw === "string" && raw.trim()) {
+			const sha = raw.trim().replace(/^commit:/, "");
+			result.push({
+				ref: `commit:${sha}`,
+				id: sha,
+				type: "commit",
+				sha,
+				taskId,
+				runId,
+			});
+			continue;
+		}
+		if (!raw || typeof raw !== "object") continue;
+		const sha = typeof raw.sha === "string" ? raw.sha.trim() : typeof raw.id === "string" ? raw.id.trim() : undefined;
+		if (!sha) continue;
+		const ref =
+			typeof raw.ref === "string" && raw.ref.trim() ? raw.ref.trim() : `commit:${sha}`;
+		result.push({
+			ref,
+			id: raw.id ?? sha,
+			type: "commit",
+			sha,
+			...(typeof raw.branch === "string" ? { branch: raw.branch } : {}),
+			...(typeof raw.message === "string" ? { message: raw.message } : {}),
+			taskId,
+			runId,
+		});
+	}
+	return result;
+}
+
+function normalizeParsedReferences(rawList, { cwd, taskId, runId }) {
+	const artifacts = [];
+	const commits = [];
+	if (!Array.isArray(rawList)) return { artifacts, commits };
+	for (const raw of rawList) {
+		if (typeof raw === "string" && raw.trim()) {
+			const value = raw.trim();
+			if (value.startsWith("commit:")) {
+				commits.push(...normalizeParsedCommits([value], { taskId, runId }));
+			} else if (/^[a-f0-9]{40}$/i.test(value)) {
+				commits.push(...normalizeParsedCommits([value], { taskId, runId }));
+			} else if (value.startsWith("artifact:")) {
+				artifacts.push({ ref: value, id: value, type: "artifact", taskId, runId });
+			} else {
+				const candidate = path.isAbsolute(value) ? value : path.resolve(cwd, value);
+				if (fs.existsSync(candidate)) artifacts.push(...normalizeParsedArtifacts([value], { cwd, taskId, runId }));
+			}
+			continue;
+		}
+		if (!raw || typeof raw !== "object") continue;
+		const kind = String(raw.type ?? raw.kind ?? "").toLowerCase();
+		if (kind === "commit" || (raw.sha && kind !== "artifact")) {
+			commits.push(...normalizeParsedCommits([raw], { taskId, runId }));
+		} else {
+			artifacts.push(...normalizeParsedArtifacts([raw], { cwd, taskId, runId }));
+		}
+	}
+	return { artifacts, commits };
+}
+
+function detectResultReferences({ cwd, snapshot, existing, finalText, taskId, runId }) {
+	const existingArtifacts = existing?.artifacts ?? existing?.result?.artifacts ?? [];
+	const existingCommits = existing?.commits ?? existing?.result?.commits ?? [];
+	const detectedArtifacts = snapshot
+		? detectArtifactReferences(cwd, snapshot.files, taskId, runId)
+		: [];
+	const detectedCommits = snapshot
+		? detectCommitReferences(cwd, snapshot.gitHead, taskId, runId)
+		: [];
+	const parsedArtifacts = [];
+	const parsedCommits = [];
+	for (const object of parseStructuredResultReferences(finalText)) {
+		const nested = object.result && typeof object.result === "object" ? object.result : object;
+		parsedArtifacts.push(...normalizeParsedArtifacts(object.artifacts ?? nested.artifacts, { cwd, taskId, runId }));
+		parsedCommits.push(...normalizeParsedCommits(object.commits ?? nested.commits, { taskId, runId }));
+		const parsedRefs = normalizeParsedReferences(object.references ?? nested.references, { cwd, taskId, runId });
+		parsedArtifacts.push(...parsedRefs.artifacts);
+		parsedCommits.push(...parsedRefs.commits);
+	}
+	return {
+		artifacts: mergeByRef(existingArtifacts, [...detectedArtifacts, ...parsedArtifacts]),
+		commits: mergeByRef(existingCommits, [...detectedCommits, ...parsedCommits]),
+	};
+}
+
+function finalizeBlocked(runtime, reason, options = {}) {
+	const existing = runtime.record.card;
+	const timestamp = nowIso();
+	const evidence = [...(existing.validation?.evidence ?? []), ...(options.evidence ?? [reason])];
+	runtime.record.card = makeCard({
+		taskId: existing.taskId,
+		runId: existing.runId,
+		status: "blocked",
+		role: existing.role,
+		model: existing.model,
+		provider: existing.provider,
+		providerDescriptor: existing.providerDescriptor,
+		providerSelection: existing.providerSelection,
+		bundle: existing.bundle,
+		capabilities: existing.capabilities,
+		workspace: { ...(existing.workspace ?? {}) },
+		output: existing.result?.output ?? "",
+		validation: {
+			validator: options.validator ?? "task-dependency-gate-v1",
+			passed: false,
+			evidence: [...new Set(evidence.filter(Boolean))],
+		},
+		limitations: options.limitations ?? ["Downstream Task Run was blocked before Executor start"],
+		nextActions: options.nextActions ?? [
+			"Resolve the upstream dependency or explicit reference, then create a new Task Run",
+		],
+		reason,
+		sourceSession: existing.sourceSession,
+		dependencies: options.dependencies ?? existing.dependencies ?? [],
+		artifacts: existing.artifacts ?? existing.result?.artifacts ?? [],
+		commits: existing.commits ?? existing.result?.commits ?? [],
+		references: existing.references ?? existing.result?.references ?? [],
+		createdAt: existing.createdAt ?? timestamp,
+	});
+	persistRecord(runtime);
+	notifyWaiters(runtime);
+	return cardView(runtime);
+}
+
 function finalizeNormal(runtime, exec, input, outcome) {
 	const existing = runtime.record.card;
 	const workspace = cardWorkspace(runtime, input, exec);
@@ -904,6 +1627,10 @@ function finalizeNormal(runtime, exec, input, outcome) {
 	const failureReason = outcome.failureReason;
 	const evidence = [];
 	const limitations = [];
+	const dependencies = existing.dependencies ?? [];
+	if (dependencies.length > 0) {
+		evidence.push(`Upstream dependencies satisfied: ${dependencies.map((item) => item.taskId).join(", ")}`);
+	}
 	if (existing.provider) {
 		evidence.push(`Selected Provider fixed for this Task Run: ${existing.provider}`);
 	}
@@ -926,6 +1653,23 @@ function finalizeNormal(runtime, exec, input, outcome) {
 	}
 	const stderr = exec?.getStderr?.() ?? "";
 	if (stderr && failureReason) limitations.push(`Pi RPC stderr: ${stderr}`);
+
+	const detectedRefs = detectResultReferences({
+		cwd: input.cwd,
+		snapshot: outcome.snapshot,
+		existing,
+		finalText,
+		taskId: existing.taskId,
+		runId: existing.runId,
+	});
+	const artifacts = detectedRefs.artifacts;
+	const commits = detectedRefs.commits;
+	if (artifacts.length > 0) {
+		evidence.push(`Artifact references recorded: ${artifacts.map((item) => item.ref).join(", ")}`);
+	}
+	if (commits.length > 0) {
+		evidence.push(`Commit references recorded: ${commits.map((item) => item.ref).join(", ")}`);
+	}
 
 	const validationPassed =
 		!failureReason &&
@@ -968,6 +1712,9 @@ function finalizeNormal(runtime, exec, input, outcome) {
 					],
 		reason,
 		sourceSession: existing.sourceSession,
+		dependencies,
+		artifacts,
+		commits,
 		createdAt: existing.createdAt,
 	});
 	persistRecord(runtime);
@@ -1001,6 +1748,9 @@ function finalizeFailed(runtime, exec, input, error) {
 		nextActions: ["Inspect the failure reason and start a new Task Run"],
 		reason,
 		sourceSession: existing.sourceSession,
+		dependencies: existing.dependencies ?? [],
+		artifacts: existing.artifacts ?? existing.result?.artifacts ?? [],
+		commits: existing.commits ?? existing.result?.commits ?? [],
 		createdAt: existing.createdAt,
 	});
 	persistRecord(runtime);
@@ -1036,6 +1786,9 @@ function finalizeSuspended(runtime, exec, input, pauseResult) {
 		limitations,
 		nextActions: ["Use resume to continue this Task Run"],
 		sourceSession: existing.sourceSession,
+		dependencies: existing.dependencies ?? [],
+		artifacts: existing.artifacts ?? existing.result?.artifacts ?? [],
+		commits: existing.commits ?? existing.result?.commits ?? [],
 		createdAt: existing.createdAt,
 	});
 	persistRecord(runtime);
@@ -1111,6 +1864,9 @@ function finalizeTerminated(runtime, exec, input, terminal) {
 		nextActions: ["Create a new Task Run to redo this work"],
 		reason,
 		sourceSession: existing.sourceSession,
+		dependencies: existing.dependencies ?? [],
+		artifacts: existing.artifacts ?? existing.result?.artifacts ?? [],
+		commits: existing.commits ?? existing.result?.commits ?? [],
 		createdAt: existing.createdAt,
 	});
 	persistRecord(runtime);
@@ -1218,6 +1974,9 @@ function startRunLoop(runtime, input, prompt) {
 					nextActions: ["Inspect the Supervisor failure and start a new Task Run"],
 					reason,
 					sourceSession: existing.sourceSession,
+					dependencies: existing.dependencies ?? [],
+					artifacts: existing.artifacts ?? existing.result?.artifacts ?? [],
+					commits: existing.commits ?? existing.result?.commits ?? [],
 					createdAt: existing.createdAt,
 				});
 				persistRecord(runtime);
@@ -1253,6 +2012,13 @@ async function runLoop(runtime, input, prompt) {
 	const timeoutMs = resolveRunTimeoutMs(input);
 	let timeoutTimer;
 	let exec;
+	const snapshot =
+		roleProfile.workspaceStrategy && roleProfile.workspaceStrategy !== "read-only"
+			? {
+					files: captureWorkspaceSnapshot(input.cwd),
+					gitHead: captureGitHead(input.cwd),
+				}
+			: undefined;
 
 	try {
 		exec = createRpcExecutor({
@@ -1302,6 +2068,7 @@ async function runLoop(runtime, input, prompt) {
 			return finalizeNormal(runtime, exec, input, {
 				finalText: "",
 				failureReason: "Prompt was handled without starting an agent run",
+				snapshot,
 			});
 		}
 
@@ -1323,7 +2090,7 @@ async function runLoop(runtime, input, prompt) {
 		const last = await exec.sendCommand("get_last_assistant_text");
 		const finalText = typeof last?.text === "string" ? last.text : "";
 		if (!failureReason && !finalText && exec.getLastAssistantError()) failureReason = exec.getLastAssistantError();
-		return finalizeNormal(runtime, exec, input, { finalText, failureReason });
+		return finalizeNormal(runtime, exec, input, { finalText, failureReason, snapshot });
 	} catch (error) {
 		if (runtime.controlRequested) {
 			try {
@@ -1367,6 +2134,135 @@ function validateTaskParams({ roleName, task, model, cwd }) {
 	return undefined;
 }
 
+function dependencyFailureReasons(dependencyState) {
+	const reasons = [];
+	if (dependencyState.missing.length > 0) {
+		reasons.push(`Unknown upstream dependency Task Run: ${dependencyState.missing.join(", ")}`);
+	}
+	for (const failure of dependencyState.failed) {
+		const card = failure.card ?? failure.runtime.record.card ?? {};
+		const taskId = card.taskId ?? failure.runtime.taskId;
+		const detail = card.reason ? ` (${card.reason})` : "";
+		reasons.push(`Upstream dependency ${taskId} did not succeed: status=${card.status}${detail}`);
+	}
+	return reasons;
+}
+
+function detachDependencyWatchers(runtime) {
+	for (const entry of runtime.dependencyWatchers ?? []) {
+		try {
+			entry.upstream.waiters.delete(entry.waiter);
+		} catch {
+			/* ignore */
+		}
+	}
+	runtime.dependencyWatchers = [];
+}
+
+function scheduleDependencyCheck(runtime) {
+	if (runtime.dependencyCheckScheduled) return;
+	runtime.dependencyCheckScheduled = true;
+	setImmediate(() => {
+		runtime.dependencyCheckScheduled = false;
+		maybeStartQueuedDependency(runtime);
+	});
+}
+
+function attachDependencyWatchers(runtime, pendingRuntimes) {
+	detachDependencyWatchers(runtime);
+	for (const upstream of pendingRuntimes) {
+		const waiter = () => scheduleDependencyCheck(runtime);
+		upstream.waiters.add(waiter);
+		runtime.dependencyWatchers.push({ upstream, waiter });
+	}
+}
+
+function dependencySpecsFromInput(input) {
+	if (Array.isArray(input?.dependencySpecs)) return input.dependencySpecs;
+	return normalizeTaskDependencies(input ?? {}).specs;
+}
+
+function maybeStartQueuedDependency(runtime) {
+	if (runtime.record.card?.status !== "queued") {
+		detachDependencyWatchers(runtime);
+		return;
+	}
+	const input = runtime.record.input ?? {};
+	const specs = dependencySpecsFromInput(input);
+	const explicitReferences = input.explicitReferences ?? [];
+	const state = resolveTaskDependencies(runtime.scope, specs);
+	detachDependencyWatchers(runtime);
+
+	const reasons = dependencyFailureReasons(state);
+	const dependencyViews = state.resolved.map((upstream) => dependencyCardView(upstream.record.card));
+	if (reasons.length > 0) {
+		const reason = reasons.join("; ");
+		finalizeBlocked(runtime, reason, {
+			validator: "task-dependency-gate-v1",
+			evidence: reasons,
+			dependencies: dependencyViews,
+		});
+		return;
+	}
+	if (state.pending.length > 0) {
+		attachDependencyWatchers(runtime, state.pending);
+		return;
+	}
+
+	const referenceCheck = validateExplicitReferences(state.resolved, explicitReferences);
+	if (!referenceCheck.ok) {
+		finalizeBlocked(runtime, referenceCheck.reason, {
+			validator: "task-dependency-gate-v1",
+			evidence: referenceCheck.evidence ?? [referenceCheck.reason],
+			dependencies: dependencyViews,
+		});
+		return;
+	}
+
+	const existing = runtime.record.card;
+	const evidence = [...(existing.validation?.evidence ?? [])].filter(
+		(entry) => !/queued waiting for upstream/i.test(String(entry)),
+	);
+	evidence.push(`Upstream dependencies satisfied: ${dependencyViews.map((item) => item.taskId).join(", ")}`);
+	if (referenceCheck.references.length > 0) {
+		evidence.push(`Explicit upstream references accepted: ${referenceCheck.references.join(", ")}`);
+	}
+	runtime.record.card = makeCard({
+		taskId: existing.taskId,
+		runId: existing.runId,
+		status: "running",
+		role: existing.role,
+		model: existing.model ?? input.model,
+		provider: existing.provider,
+		providerDescriptor: existing.providerDescriptor,
+		providerSelection: existing.providerSelection,
+		bundle: existing.bundle,
+		capabilities: existing.capabilities,
+		workspace: { ...(existing.workspace ?? {}) },
+		output: existing.result?.output ?? "",
+		validation: {
+			validator: existing.validation?.validator ?? "capability-provider-preflight-v1",
+			passed: false,
+			evidence: [...new Set(evidence)],
+		},
+		limitations: [],
+		nextActions: ["Use status or await to observe this Task Run"],
+		sourceSession: existing.sourceSession,
+		dependencies: dependencyViews,
+		artifacts: existing.artifacts ?? existing.result?.artifacts ?? [],
+		commits: existing.commits ?? existing.result?.commits ?? [],
+		createdAt: existing.createdAt,
+	});
+	persistRecord(runtime);
+	const releaseInput = {
+		...input,
+		dependencySpecs: specs,
+		explicitReferences,
+		dependencyTaskIds: specs.map((spec) => spec.taskId),
+	};
+	startRunLoop(runtime, releaseInput, buildTaskPrompt(input.task ?? "", dependencyViews, referenceCheck.references));
+}
+
 function createTaskRun(params, action) {
 	const roleName = typeof params.role === "string" && params.role ? params.role : "scout";
 	const task = typeof params.task === "string" ? params.task : "";
@@ -1378,6 +2274,11 @@ function createTaskRun(params, action) {
 	const timeoutMs =
 		rawTimeout !== undefined && rawTimeout !== null ? parseTimeoutMs({ timeoutMs: rawTimeout }) : undefined;
 	const roleProfile = BUILTIN_ROLES[roleName];
+	const normalizedDependencies = normalizeTaskDependencies(params);
+	const dependencySpecs = normalizedDependencies.specs;
+	const explicitReferences = normalizedDependencies.references;
+	const dependencyTaskIds = dependencySpecs.map((spec) => spec.taskId);
+	const dependencyFields = { dependencySpecs, explicitReferences, dependencyTaskIds };
 
 	const scope = makeScope(cwd);
 	const taskId = `task-${crypto.randomUUID()}`;
@@ -1407,7 +2308,42 @@ function createTaskRun(params, action) {
 		const record = {
 			version: 1,
 			scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
-			input: { ...params, cwd, ...timeoutFields },
+			input: { ...params, cwd, ...timeoutFields, ...dependencyFields },
+			card,
+			audit: [],
+		};
+		const runtime = registerRuntime(scope, taskId, record);
+		auditAction(runtime, action, sourceSession);
+		return runtime;
+	}
+
+	const dependencyState = resolveTaskDependencies(scope, dependencySpecs);
+	const dependencyFailures = dependencyFailureReasons(dependencyState);
+	if (dependencyFailures.length > 0) {
+		const reason = dependencyFailures.join("; ");
+		const dependencies = dependencyState.resolved.map((upstream) => dependencyCardView(upstream.record.card));
+		const card = makeCard({
+			taskId,
+			runId,
+			status: "blocked",
+			role: roleName,
+			model,
+			workspace: baseWorkspace,
+			validation: {
+				validator: "task-dependency-gate-v1",
+				passed: false,
+				evidence: [...new Set(dependencyFailures)],
+			},
+			limitations: ["Downstream Task Run was blocked before Executor start"],
+			nextActions: ["Resolve or redo the upstream Task Run, then create a new downstream Task Run"],
+			reason,
+			sourceSession,
+			dependencies,
+		});
+		const record = {
+			version: 1,
+			scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
+			input: { ...params, cwd, ...timeoutFields, ...dependencyFields },
 			card,
 			audit: [],
 		};
@@ -1456,6 +2392,7 @@ function createTaskRun(params, action) {
 			nextActions: selection.nextActions ?? ["Use action providers to inspect the Provider Registry"],
 			reason: selection.reason,
 			sourceSession,
+			dependencies: dependencyState.resolved.map((upstream) => dependencyCardView(upstream.record.card)),
 		});
 		const record = {
 			version: 1,
@@ -1464,6 +2401,7 @@ function createTaskRun(params, action) {
 				...params,
 				cwd,
 				...timeoutFields,
+				...dependencyFields,
 				selection: {
 					requiredCapabilities: selection.requiredCapabilities,
 					bundle: selection.bundle,
@@ -1480,6 +2418,124 @@ function createTaskRun(params, action) {
 
 	const provider = selection.provider;
 	const providerView = selection.providerView;
+	const selectionInput = {
+		...params,
+		cwd,
+		...timeoutFields,
+		...dependencyFields,
+		selection: {
+			provider,
+			providerId: provider.id,
+			providerView,
+			role: roleName,
+			bundle: selection.bundle,
+			requiredCapabilities: selection.requiredCapabilities,
+			autoSelected: selection.autoSelected,
+			probe: selection.probe,
+		},
+	};
+
+	if (dependencyState.pending.length > 0) {
+		const dependencies = dependencyState.resolved.map((upstream) => dependencyCardView(upstream.record.card));
+		const card = makeCard({
+			taskId,
+			runId,
+			status: "queued",
+			role: roleName,
+			model,
+			provider: provider.id,
+			providerDescriptor: providerView,
+			providerSelection: {
+				providerId: provider.id,
+				bundle: selection.bundle,
+				capabilities: selection.requiredCapabilities,
+				autoSelected: selection.autoSelected,
+				probe: selection.probe,
+			},
+			bundle: selection.bundle,
+			capabilities: selection.requiredCapabilities,
+			workspace: baseWorkspace,
+			validation: {
+				validator: "capability-provider-preflight-v1",
+				passed: false,
+				evidence: [
+					`Task Run queued waiting for upstream dependencies: ${dependencyState.pending.map((item) => item.taskId).join(", ")}`,
+					`Provider ${provider.id} selected (${selection.autoSelected ? "single candidate auto-selected" : "explicit selection"}); Capability Probe passed`,
+				],
+			},
+			limitations: ["Task Run is queued waiting for upstream dependencies"],
+			nextActions: ["Use status or await to observe this Task Run"],
+			sourceSession,
+			dependencies,
+		});
+		const record = {
+			version: 1,
+			scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
+			input: selectionInput,
+			card,
+			audit: [],
+		};
+		const runtime = registerRuntime(scope, taskId, record);
+		auditAction(runtime, action, sourceSession);
+		scheduleDependencyCheck(runtime);
+		return runtime;
+	}
+
+	const referenceCheck = validateExplicitReferences(dependencyState.resolved, explicitReferences);
+	if (!referenceCheck.ok) {
+		const dependencies = dependencyState.resolved.map((upstream) => dependencyCardView(upstream.record.card));
+		const card = makeCard({
+			taskId,
+			runId,
+			status: "blocked",
+			role: roleName,
+			model,
+			provider: provider.id,
+			providerDescriptor: providerView,
+			providerSelection: {
+				providerId: provider.id,
+				bundle: selection.bundle,
+				capabilities: selection.requiredCapabilities,
+				autoSelected: selection.autoSelected,
+				probe: selection.probe,
+			},
+			bundle: selection.bundle,
+			capabilities: selection.requiredCapabilities,
+			workspace: baseWorkspace,
+			validation: {
+				validator: "task-dependency-gate-v1",
+				passed: false,
+				evidence: [...new Set([referenceCheck.reason, ...(referenceCheck.evidence ?? [])])],
+			},
+			limitations: ["Downstream Task Run was blocked before Executor start"],
+			nextActions: ["Pass explicit artifact/commit references from the upstream Result Card, then create a new Task Run"],
+			reason: referenceCheck.reason,
+			sourceSession,
+			dependencies,
+		});
+		const record = {
+			version: 1,
+			scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
+			input: selectionInput,
+			card,
+			audit: [],
+		};
+		const runtime = registerRuntime(scope, taskId, record);
+		auditAction(runtime, action, sourceSession);
+		return runtime;
+	}
+
+	const dependencies = dependencyState.resolved.map((upstream) => dependencyCardView(upstream.record.card));
+	const preflightEvidence = [
+		"Task Run started in background",
+		`Provider ${provider.id} selected (${selection.autoSelected ? "single candidate auto-selected" : "explicit selection"}); Capability Probe passed`,
+		...(dependencies.length > 0
+			? [`Upstream dependencies satisfied: ${dependencies.map((item) => item.taskId).join(", ")}`]
+			: []),
+		...(referenceCheck.references.length > 0
+			? [`Explicit upstream references accepted: ${referenceCheck.references.join(", ")}`]
+			: []),
+	];
 	const card = makeCard({
 		taskId,
 		runId,
@@ -1501,39 +2557,22 @@ function createTaskRun(params, action) {
 		validation: {
 			validator: "capability-provider-preflight-v1",
 			passed: false,
-			evidence: [
-				"Task Run started in background",
-				`Provider ${provider.id} selected (${selection.autoSelected ? "single candidate auto-selected" : "explicit selection"}); Capability Probe passed`,
-			],
+			evidence: preflightEvidence,
 		},
 		nextActions: ["Use status or await to observe this Task Run"],
 		sourceSession,
+		dependencies,
 	});
-	const input = {
-		...params,
-		cwd,
-		...timeoutFields,
-		selection: {
-			provider,
-			providerId: provider.id,
-			providerView,
-			role: roleName,
-			bundle: selection.bundle,
-			requiredCapabilities: selection.requiredCapabilities,
-			autoSelected: selection.autoSelected,
-			probe: selection.probe,
-		},
-	};
 	const record = {
 		version: 1,
 		scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
-		input,
+		input: selectionInput,
 		card,
 		audit: [],
 	};
 	const runtime = registerRuntime(scope, taskId, record);
 	auditAction(runtime, action, sourceSession);
-	startRunLoop(runtime, input, task);
+	startRunLoop(runtime, selectionInput, buildTaskPrompt(task, dependencies, referenceCheck.references));
 	return runtime;
 }
 
@@ -1624,6 +2663,9 @@ async function handleResume(params) {
 		limitations,
 		nextActions: ["Use status or await to observe this Task Run"],
 		sourceSession: existing.sourceSession,
+		dependencies: existing.dependencies ?? [],
+		artifacts: existing.artifacts ?? existing.result?.artifacts ?? [],
+		commits: existing.commits ?? existing.result?.commits ?? [],
 		createdAt: existing.createdAt,
 	});
 	persistRecord(runtime);
