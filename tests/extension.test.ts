@@ -1,12 +1,14 @@
 /**
- * 扩展装配的冒烟测试：确认 subagent 工具与 tool_result 钩子都注册了。
+ * 扩展装配的冒烟测试：确认新的 Pi-native subagent 工具边界与 RPC 行解析。
  *
- * 不调用 execute：那会 spawn 一个真实的 pi 子进程。
+ * 不在这里跑真实任务：真实 Supervisor + Pi RPC 的端到端链路在
+ * pi-rpc-tracer.test.ts 里通过公开工具 seam 验证。
  */
 
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
-import subagent, { createLineAssembler } from "../extensions/subagent/index.ts";
+import subagent from "../extensions/subagent/index.ts";
+import { createLineAssembler } from "../extensions/subagent/line.ts";
 
 interface RegisteredTool {
 	name: string;
@@ -27,7 +29,6 @@ interface ViewLike {
 	render(width: number): string[];
 }
 
-/** 只做“不改变文本”的主题替身：断言纯文本行为。 */
 interface ThemeStub {
 	fg: (token: string, text: string) => string;
 	bold: (text: string) => string;
@@ -39,27 +40,6 @@ const theme: ThemeStub = {
 };
 
 const strip = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, "");
-
-/** 一条结果的底座（测试里只覆盖需要变化的字段）。 */
-function makeResult(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-	return {
-		agent: "worker",
-		agentSource: "user",
-		task: "做点事",
-		status: "completed",
-		exitCode: 0,
-		messages: [
-			{ role: "assistant", content: [{ type: "text", text: "结论" }], stopReason: "stop" },
-		],
-		stderr: "",
-		usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 1 },
-		...overrides,
-	};
-}
-
-function renderText(view: ViewLike): string {
-	return strip(view.render(120).join("\n"));
-}
 
 function load(): {
 	tools: Map<string, RegisteredTool>;
@@ -77,44 +57,64 @@ function load(): {
 }
 
 describe("subagent 装配", () => {
-	test("注册 subagent 工具", () => {
+	test("注册新的 subagent 工具（不再使用旧 single/parallel/chain schema）", () => {
 		const { tools } = load();
 		assert.deepEqual([...tools.keys()], ["subagent"]);
-	});
-
-	test("三种模式 + 作用域都在 schema 里", () => {
-		const tool = load().tools.get("subagent");
+		const tool = tools.get("subagent");
 		assert.ok(tool?.parameters?.properties);
-		assert.deepEqual(Object.keys(tool.parameters.properties).sort(), [
-			"agent",
-			"agentScope",
-			"chain",
-			"confirmProjectAgents",
-			"cwd",
-			"task",
-			"tasks",
-		]);
-	});
-
-	test("description 说清三种模式与 agentScope", () => {
-		const tool = load().tools.get("subagent");
-		for (const keyword of ["single", "parallel", "chain", "agentScope"]) {
-			assert.match(tool?.description ?? "", new RegExp(keyword));
+		assert.deepEqual(Object.keys(tool.parameters.properties).sort(), ["action", "role", "task"]);
+		for (const oldField of ["agent", "tasks", "chain", "agentScope", "confirmProjectAgents", "cwd"]) {
+			assert.equal(oldField in tool.parameters.properties, false, `旧参数 ${oldField} 不应留在新契约里`);
 		}
 	});
 
-	test("注册 tool_result 钩子（把 details.isError 转成运行时错误）", () => {
+	test("description 说明只读 run 与 Result Card", () => {
+		const tool = load().tools.get("subagent");
+		assert.match(tool?.description ?? "", /run/);
+		assert.match(tool?.description ?? "", /Result Card/i);
+	});
+
+	test("tool_result 钩子把非完成态结果标为运行时错误，不影响其他工具", () => {
 		const { handlers } = load();
 		const handler = handlers.get("tool_result");
 		assert.equal(typeof handler, "function");
-		// 别的工具不该被这个钩子影响
-		assert.equal(handler?.({ toolName: "bash", details: { isError: true } }), undefined);
-		assert.deepEqual(handler?.({ toolName: "subagent", details: { isError: true } }), { isError: true });
-		assert.equal(handler?.({ toolName: "subagent", details: { isError: false } }), undefined);
+		assert.equal(handler?.({ toolName: "bash", details: { status: "blocked" } }), undefined);
+		assert.equal(handler?.({ toolName: "subagent", details: { status: "completed" } }), undefined);
+		assert.deepEqual(handler?.({ toolName: "subagent", details: { status: "blocked" } }), { isError: true });
+		assert.deepEqual(handler?.({ toolName: "subagent", details: { status: "failed" } }), { isError: true });
+	});
+
+	test("renderCall/renderResult 展示角色、任务与 Result Card 状态", () => {
+		const tool = load().tools.get("subagent");
+		const callText = strip(
+			tool!.renderCall({ action: "run", role: "scout", task: "检查仓库结构" }, theme, {}).render(120).join("\n"),
+		);
+		assert.match(callText, /scout/);
+		assert.match(callText, /检查仓库结构/);
+
+		const card = {
+			taskId: "task-1",
+			runId: "run-1",
+			status: "completed",
+			role: "scout",
+			result: { output: "fixture-alpha-42" },
+			validation: { passed: true, evidence: [] },
+			limitations: [],
+			nextActions: [],
+		};
+		const resultText = strip(
+			tool!
+				.renderResult({ content: [{ type: "text", text: JSON.stringify(card) }], details: card }, { expanded: false }, theme, {})
+				.render(120)
+				.join("\n"),
+		);
+		assert.match(resultText, /completed/);
+		assert.match(resultText, /scout/);
+		assert.match(resultText, /task-1/);
 	});
 });
 
-describe("stdout 行组装：长行分多个 chunk 到达", () => {
+describe("RPC stdout 行组装：长行分多个 chunk 到达", () => {
 	function collect() {
 		const lines: string[] = [];
 		const assembler = createLineAssembler((line) => lines.push(line));
@@ -147,10 +147,10 @@ describe("stdout 行组装：长行分多个 chunk 到达", () => {
 
 	test("跨 chunk 的行不会被重复送出", () => {
 		const { lines, assembler } = collect();
-		assembler.push("{\"type\":");
-		assembler.push("\"message_end\"}");
+		assembler.push('{"type":');
+		assembler.push('"message_end"}');
 		assembler.push("\n");
-		assembler.push("{\"type\":\"message_end\"}\n");
+		assembler.push('{"type":"message_end"}\n');
 		assert.equal(lines.length, 2);
 		assert.deepEqual(lines, ['{"type":"message_end"}', '{"type":"message_end"}']);
 	});
@@ -162,81 +162,5 @@ describe("stdout 行组装：长行分多个 chunk 到达", () => {
 		assembler.push('{"type":"message_end","message":{"role":"assist');
 		assert.equal(lines.length, 1);
 		assert.match(assembler.pending(), /^\{"type":"message_end"/);
-	});
-});
-
-describe("渲染：截断与占位符不能静默", () => {
-	const renderCallArgs = {
-		chain: [
-			{ agent: "scout", task: "先调查现状" },
-			{ agent: "worker", task: "基于 {previous} 写实现" },
-		],
-	};
-
-	test("chain 预览把 {previous} 显示成可见的 [prev]", () => {
-		const tool = load().tools.get("subagent");
-		const text = renderText(tool!.renderCall(renderCallArgs, theme, {}));
-		assert.ok(text.includes("[prev]"), `占位符应有可见标记：\n${text}`);
-		assert.ok(!text.includes("{previous}"), `不该把原始占位符当正文显示：\n${text}`);
-		assert.ok(text.includes("基于 [prev] 写实现"), `标记应在原位置：\n${text}`);
-	});
-
-	test("single：stopReason=length 显示 [truncated]（而不是当成功一样什么都不标）", () => {
-		const tool = load().tools.get("subagent");
-		for (const expanded of [false, true]) {
-			const details = { mode: "single", results: [makeResult({ stopReason: "length" })], isError: false };
-			const text = renderText(
-				tool!.renderResult({ content: [{ type: "text", text: "" }], details }, { expanded }, theme, {}),
-			);
-			assert.ok(text.includes("[truncated]"), `expanded=${expanded} 应有截断标记：\n${text}`);
-		}
-	});
-
-	test("chain：被截断的步骤也要标出来", () => {
-		const tool = load().tools.get("subagent");
-		const details = {
-			mode: "chain",
-			results: [makeResult({ step: 1 }), makeResult({ step: 2, stopReason: "length" })],
-			isError: false,
-		};
-		const text = renderText(
-			tool!.renderResult({ content: [{ type: "text", text: "" }], details }, { expanded: false }, theme, {}),
-		);
-		assert.ok(text.includes("[truncated]"), `链式视图应标出截断步骤：\n${text}`);
-	});
-
-	test("失败态仍然按 stopReason 标注（删掉死条件 !== \"end\" 后不回退）", () => {
-		const tool = load().tools.get("subagent");
-		const details = {
-			mode: "single",
-			results: [makeResult({ status: "failed", stopReason: "error", errorMessage: "boom" })],
-			isError: true,
-		};
-		const text = renderText(
-			tool!.renderResult({ content: [{ type: "text", text: "" }], details }, { expanded: false }, theme, {}),
-		);
-		assert.ok(text.includes("error"), text);
-		assert.ok(text.includes("boom"), text);
-	});
-
-	test("展开态把半截 stdout 当证据露出来", () => {
-		const tool = load().tools.get("subagent");
-		const details = {
-			mode: "single",
-			results: [
-				makeResult({
-					status: "failed",
-					messages: [],
-					errorMessage: "Subagent produced no parseable output",
-					unparsedOutput: '{"type":"message_end","message":{"role":"assistant","errorM',
-				}),
-			],
-			isError: true,
-		};
-		const text = renderText(
-			tool!.renderResult({ content: [{ type: "text", text: "" }], details }, { expanded: true }, theme, {}),
-		);
-		assert.ok(text.includes("Unparsed output:"), `展开态应显示半截输出：\n${text}`);
-		assert.ok(text.includes("no parseable output"), text);
 	});
 });
