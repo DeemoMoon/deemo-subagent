@@ -64,7 +64,19 @@ describe("subagent 装配", () => {
 		assert.ok(tool?.parameters?.properties);
 		assert.deepEqual(
 			Object.keys(tool.parameters.properties).sort(),
-			["action", "role", "runId", "task", "taskId", "timeout", "timeoutMs"],
+			[
+				"action",
+				"bundle",
+				"capabilities",
+				"capability",
+				"provider",
+				"role",
+				"runId",
+				"task",
+				"taskId",
+				"timeout",
+				"timeoutMs",
+			],
 		);
 		for (const oldField of ["agent", "tasks", "chain", "agentScope", "confirmProjectAgents", "cwd"]) {
 			assert.equal(oldField in tool.parameters.properties, false, `旧参数 ${oldField} 不应留在新契约里`);
@@ -73,10 +85,11 @@ describe("subagent 装配", () => {
 
 	test("description 说明 run/start/status/await/list 与 Result Card", () => {
 		const tool = load().tools.get("subagent");
-		for (const action of ["run", "start", "status", "await", "list"]) {
+		for (const action of ["providers", "run", "start", "status", "await", "list"]) {
 			assert.match(tool?.description ?? "", new RegExp(action));
 		}
 		assert.match(tool?.description ?? "", /Result Card/i);
+		assert.match(tool?.description ?? "", /Provider Registry/i);
 	});
 
 	test("tool_result 钩子把非完成态结果标为运行时错误，不影响其他工具", () => {

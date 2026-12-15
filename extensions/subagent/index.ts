@@ -25,6 +25,13 @@ export interface ResultCard {
 	status: string;
 	role: string;
 	model?: { provider: string; id: string };
+	provider?: string;
+	providerDescriptor?: Record<string, unknown>;
+	providerSelection?: Record<string, unknown>;
+	bundle?: string;
+	capabilities?: string[];
+	candidates?: unknown[];
+	requestedProvider?: string;
 	workspace: {
 		strategy: string;
 		cwd: string;
@@ -55,17 +62,40 @@ interface ListResult {
 	scope: { workspaceIdentity: string };
 }
 
+interface ProvidersResult {
+	bundles: unknown[];
+	roles: unknown[];
+	providers: unknown[];
+	count: number;
+	reason?: string;
+}
+
 const SubagentParams = Type.Object({
-	action: StringEnum(["run", "start", "status", "await", "list", "pause", "resume", "cancel"] as const, {
-		description:
-			'Subagent action: "run" creates and waits, "start" creates a background Task Run and returns its Task/Run ID immediately, "status"/"await" inspect one Task Run, "list" lists Task Runs in the current Task Scope, "pause" suspends a running Task Run after confirming the Pi session is saved, "resume" reopens the same Pi session and Run Workspace for a suspended Task Run, and "cancel" terminates the Executor process group and enters the terminal cancelled state.',
-	}),
+	action: StringEnum(
+		["providers", "run", "start", "status", "await", "list", "pause", "resume", "cancel"] as const,
+		{
+			description:
+				'Subagent action: "providers" lists the explicit Capability Bundles, Role Profiles and Provider Registry with Capability Probe results; "run" creates and waits, "start" creates a background Task Run and returns its Task/Run ID immediately, "status"/"await" inspect one Task Run, "list" lists Task Runs in the current Task Scope, "pause" suspends a running Task Run after confirming the Pi session is saved, "resume" reopens the same Pi session and Run Workspace for a suspended Task Run, and "cancel" terminates the Executor process group and enters the terminal cancelled state.',
+		},
+	),
 	role: Type.Optional(
-		Type.String({ description: 'Read-only Role Profile name. Default: "scout".' }),
+		Type.String({ description: 'Role Profile name (scout, planner, reviewer, implementer, researcher, author, analyst). Default: "scout".' }),
 	),
 	task: Type.Optional(Type.String({ description: "Task input for the Delegated Task (run/start)." })),
 	taskId: Type.Optional(Type.String({ description: "Stable Task ID returned by start/run." })),
 	runId: Type.Optional(Type.String({ description: "Stable Task Run ID returned by start/run." })),
+	provider: Type.Optional(
+		Type.String({ description: "Provider ID selected from the Provider Registry (run/start); fixed for the Task Run." }),
+	),
+	capability: Type.Optional(
+		Type.String({ description: "Single Capability Requirement for run/start (tool-independent; excludes concrete tool names)." }),
+	),
+	capabilities: Type.Optional(
+		Type.Array(Type.String(), { description: "Capability Requirements for run/start." }),
+	),
+	bundle: Type.Optional(
+		Type.String({ description: "Capability Bundle option within the Role Profile's allowed bundles." }),
+	),
 	timeoutMs: Type.Optional(
 		Type.Number({
 			description:
@@ -199,6 +229,10 @@ function isListResult(value: any): value is ListResult {
 	return Boolean(value) && Array.isArray(value.tasks);
 }
 
+function isProvidersResult(value: any): value is ProvidersResult {
+	return Boolean(value) && Array.isArray(value.providers) && Array.isArray(value.bundles);
+}
+
 export default function (pi: ExtensionAPI) {
 	const notifiedTasks = new Set<string>();
 
@@ -216,13 +250,15 @@ export default function (pi: ExtensionAPI) {
 		label: "Subagent",
 		description: [
 			"Delegate bounded Task Runs to an independent Pi-native subagent.",
-			'Use action "run" to create and await a read-only Role Profile, "start" to create a background Task Run and return stable Task/Run IDs immediately,',
+			'Use action "providers" to inspect explicit Capability Bundles, Role Profiles and the Provider Registry with Capability Probe results,',
+			'"run" to create and await a Role Profile with explicit Provider selection preflight, "start" to create a background Task Run and return stable Task/Run IDs immediately,',
 			'"status" and "await" to inspect a Task Run across parent sessions (await timeout returns current status without cancelling),',
 			'"list" to list Task Runs in the current Task Scope,',
 			'"pause" to abort the current turn, confirm the Pi session is saved, and suspend the Task Run without occupying an Executor,',
 			'"resume" to reopen the same Pi session and Run Workspace for a suspended Task Run, and "cancel" to terminate the Executor process group into terminal cancelled.',
 			"Failed, timed-out, blocked, completed, and cancelled Task Runs cannot be resumed or retried automatically; redo with a new Task Run.",
-			"Results are concise Result Cards (status, role, workspace/session reference, validation evidence, limitations, next actions).",
+			"Select Provider via the provider parameter when multiple candidates exist; the selected concrete Pi tools/resources are injected for that Run only.",
+			"Results are concise Result Cards (status, role, provider, workspace/session reference, validation evidence, limitations, next actions).",
 		].join(" "),
 		parameters: SubagentParams,
 
@@ -252,6 +288,21 @@ export default function (pi: ExtensionAPI) {
 					};
 				}
 
+				if (action === "providers") {
+					const result = (await callSupervisor(agentDir, "providers", {
+						cwd,
+						sourceSession,
+						...(params.role ? { role: params.role } : {}),
+						...(params.bundle ? { bundle: params.bundle } : {}),
+						...(params.capability ? { capability: params.capability } : {}),
+						...(params.capabilities ? { capabilities: params.capabilities } : {}),
+					})) as ProvidersResult;
+					return {
+						content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+						details: result,
+					};
+				}
+
 				const payload: Record<string, unknown> = {
 					cwd,
 					sourceSession,
@@ -263,6 +314,10 @@ export default function (pi: ExtensionAPI) {
 				if (params.taskId) payload.taskId = params.taskId;
 				if (params.runId) payload.runId = params.runId;
 				if (timeoutMs !== undefined) payload.timeoutMs = timeoutMs;
+				if (params.provider) payload.provider = params.provider;
+				if (params.bundle) payload.bundle = params.bundle;
+				if (params.capability) payload.capability = params.capability;
+				if (params.capabilities) payload.capabilities = params.capabilities;
 
 				const card = (await callSupervisor(agentDir, action, payload)) as ResultCard;
 				if (action === "start" && !isTerminal(card.status) && ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
@@ -279,6 +334,13 @@ export default function (pi: ExtensionAPI) {
 				const reason = error instanceof Error ? error.message : String(error);
 				if (action === "list") {
 					const result = { tasks: [], count: 0, reason };
+					return {
+						content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+						details: result,
+					};
+				}
+				if (action === "providers") {
+					const result = { bundles: [], roles: [], providers: [], count: 0, reason };
 					return {
 						content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
 						details: result,
@@ -317,6 +379,16 @@ export default function (pi: ExtensionAPI) {
 				}
 				if (details.tasks.length > limit) {
 					text += `\n  ${theme.fg("dim", `... ${details.tasks.length - limit} more`)}`;
+				}
+				return new Text(text, 0, 0);
+			}
+			if (isProvidersResult(details)) {
+				let text =
+					theme.fg("toolTitle", theme.bold("Provider Registry")) +
+					theme.fg("muted", ` ${details.providers.length} providers / ${details.bundles.length} bundles`);
+				for (const provider of details.providers as any[]) {
+					const statusColor = provider.available ? "success" : "warning";
+					text += `\n  ${theme.fg(statusColor, provider.status ?? (provider.available ? "available" : "unavailable"))} ${theme.fg("toolTitle", provider.id)} ${theme.fg("muted", `(${provider.bundle})`)}`;
 				}
 				return new Text(text, 0, 0);
 			}

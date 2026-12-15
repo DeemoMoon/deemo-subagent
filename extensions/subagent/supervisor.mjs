@@ -20,6 +20,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
+import { BUILTIN_ROLES, collectRequestedCapabilities, listRegistry, resolveProviderSelection } from "./capabilities.mjs";
 
 const PROTOCOL_VERSION = 1;
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
@@ -49,23 +50,6 @@ const TERMINAL_STATUSES = new Set([
 	"timed-out",
 	"orphaned",
 ]);
-
-const READ_ONLY_BUNDLE = Object.freeze({
-	name: "code-read",
-	sideEffect: "read",
-	tools: Object.freeze(["read", "grep", "find", "ls"]),
-});
-
-const BUILTIN_ROLES = Object.freeze({
-	scout: Object.freeze({
-		name: "scout",
-		bundle: "code-read",
-		systemPrompt:
-			"You are the scout Role Profile in a Pi-native Delegated Task. " +
-			"You may use only the explicit read-only tools provided in this capability bundle. " +
-			"Inspect the requested material and report concise findings. Do not claim actions you did not take.",
-	}),
-});
 
 function parseArgs(argv) {
 	let agentDir = process.env.PI_CODING_AGENT_DIR;
@@ -186,6 +170,13 @@ function makeCard({
 	status,
 	role,
 	model,
+	provider,
+	providerDescriptor,
+	providerSelection,
+	bundle,
+	capabilities,
+	candidates,
+	requestedProvider,
 	workspace,
 	output,
 	validation,
@@ -203,6 +194,13 @@ function makeCard({
 		status,
 		role,
 		...(model ? { model } : {}),
+		...(provider ? { provider } : {}),
+		...(providerDescriptor ? { providerDescriptor } : {}),
+		...(providerSelection ? { providerSelection } : {}),
+		...(bundle ? { bundle } : {}),
+		...(capabilities ? { capabilities } : {}),
+		...(candidates ? { candidates } : {}),
+		...(requestedProvider ? { requestedProvider } : {}),
 		workspace,
 		result: {
 			output: output ?? "",
@@ -499,14 +497,34 @@ function createRpcExecutor({
 	model,
 	thinkingLevel,
 	roleProfile,
-	bundle,
+	provider,
 	runDir,
 	runId,
 	existingSessionFile,
 }) {
 	const promptPath = path.join(runDir, "role-prompt.md");
-	fs.writeFileSync(promptPath, roleProfile.systemPrompt, { encoding: "utf-8", mode: 0o600 });
+	let promptText = roleProfile.systemPrompt;
+	const explicitResources = [];
+	for (const resource of provider?.inputResources ?? []) {
+		if (!resource || typeof resource !== "object" || !resource.path) continue;
+		try {
+			const content = fs.readFileSync(resource.path, "utf-8");
+			explicitResources.push(
+				`### ${resource.label ?? resource.type ?? "resource"} (${resource.path})\n${content}`,
+			);
+		} catch {
+			/* declared resource probe should have caught this */
+		}
+	}
+	for (const content of provider?.inlineResources ?? []) {
+		if (typeof content === "string" && content) explicitResources.push(content);
+	}
+	if (explicitResources.length > 0) {
+		promptText += `\n\n## Explicit Input Resources\n${explicitResources.join("\n\n")}\n`;
+	}
+	fs.writeFileSync(promptPath, promptText, { encoding: "utf-8", mode: 0o600 });
 
+	const providerTools = Array.isArray(provider?.tools) ? provider.tools : [];
 	const args = [
 		"--mode",
 		"rpc",
@@ -518,8 +536,7 @@ function createRpcExecutor({
 		runId,
 		"--model",
 		`${model.provider}/${model.id}`,
-		"--tools",
-		bundle.tools.join(","),
+		...(providerTools.length > 0 ? ["--tools", providerTools.join(",")] : ["--no-tools"]),
 		"--no-extensions",
 		"--no-skills",
 		"--no-mcp",
@@ -527,9 +544,14 @@ function createRpcExecutor({
 		"--no-prompt-templates",
 		"--no-themes",
 		"--offline",
-		"--append-system-prompt",
-		promptPath,
 	];
+	for (const extensionPath of provider?.extensions ?? []) {
+		if (typeof extensionPath === "string" && extensionPath) args.push("--extension", extensionPath);
+	}
+	for (const skillPath of provider?.skills ?? []) {
+		if (typeof skillPath === "string" && skillPath) args.push("--skill", skillPath);
+	}
+	args.push("--append-system-prompt", promptPath);
 	if (thinkingLevel) args.push("--thinking", thinkingLevel);
 
 	const invocation = getPiInvocation(args);
@@ -882,6 +904,9 @@ function finalizeNormal(runtime, exec, input, outcome) {
 	const failureReason = outcome.failureReason;
 	const evidence = [];
 	const limitations = [];
+	if (existing.provider) {
+		evidence.push(`Selected Provider fixed for this Task Run: ${existing.provider}`);
+	}
 	evidence.push(
 		failureReason
 			? `Pi RPC child did not complete cleanly: ${failureReason}`
@@ -920,6 +945,11 @@ function finalizeNormal(runtime, exec, input, outcome) {
 		status,
 		role: existing.role,
 		model: exec?.getActualModel?.() ?? input.model,
+		provider: existing.provider,
+		providerDescriptor: existing.providerDescriptor,
+		providerSelection: existing.providerSelection,
+		bundle: existing.bundle,
+		capabilities: existing.capabilities,
 		workspace,
 		output: finalText,
 		validation: {
@@ -959,6 +989,11 @@ function finalizeFailed(runtime, exec, input, error) {
 		status: "failed",
 		role: existing.role,
 		model: exec?.getActualModel?.() ?? input?.model ?? existing.model,
+		provider: existing.provider,
+		providerDescriptor: existing.providerDescriptor,
+		providerSelection: existing.providerSelection,
+		bundle: existing.bundle,
+		capabilities: existing.capabilities,
 		workspace,
 		output: existing.result?.output || exec?.getPartialText?.() || "",
 		validation: { validator: "minimal-read-only-v1", passed: false, evidence },
@@ -990,6 +1025,11 @@ function finalizeSuspended(runtime, exec, input, pauseResult) {
 		status: "suspended",
 		role: existing.role,
 		model: exec?.getActualModel?.() ?? input.model ?? existing.model,
+		provider: existing.provider,
+		providerDescriptor: existing.providerDescriptor,
+		providerSelection: existing.providerSelection,
+		bundle: existing.bundle,
+		capabilities: existing.capabilities,
 		workspace,
 		output,
 		validation: { validator: "minimal-read-only-v1", passed: false, evidence },
@@ -1059,6 +1099,11 @@ function finalizeTerminated(runtime, exec, input, terminal) {
 		status: terminal.kind,
 		role: existing.role,
 		model: exec?.getActualModel?.() ?? input?.model ?? existing.model,
+		provider: existing.provider,
+		providerDescriptor: existing.providerDescriptor,
+		providerSelection: existing.providerSelection,
+		bundle: existing.bundle,
+		capabilities: existing.capabilities,
 		workspace,
 		output: partial,
 		validation: { validator: "minimal-read-only-v1", passed: false, evidence },
@@ -1162,6 +1207,11 @@ function startRunLoop(runtime, input, prompt) {
 					status: "failed",
 					role: existing.role,
 					model: existing.model ?? input?.model,
+					provider: existing.provider,
+					providerDescriptor: existing.providerDescriptor,
+					providerSelection: existing.providerSelection,
+					bundle: existing.bundle,
+					capabilities: existing.capabilities,
 					workspace,
 					validation: { validator: "minimal-read-only-v1", passed: false, evidence: [`Supervisor failed to run Task Run: ${reason}`] },
 					limitations: ["Task Run state could not be finalized"],
@@ -1196,7 +1246,7 @@ async function runLoop(runtime, input, prompt) {
 	}
 
 	const roleProfile = BUILTIN_ROLES[input.role];
-	const bundle = READ_ONLY_BUNDLE;
+	const provider = input?.selection?.provider ?? runtime.record.input?.selection?.provider;
 	if (!roleProfile) throw new Error(`Unknown Role Profile: ${input.role}`);
 	if (!input.model) throw new Error("No model selected for the Delegated Task");
 
@@ -1211,7 +1261,7 @@ async function runLoop(runtime, input, prompt) {
 			model: input.model,
 			thinkingLevel: input.thinkingLevel,
 			roleProfile,
-			bundle,
+			provider,
 			runDir,
 			runId,
 			existingSessionFile: runtime.record.card?.workspace?.sessionFile,
@@ -1327,12 +1377,13 @@ function createTaskRun(params, action) {
 	const rawTimeout = params.timeoutMs ?? params.timeout;
 	const timeoutMs =
 		rawTimeout !== undefined && rawTimeout !== null ? parseTimeoutMs({ timeoutMs: rawTimeout }) : undefined;
+	const roleProfile = BUILTIN_ROLES[roleName];
 
 	const scope = makeScope(cwd);
 	const taskId = `task-${crypto.randomUUID()}`;
 	const runId = `run-${crypto.randomUUID()}`;
-	const baseWorkspace = { strategy: "read-only", cwd };
-	const input = { ...params, cwd, ...(timeoutMs !== undefined ? { timeoutMs } : {}) };
+	const baseWorkspace = { strategy: roleProfile?.workspaceStrategy ?? "read-only", cwd };
+	const timeoutFields = timeoutMs !== undefined ? { timeoutMs } : {};
 
 	const blocked = validateTaskParams({ roleName, task, model, cwd });
 	if (blocked) {
@@ -1356,7 +1407,7 @@ function createTaskRun(params, action) {
 		const record = {
 			version: 1,
 			scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
-			input: { ...params, cwd },
+			input: { ...params, cwd, ...timeoutFields },
 			card,
 			audit: [],
 		};
@@ -1365,21 +1416,114 @@ function createTaskRun(params, action) {
 		return runtime;
 	}
 
+	const requestedCapabilities = collectRequestedCapabilities(params);
+	const requestedProvider =
+		typeof params.provider === "string" && params.provider.trim()
+			? params.provider.trim()
+			: typeof params.providerId === "string" && params.providerId.trim()
+				? params.providerId.trim()
+				: undefined;
+	const requestedBundle =
+		typeof params.bundle === "string" && params.bundle.trim() ? params.bundle.trim() : undefined;
+	const selection = resolveProviderSelection({
+		agentDir,
+		cwd,
+		roleName,
+		capabilities: requestedCapabilities,
+		requestedProvider,
+		requestedBundle,
+	});
+
+	if (!selection.ok) {
+		const evidence = [selection.reason, ...(selection.evidence ?? [])].filter(Boolean);
+		const card = makeCard({
+			taskId,
+			runId,
+			status: "blocked",
+			role: roleName,
+			model,
+			bundle: selection.bundle,
+			capabilities: selection.requiredCapabilities,
+			candidates: selection.candidates,
+			requestedProvider: selection.requestedProvider ?? requestedProvider,
+			workspace: baseWorkspace,
+			validation: {
+				validator: "capability-provider-preflight-v1",
+				passed: false,
+				evidence: [...new Set(evidence)],
+			},
+			limitations: ["Task Run was blocked before Executor start"],
+			nextActions: selection.nextActions ?? ["Use action providers to inspect the Provider Registry"],
+			reason: selection.reason,
+			sourceSession,
+		});
+		const record = {
+			version: 1,
+			scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
+			input: {
+				...params,
+				cwd,
+				...timeoutFields,
+				selection: {
+					requiredCapabilities: selection.requiredCapabilities,
+					bundle: selection.bundle,
+					requestedProvider: selection.requestedProvider ?? requestedProvider,
+				},
+			},
+			card,
+			audit: [],
+		};
+		const runtime = registerRuntime(scope, taskId, record);
+		auditAction(runtime, action, sourceSession);
+		return runtime;
+	}
+
+	const provider = selection.provider;
+	const providerView = selection.providerView;
 	const card = makeCard({
 		taskId,
 		runId,
 		status: "running",
 		role: roleName,
 		model,
+		provider: provider.id,
+		providerDescriptor: providerView,
+		providerSelection: {
+			providerId: provider.id,
+			bundle: selection.bundle,
+			capabilities: selection.requiredCapabilities,
+			autoSelected: selection.autoSelected,
+			probe: selection.probe,
+		},
+		bundle: selection.bundle,
+		capabilities: selection.requiredCapabilities,
 		workspace: baseWorkspace,
 		validation: {
-			validator: "minimal-read-only-v1",
+			validator: "capability-provider-preflight-v1",
 			passed: false,
-			evidence: ["Task Run started in background"],
+			evidence: [
+				"Task Run started in background",
+				`Provider ${provider.id} selected (${selection.autoSelected ? "single candidate auto-selected" : "explicit selection"}); Capability Probe passed`,
+			],
 		},
 		nextActions: ["Use status or await to observe this Task Run"],
 		sourceSession,
 	});
+	const input = {
+		...params,
+		cwd,
+		...timeoutFields,
+		selection: {
+			provider,
+			providerId: provider.id,
+			providerView,
+			role: roleName,
+			bundle: selection.bundle,
+			requiredCapabilities: selection.requiredCapabilities,
+			autoSelected: selection.autoSelected,
+			probe: selection.probe,
+		},
+	};
 	const record = {
 		version: 1,
 		scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
@@ -1465,6 +1609,11 @@ async function handleResume(params) {
 		status: "running",
 		role: existing.role,
 		model: existing.model ?? model,
+		provider: existing.provider,
+		providerDescriptor: existing.providerDescriptor,
+		providerSelection: existing.providerSelection,
+		bundle: existing.bundle,
+		capabilities: existing.capabilities,
 		workspace: { ...workspace, strategy: workspace.strategy ?? "read-only", cwd },
 		output: existing.result?.output ?? "",
 		validation: {
@@ -1560,10 +1709,23 @@ function handleList(params) {
 	};
 }
 
+function handleProviders(params) {
+	return listRegistry({
+		agentDir,
+		cwd: typeof params.cwd === "string" && params.cwd ? params.cwd : process.cwd(),
+		roleName: typeof params.role === "string" ? params.role : undefined,
+		bundle: typeof params.bundle === "string" ? params.bundle : undefined,
+		capability: params.capability,
+		capabilities: params.capabilities,
+	});
+}
+
 async function handleRequest(request) {
 	switch (request.method) {
 		case "ping":
 			return { protocol: PROTOCOL_VERSION, pid: process.pid, agentDir };
+		case "providers":
+			return handleProviders(request.params ?? {});
 		case "run":
 			return await handleRun(request.params ?? {});
 		case "start":
