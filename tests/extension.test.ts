@@ -59,7 +59,7 @@ function load(): {
 describe("subagent 装配", () => {
 	test("注册新的 subagent 工具（不再使用旧 single/parallel/chain schema）", () => {
 		const { tools } = load();
-		assert.deepEqual([...tools.keys()], ["subagent"]);
+		assert.deepEqual([...tools.keys()], ["subagent", "subagent_apply"]);
 		const tool = tools.get("subagent");
 		assert.ok(tool?.parameters?.properties);
 		assert.deepEqual(
@@ -85,6 +85,15 @@ describe("subagent 装配", () => {
 		);
 		for (const oldField of ["agent", "tasks", "chain", "agentScope", "confirmProjectAgents", "cwd"]) {
 			assert.equal(oldField in tool.parameters.properties, false, `旧参数 ${oldField} 不应留在新契约里`);
+		}
+	});
+
+	test("注册 subagent_apply 工具并暴露 promote/integrate/cleanup", () => {
+		const tool = load().tools.get("subagent_apply");
+		assert.ok(tool?.parameters?.properties);
+		assert.deepEqual(Object.keys(tool.parameters.properties).sort(), ["action", "runId", "target", "taskId"]);
+		for (const action of ["promote", "integrate", "cleanup"]) {
+			assert.match(tool?.description ?? "", new RegExp(action));
 		}
 	});
 

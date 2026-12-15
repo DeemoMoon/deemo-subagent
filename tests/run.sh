@@ -106,6 +106,5 @@ cp -r "$root/extensions" "$tmp/extensions"
 cp -r "$root/tests" "$tmp/tests"
 
 echo "pi 包目录: $pkg"
-# 真实 Pi RPC 集成测试各自拉起 Supervisor/Pi child 与本地模型 fixture；
-# 串行跑测试文件，避免并发子进程拖慢 400ms 级超时用例造成假失败。
+# 测试文件各自启动真实 Supervisor/Pi RPC；串行执行避免多个 fixture 争抢导致时间敏感用例抖动。
 node --test --test-concurrency=1 "$tmp/tests/"
