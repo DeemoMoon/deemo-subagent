@@ -32,6 +32,9 @@ export interface ResultCard {
 	capabilities?: string[];
 	candidates?: unknown[];
 	requestedProvider?: string;
+	sideEffect?: string;
+	approval?: Record<string, unknown>;
+	cleanup?: Record<string, unknown>;
 	workspace: {
 		strategy: string;
 		cwd: string;
@@ -103,6 +106,16 @@ const SubagentParams = Type.Object({
 		}),
 	),
 	timeout: Type.Optional(Type.Number({ description: "Alias for timeoutMs." })),
+});
+
+const SubagentApplyParams = Type.Object({
+	action: StringEnum(["promote", "integrate", "cleanup"] as const, {
+		description:
+			'Controlled delivery/apply action: "cleanup" removes Supervisor-owned Task Run artifacts/session after Approval Policy confirmation; "promote" and "integrate" are controlled-delivery entry points.',
+	}),
+	taskId: Type.Optional(Type.String({ description: "Stable Task ID returned by subagent start/run." })),
+	runId: Type.Optional(Type.String({ description: "Stable Task Run ID returned by subagent start/run." })),
+	target: Type.Optional(Type.String({ description: "Declared target for controlled delivery actions." })),
 });
 
 const TERMINAL_STATUSES = new Set([
@@ -233,12 +246,66 @@ function isProvidersResult(value: any): value is ProvidersResult {
 	return Boolean(value) && Array.isArray(value.providers) && Array.isArray(value.bundles);
 }
 
+function approvalPromptFor(card: ResultCard): { title: string; message: string } {
+	const approval = (card.approval ?? {}) as Record<string, any>;
+	const sideEffect = String(approval.sideEffect ?? card.sideEffect ?? "controlled-delivery");
+	const action = String(approval.action ?? "action");
+	const title = `Approve ${sideEffect}: ${action}`;
+	const lines = [
+		`Task Run: ${card.taskId} / ${card.runId}`,
+		`Action: ${action}`,
+		`Side Effect: ${sideEffect}`,
+		`Target: ${approval.target ?? card.workspace?.cwd ?? ""}`,
+		`Summary: ${approval.summary ?? ""}`,
+	];
+	if (approval.impact) lines.push(`Impact: ${approval.impact}`);
+	if (approval.expiresAt) lines.push(`Expires: ${approval.expiresAt}`);
+	lines.push("Confirm to execute this single approved action, or reject to keep it awaiting approval.");
+	return { title, message: lines.join("\n") };
+}
+
+async function resolvePendingApproval(
+	agentDir: string,
+	card: ResultCard,
+	ctx: any,
+	sourceSession: string,
+	cwd: string,
+): Promise<{ card: ResultCard; approved: boolean; prompted: boolean }> {
+	const approval = card.approval as Record<string, any> | undefined;
+	if (
+		card.status !== "awaiting-approval" ||
+		!approval ||
+		approval.status !== "pending" ||
+		typeof approval.requestId !== "string"
+	) {
+		return { card, approved: false, prompted: false };
+	}
+	if (!ctx?.hasUI || typeof ctx?.ui?.confirm !== "function") {
+		return { card, approved: false, prompted: false };
+	}
+	const { title, message } = approvalPromptFor(card);
+	let decision = false;
+	try {
+		decision = (await ctx.ui.confirm(title, message)) === true;
+	} catch {
+		decision = false;
+	}
+	const next = (await callSupervisor(agentDir, decision ? "approve" : "reject", {
+		cwd: card.workspace?.cwd ?? cwd,
+		taskId: card.taskId,
+		runId: card.runId,
+		requestId: approval.requestId,
+		sourceSession,
+	})) as ResultCard;
+	return { card: next, approved: decision, prompted: true };
+}
+
 export default function (pi: ExtensionAPI) {
 	const notifiedTasks = new Set<string>();
 
 	// Tool execute results cannot set runtime error state directly, so patch it through the result hook.
 	pi.on("tool_result", (event) => {
-		if (event.toolName !== "subagent") return;
+		if (event.toolName !== "subagent" && event.toolName !== "subagent_apply") return;
 		const details = event.details as { status?: string } | undefined;
 		if (!details?.status) return;
 		if (!ERROR_STATUSES.has(details.status)) return;
@@ -258,6 +325,7 @@ export default function (pi: ExtensionAPI) {
 			'"resume" to reopen the same Pi session and Run Workspace for a suspended Task Run, and "cancel" to terminate the Executor process group into terminal cancelled.',
 			"Failed, timed-out, blocked, completed, and cancelled Task Runs cannot be resumed or retried automatically; redo with a new Task Run.",
 			"Select Provider via the provider parameter when multiple candidates exist; the selected concrete Pi tools/resources are injected for that Run only.",
+			"Side Effects read and isolated-write run without per-file approval; controlled-delivery and external-action remain awaiting-approval until an active Pi UI confirms them.",
 			"Results are concise Result Cards (status, role, provider, workspace/session reference, validation evidence, limitations, next actions).",
 		].join(" "),
 		parameters: SubagentParams,
@@ -319,7 +387,33 @@ export default function (pi: ExtensionAPI) {
 				if (params.capability) payload.capability = params.capability;
 				if (params.capabilities) payload.capabilities = params.capabilities;
 
-				const card = (await callSupervisor(agentDir, action, payload)) as ResultCard;
+				let card = (await callSupervisor(agentDir, action, payload)) as ResultCard;
+				if (
+					card.status === "awaiting-approval" &&
+					card.approval?.status === "pending" &&
+					(action === "run" || action === "start" || action === "await")
+				) {
+					const resolved = await resolvePendingApproval(agentDir, card, ctx, sourceSession, cwd);
+					card = resolved.card;
+					if (resolved.approved && action === "run" && !isTerminal(card.status)) {
+						card = (await callSupervisor(agentDir, "await", {
+							cwd: card.workspace?.cwd ?? cwd,
+							sourceSession,
+							taskId: card.taskId,
+							runId: card.runId,
+							internal: true,
+						})) as ResultCard;
+					}
+					if (resolved.approved && action === "await" && !isTerminal(card.status)) {
+						card = (await callSupervisor(agentDir, "await", {
+							cwd: card.workspace?.cwd ?? cwd,
+							sourceSession,
+							taskId: card.taskId,
+							runId: card.runId,
+							...(timeoutMs !== undefined ? { timeoutMs } : {}),
+						})) as ResultCard;
+					}
+				}
 				if (action === "start" && !isTerminal(card.status) && ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
 					watchBackgroundTask(agentDir, card, ctx, notifiedTasks);
 				}
@@ -429,6 +523,100 @@ export default function (pi: ExtensionAPI) {
 				const preview =
 					card.result.output.length > 120 ? `${card.result.output.slice(0, 120)}...` : card.result.output;
 				text += `\n${theme.fg("toolOutput", preview)}`;
+			}
+			return new Text(text, 0, 0);
+		},
+	});
+
+	pi.registerTool({
+		name: "subagent_apply",
+		label: "Subagent Apply",
+		description: [
+			"Execute controlled delivery or cleanup actions for a Delegated Task Run.",
+			"Side Effects read and isolated-write need no per-file approval; controlled-delivery and external-action require a single-use Approval Policy confirmation in an active Pi UI.",
+			'Use action "cleanup" to remove Supervisor-owned Task Run artifacts/session after user confirmation; without an active Pi UI confirmation the Task Run remains awaiting-approval and nothing is deleted.',
+			"Approval credentials are minted and consumed inside the Supervisor and are never returned to the model or reusable after resume, retry, or parameter changes.",
+			'"promote" and "integrate" are controlled-delivery entry points for later delivery workflows.',
+		].join(" "),
+		parameters: SubagentApplyParams,
+
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const action = params.action;
+			const sourceSession = getParentSessionId(ctx);
+			const cwd = getSessionCwd(ctx);
+			try {
+				const forbidden = Object.keys(params ?? {}).find((key) => /token|secret|credential/i.test(key));
+				if (forbidden) {
+					const card = failedCard(
+						"Approval credentials are issued internally and cannot be supplied to subagent_apply",
+						"",
+						"",
+						{ taskId: params.taskId, runId: params.runId, sourceSession, status: "blocked" },
+					);
+					return {
+						content: [{ type: "text", text: JSON.stringify(card, null, 2) }],
+						details: card,
+					};
+				}
+				const agentDir = getAgentDir();
+				const payload: Record<string, unknown> = { action, cwd, sourceSession };
+				if (params.taskId) payload.taskId = params.taskId;
+				if (params.runId) payload.runId = params.runId;
+				if (params.target) payload.target = params.target;
+
+				let card = (await callSupervisor(agentDir, "apply", payload)) as ResultCard;
+				if (card.status === "awaiting-approval" && card.approval?.status === "pending") {
+					const resolved = await resolvePendingApproval(agentDir, card, ctx, sourceSession, cwd);
+					card = resolved.card;
+				}
+				notifyCompletionOnce(ctx, card, notifiedTasks);
+				return {
+					content: [{ type: "text", text: JSON.stringify(card, null, 2) }],
+					details: card,
+				};
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				const card = failedCard(reason, "", "", {
+					taskId: params.taskId,
+					runId: params.runId,
+					sourceSession,
+				});
+				return {
+					content: [{ type: "text", text: JSON.stringify(card, null, 2) }],
+					details: card,
+				};
+			}
+		},
+
+		renderCall(args, theme, _context) {
+			let text =
+				theme.fg("toolTitle", theme.bold("subagent_apply ")) + theme.fg("accent", args.action || "cleanup");
+			if (args.taskId) text += theme.fg("muted", ` ${args.taskId}`);
+			if (args.target) text += theme.fg("dim", ` -> ${args.target}`);
+			return new Text(text, 0, 0);
+		},
+
+		renderResult(result, { expanded }, theme, _context) {
+			const card = result.details as ResultCard | undefined;
+			if (!card) {
+				const text = result.content[0];
+				return new Text(text?.type === "text" ? text.text : "(no output)", 0, 0);
+			}
+			const statusColor =
+				card.status === "completed" || card.status === "complete-with-limitations"
+					? "success"
+					: card.status === "awaiting-approval" || card.status === "blocked"
+						? "warning"
+						: "error";
+			let text =
+				theme.fg(statusColor, card.status) +
+				theme.fg("muted", ` ${card.taskId ?? ""} / ${card.runId ?? ""}`);
+			if (card.reason) text += `\n${theme.fg("warning", card.reason)}`;
+			if (expanded && card.approval) {
+				text += `\n${theme.fg("dim", `Approval: ${JSON.stringify(card.approval)}`)}`;
+			}
+			if (card.cleanup) {
+				text += `\n${theme.fg("dim", `Cleanup: ${card.cleanup.status ?? ""}`)}`;
 			}
 			return new Text(text, 0, 0);
 		},

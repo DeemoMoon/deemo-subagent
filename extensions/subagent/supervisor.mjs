@@ -29,6 +29,7 @@ const RPC_CONTROL_TIMEOUT_MS = 15_000;
 const RPC_RUN_TIMEOUT_MS = 90_000;
 const SHUTDOWN_GRACE_MS = 5_000;
 const CANCEL_GRACE_MS = 5_000;
+const APPROVAL_TTL_MS = 5 * 60 * 1000;
 const RESUME_PROMPT = "Continue the paused task from where it stopped.";
 
 function cancelGraceMs() {
@@ -39,6 +40,22 @@ function cancelGraceMs() {
 function defaultRunTimeoutMs() {
 	const raw = Number(process.env.PI_SUBAGENT_RUN_TIMEOUT_MS);
 	return Number.isFinite(raw) && raw > 0 ? raw : RPC_RUN_TIMEOUT_MS;
+}
+
+function approvalTtlMs() {
+	const raw = Number(process.env.PI_SUBAGENT_APPROVAL_TTL_MS ?? process.env.PI_SUBAGENT_APPROVAL_TTL);
+	return Number.isFinite(raw) && raw > 0 ? raw : APPROVAL_TTL_MS;
+}
+
+function canonicalJson(value) {
+	if (value === null || typeof value !== "object") return JSON.stringify(value);
+	if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+	const keys = Object.keys(value).sort();
+	return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+}
+
+function digestValue(value) {
+	return crypto.createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
 
 const TERMINAL_STATUSES = new Set([
@@ -177,6 +194,9 @@ function makeCard({
 	capabilities,
 	candidates,
 	requestedProvider,
+	sideEffect,
+	approval,
+	cleanup,
 	workspace,
 	output,
 	validation,
@@ -201,6 +221,17 @@ function makeCard({
 		...(capabilities ? { capabilities } : {}),
 		...(candidates ? { candidates } : {}),
 		...(requestedProvider ? { requestedProvider } : {}),
+		...(sideEffect ? { sideEffect } : {}),
+		...(approval ? { approval: { ...approval } } : {}),
+		...(cleanup
+			? {
+					cleanup: {
+						...cleanup,
+						...(Array.isArray(cleanup.removed) ? { removed: [...cleanup.removed] } : {}),
+						...(Array.isArray(cleanup.kept) ? { kept: [...cleanup.kept] } : {}),
+					},
+				}
+			: {}),
 		workspace,
 		result: {
 			output: output ?? "",
@@ -289,6 +320,10 @@ function loadRuntime(scope, taskId) {
 		input: parsed.input ?? {},
 		card: parsed.card ?? {},
 		audit: Array.isArray(parsed.audit) ? parsed.audit : [],
+		approvals: Array.isArray(parsed.approvals) ? parsed.approvals : [],
+		generation: Number.isInteger(parsed.generation) ? parsed.generation : 0,
+		...(parsed.previousStatus ? { previousStatus: parsed.previousStatus } : {}),
+		...(parsed.cleanup ? { cleanup: parsed.cleanup } : {}),
 	};
 	const runtime = makeRuntime(scope, taskId, dir, record);
 	tasksById.set(taskId, runtime);
@@ -325,6 +360,16 @@ function cardView(runtime, extra = {}) {
 	const card = runtime.record.card;
 	return {
 		...card,
+		...(card.approval ? { approval: { ...card.approval } } : {}),
+		...(card.cleanup
+			? {
+					cleanup: {
+						...card.cleanup,
+						...(Array.isArray(card.cleanup.removed) ? { removed: [...card.cleanup.removed] } : {}),
+						...(Array.isArray(card.cleanup.kept) ? { kept: [...card.cleanup.kept] } : {}),
+					},
+				}
+			: {}),
 		workspace: { ...(card.workspace ?? {}) },
 		result: {
 			...(card.result ?? {}),
@@ -339,6 +384,140 @@ function cardView(runtime, extra = {}) {
 		audit: runtime.record.audit.map((entry) => ({ ...entry })),
 		...extra,
 	};
+}
+
+function publicApprovalView(approval) {
+	const view = {
+		requestId: approval.requestId,
+		status: approval.status,
+		sideEffect: approval.sideEffect,
+		action: approval.action,
+		target: approval.target,
+		summary: approval.summary,
+		impact: approval.impact,
+		parametersDigest: approval.parametersDigest,
+		requestedAt: approval.requestedAt,
+		requestedBy: approval.requestedBy,
+		expiresAt: approval.expiresAt,
+	};
+	for (const key of ["decidedAt", "decidedBy", "consumedAt", "consumed", "reason", "decision"]) {
+		if (approval[key] !== undefined) view[key] = approval[key];
+	}
+	return view;
+}
+
+function expireApproval(approval, nowMs = Date.now()) {
+	if (approval.status !== "pending") return false;
+	const expiresMs = Date.parse(approval.expiresAt ?? "");
+	if (Number.isFinite(expiresMs) && expiresMs > nowMs) return false;
+	approval.status = "expired";
+	approval.decidedAt = nowIso();
+	approval.reason = "Approval request expired before user confirmation";
+	return true;
+}
+
+function invalidatePendingApprovals(runtime, status, reason, sourceSession) {
+	const now = nowIso();
+	let invalidated;
+	for (const approval of runtime.record.approvals ?? []) {
+		if (approval.status !== "pending") continue;
+		approval.status = status;
+		approval.decidedAt = now;
+		approval.decidedBy = normalizeSession(sourceSession);
+		approval.reason = reason;
+		invalidated = approval;
+	}
+	if (invalidated && runtime.record.card?.approval?.requestId === invalidated.requestId) {
+		runtime.record.card = {
+			...runtime.record.card,
+			approval: publicApprovalView(invalidated),
+			updatedAt: now,
+		};
+	}
+	return invalidated;
+}
+
+function createApprovalRequest(
+	runtime,
+	{ action, sideEffect, target, summary, impact, parameters, sourceSession, previousStatus },
+) {
+	const card = runtime.record.card;
+	const now = nowIso();
+	runtime.record.approvals = Array.isArray(runtime.record.approvals) ? runtime.record.approvals : [];
+	const generation = runtime.record.generation ?? 0;
+	const digest = digestValue(parameters);
+
+	for (const approval of runtime.record.approvals) expireApproval(approval);
+
+	let approval = [...runtime.record.approvals]
+		.reverse()
+		.find(
+			(candidate) =>
+				candidate.status === "pending" &&
+				candidate.action === action &&
+				candidate.sideEffect === sideEffect &&
+				candidate.target === target &&
+				candidate.parametersDigest === digest &&
+				(candidate.generation ?? 0) === generation &&
+				candidate.runId === card.runId,
+		);
+
+	let created = false;
+	if (!approval) {
+		for (const candidate of runtime.record.approvals) {
+			if (candidate.status !== "pending") continue;
+			candidate.status = "superseded";
+			candidate.decidedAt = now;
+			candidate.decidedBy = normalizeSession(sourceSession);
+			candidate.reason = "Superseded by changed action parameters or target";
+		}
+		approval = {
+			requestId: `appr-${crypto.randomUUID()}`,
+			taskId: runtime.taskId,
+			runId: card.runId,
+			action,
+			sideEffect,
+			target,
+			summary,
+			impact,
+			parameters: { ...parameters },
+			parametersDigest: digest,
+			requestedAt: now,
+			requestedBy: normalizeSession(sourceSession),
+			expiresAt: new Date(Date.now() + approvalTtlMs()).toISOString(),
+			status: "pending",
+			generation,
+			previousStatus: previousStatus ?? (card.status === "awaiting-approval" ? runtime.record.previousStatus : card.status),
+		};
+		runtime.record.approvals.push(approval);
+		created = true;
+	}
+
+	const effectivePrevious =
+		approval.previousStatus ?? previousStatus ?? runtime.record.previousStatus ?? card.status;
+	if (effectivePrevious && effectivePrevious !== "awaiting-approval") {
+		runtime.record.previousStatus = effectivePrevious;
+	} else if (card.status !== "awaiting-approval" && card.status) {
+		runtime.record.previousStatus = card.status;
+	}
+
+	runtime.record.card = {
+		...card,
+		status: "awaiting-approval",
+		sideEffect,
+		approval: publicApprovalView(approval),
+		reason:
+			action === "cleanup"
+				? "Awaiting user approval for controlled-delivery side effect: cleanup"
+				: `Awaiting user approval for ${sideEffect} side effect: ${action}`,
+		nextActions: [
+			"Confirm or reject the pending approval in an active Pi UI; the action does not execute without user confirmation",
+		],
+		updatedAt: now,
+	};
+	persistRecord(runtime);
+	if (created) auditAction(runtime, `approval-requested:${action}`, sourceSession);
+	return approval;
 }
 
 function auditAction(runtime, action, sourceSession) {
@@ -950,6 +1129,9 @@ function finalizeNormal(runtime, exec, input, outcome) {
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
+		sideEffect: existing.sideEffect,
+		approval: existing.approval,
+		cleanup: existing.cleanup,
 		workspace,
 		output: finalText,
 		validation: {
@@ -994,6 +1176,9 @@ function finalizeFailed(runtime, exec, input, error) {
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
+		sideEffect: existing.sideEffect,
+		approval: existing.approval,
+		cleanup: existing.cleanup,
 		workspace,
 		output: existing.result?.output || exec?.getPartialText?.() || "",
 		validation: { validator: "minimal-read-only-v1", passed: false, evidence },
@@ -1030,6 +1215,9 @@ function finalizeSuspended(runtime, exec, input, pauseResult) {
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
+		sideEffect: existing.sideEffect,
+		approval: existing.approval,
+		cleanup: existing.cleanup,
 		workspace,
 		output,
 		validation: { validator: "minimal-read-only-v1", passed: false, evidence },
@@ -1104,6 +1292,9 @@ function finalizeTerminated(runtime, exec, input, terminal) {
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
+		sideEffect: existing.sideEffect,
+		approval: existing.approval,
+		cleanup: existing.cleanup,
 		workspace,
 		output: partial,
 		validation: { validator: "minimal-read-only-v1", passed: false, evidence },
@@ -1212,6 +1403,9 @@ function startRunLoop(runtime, input, prompt) {
 					providerSelection: existing.providerSelection,
 					bundle: existing.bundle,
 					capabilities: existing.capabilities,
+					sideEffect: existing.sideEffect,
+					approval: existing.approval,
+					cleanup: existing.cleanup,
 					workspace,
 					validation: { validator: "minimal-read-only-v1", passed: false, evidence: [`Supervisor failed to run Task Run: ${reason}`] },
 					limitations: ["Task Run state could not be finalized"],
@@ -1480,10 +1674,12 @@ function createTaskRun(params, action) {
 
 	const provider = selection.provider;
 	const providerView = selection.providerView;
+	const sideEffect = provider.sideEffect ?? "read";
+	const requiresApproval = sideEffect === "controlled-delivery" || sideEffect === "external-action";
 	const card = makeCard({
 		taskId,
 		runId,
-		status: "running",
+		status: requiresApproval ? "awaiting-approval" : "running",
 		role: roleName,
 		model,
 		provider: provider.id,
@@ -1497,16 +1693,23 @@ function createTaskRun(params, action) {
 		},
 		bundle: selection.bundle,
 		capabilities: selection.requiredCapabilities,
+		sideEffect,
 		workspace: baseWorkspace,
 		validation: {
 			validator: "capability-provider-preflight-v1",
 			passed: false,
 			evidence: [
-				"Task Run started in background",
+				requiresApproval
+					? `Task Run awaits approval for ${sideEffect} side effect before Executor start`
+					: "Task Run started in background",
 				`Provider ${provider.id} selected (${selection.autoSelected ? "single candidate auto-selected" : "explicit selection"}); Capability Probe passed`,
 			],
 		},
-		nextActions: ["Use status or await to observe this Task Run"],
+		nextActions: [
+			requiresApproval
+				? "Confirm or reject the pending approval in an active Pi UI"
+				: "Use status or await to observe this Task Run",
+		],
 		sourceSession,
 	});
 	const input = {
@@ -1530,11 +1733,314 @@ function createTaskRun(params, action) {
 		input,
 		card,
 		audit: [],
+		approvals: [],
+		generation: 0,
 	};
 	const runtime = registerRuntime(scope, taskId, record);
 	auditAction(runtime, action, sourceSession);
+	if (requiresApproval) {
+		createApprovalRequest(runtime, {
+			action: "run",
+			sideEffect,
+			target: provider.id,
+			summary: `Run ${roleName} task using Provider ${provider.id}`,
+			impact: `Starts a Pi RPC Executor that may perform a ${sideEffect} side effect: ${task}`,
+			parameters: {
+				action: "run",
+				taskId,
+				runId,
+				role: roleName,
+				provider: provider.id,
+				bundle: selection.bundle,
+				capabilities: selection.requiredCapabilities,
+				task,
+				cwd,
+			},
+			sourceSession,
+			previousStatus: "running",
+		});
+		return runtime;
+	}
 	startRunLoop(runtime, input, task);
 	return runtime;
+}
+
+function performCleanupArtifacts(runtime, sourceSession) {
+	const runDir = path.resolve(runtime.dir, "run");
+	const taskRoot = path.resolve(runtime.dir);
+	if (runDir !== path.join(taskRoot, "run")) {
+		throw new Error("Refusing to cleanup a path outside Supervisor-owned Task Run storage");
+	}
+	const existed = fs.existsSync(runDir);
+	if (existed) fs.rmSync(runDir, { recursive: true, force: true });
+	const cleanup = {
+		status: "completed",
+		action: "cleanup",
+		target: runDir,
+		removed: existed ? [runDir] : [],
+		kept: [path.join(taskRoot, "task.json")],
+		decidedBy: normalizeSession(sourceSession),
+		executedAt: nowIso(),
+		sideEffect: "controlled-delivery",
+	};
+	runtime.record.cleanup = cleanup;
+	return cleanup;
+}
+
+async function handleApply(params) {
+	const scope = makeScope(params.cwd);
+	const runtime = findRuntime(scope, params);
+	const sourceSession = normalizeSession(params.sourceSession);
+	const action = typeof params.action === "string" ? params.action.trim() : "";
+	if (!runtime) return notFoundCard(scope, params, `apply:${action || "unknown"}`);
+	if (action === "cleanup") {
+		auditAction(runtime, "cleanup", sourceSession);
+		const status = runtime.record.card.status;
+		if (status === "running" || status === "queued") {
+			return cardView(runtime, {
+				reason: `Cannot cleanup ${status} Task Run; cancel it first so the controlled action is not executed in parallel`,
+			});
+		}
+		if (status === "awaiting-approval") {
+			const approvals = [...(runtime.record.approvals ?? [])].reverse();
+			const awaitingRun = approvals.find((item) => item.action === "run" && item.status !== "superseded");
+			const awaitingCleanup = approvals.find((item) => item.action === "cleanup" && item.status !== "superseded");
+			if (awaitingRun && !awaitingCleanup) {
+				return cardView(runtime, {
+					reason: "Cannot cleanup while a Task Run approval is awaiting decision; cancel the Task Run first",
+				});
+			}
+		}
+		const runDir = path.resolve(runtime.dir, "run");
+		let target = runDir;
+		if (typeof params.target === "string" && params.target.trim()) {
+			const requestedTarget = path.resolve(params.target.trim());
+			if (requestedTarget !== runDir && !requestedTarget.startsWith(`${runDir}${path.sep}`)) {
+				return cardView(runtime, {
+					reason: "cleanup target must be Supervisor-owned Task Run artifacts, never a project or external target",
+				});
+			}
+			target = requestedTarget;
+		}
+		const previousStatus =
+			status === "awaiting-approval"
+				? runtime.record.previousStatus ??
+					[...(runtime.record.approvals ?? [])].reverse().find((item) => item.previousStatus)?.previousStatus ??
+					"completed"
+				: status;
+		const parameters = {
+			action: "cleanup",
+			taskId: runtime.taskId,
+			runId: runtime.record.card.runId,
+			target,
+		};
+		createApprovalRequest(runtime, {
+			action: "cleanup",
+			sideEffect: "controlled-delivery",
+			target,
+			summary: `Cleanup Task Run artifacts and persistent session for ${runtime.taskId}/${runtime.record.card.runId}`,
+			impact:
+				"Removes Supervisor-owned Run artifacts, session and staged workspace; retains Task record summary and never touches delivered project targets.",
+			parameters,
+			sourceSession,
+			previousStatus,
+		});
+		return cardView(runtime);
+	}
+	if (action === "promote" || action === "integrate") {
+		auditAction(runtime, `apply:${action}`, sourceSession);
+		return cardView(runtime, {
+			status: "blocked",
+			reason: `${action} is not available yet; only subagent_apply cleanup is implemented`,
+		});
+	}
+	return cardView(runtime, { reason: `Unknown subagent_apply action: ${action}` });
+}
+
+async function handleApprove(params) {
+	const scope = makeScope(params.cwd);
+	const runtime = findRuntime(scope, params);
+	const sourceSession = normalizeSession(params.sourceSession);
+	if (!runtime) return notFoundCard(scope, params, "approve");
+	auditAction(runtime, "approve", sourceSession);
+	const card = runtime.record.card;
+	if (card.status !== "awaiting-approval") {
+		return cardView(runtime, {
+			reason: `Cannot approve an action for ${card.status} Task Run; no pending approval is active`,
+		});
+	}
+	const requestId =
+		typeof params.requestId === "string"
+			? params.requestId
+			: typeof params.approvalRequestId === "string"
+				? params.approvalRequestId
+				: "";
+	const approval = [...(runtime.record.approvals ?? [])]
+		.reverse()
+		.find((item) => item.requestId === requestId);
+	if (!approval) {
+		return cardView(runtime, { reason: "Approval request was not found for this Task Run" });
+	}
+	if (approval.status !== "pending") {
+		return cardView(runtime, { reason: `Approval request is ${approval.status} and cannot be reused` });
+	}
+	if (
+		approval.runId !== card.runId ||
+		(approval.generation ?? 0) !== (runtime.record.generation ?? 0) ||
+		approval.sideEffect !== card.sideEffect
+	) {
+		return cardView(runtime, { reason: "Approval request binding no longer matches this Task Run" });
+	}
+	if (approval.parameters && digestValue(approval.parameters) !== approval.parametersDigest) {
+		return cardView(runtime, { reason: "Approval request parameter digest does not match" });
+	}
+	if (expireApproval(approval)) {
+		runtime.record.card = {
+			...card,
+			approval: publicApprovalView(approval),
+			updatedAt: nowIso(),
+		};
+		persistRecord(runtime);
+		auditAction(runtime, "approval-expired", sourceSession);
+		return cardView(runtime, { reason: "Approval request expired before user confirmation" });
+	}
+
+	// The approval credential is minted inside the Supervisor, bound to this
+	// Task Run/action/target/parameter digest/expiry, and consumed immediately.
+	// It is never persisted in raw form and never returned to the model.
+	const rawCredential = crypto.randomBytes(32).toString("hex");
+	const credential = {
+		requestId: approval.requestId,
+		digest: digestValue(rawCredential),
+		expiresAt: approval.expiresAt,
+		used: false,
+	};
+	if (credential.used || Date.now() > Date.parse(credential.expiresAt)) {
+		return cardView(runtime, { reason: "Approval credential is expired or already consumed" });
+	}
+	credential.used = true;
+	const now = nowIso();
+	approval.status = "approved";
+	approval.decision = "approved";
+	approval.decidedAt = now;
+	approval.decidedBy = normalizeSession(sourceSession);
+	approval.consumedAt = now;
+	approval.consumed = true;
+	approval.consumptionDigest = credential.digest;
+	runtime.record.card = {
+		...card,
+		approval: publicApprovalView(approval),
+		updatedAt: now,
+	};
+	persistRecord(runtime);
+	auditAction(runtime, "approval-approved", sourceSession);
+
+	if (approval.action === "cleanup") {
+		const cleanup = performCleanupArtifacts(runtime, sourceSession);
+		const existing = runtime.record.card;
+		const previous =
+			approval.previousStatus && approval.previousStatus !== "awaiting-approval"
+				? approval.previousStatus
+				: runtime.record.previousStatus ?? "completed";
+		const evidence = [...(existing.validation?.evidence ?? [])];
+		pushUnique(
+			evidence,
+			`Approved controlled-delivery cleanup removed Task Run artifacts: ${cleanup.removed.join(", ") || "none (already absent)"}`,
+		);
+		const updated = {
+			...existing,
+			status: previous,
+			sideEffect: approval.sideEffect,
+			approval: publicApprovalView(approval),
+			cleanup,
+			updatedAt: nowIso(),
+			validation: { ...(existing.validation ?? {}), evidence },
+			nextActions: [],
+		};
+		delete updated.reason;
+		runtime.record.card = updated;
+		delete runtime.record.previousStatus;
+		persistRecord(runtime);
+		auditAction(runtime, "cleanup:executed", sourceSession);
+		notifyWaiters(runtime);
+		return cardView(runtime);
+	}
+
+	if (approval.action === "run") {
+		const existing = runtime.record.card;
+		const evidence = [...(existing.validation?.evidence ?? [])];
+		pushUnique(
+			evidence,
+			`Approved ${approval.sideEffect} side effect in active Pi UI; single-use credential consumed and Task Run started`,
+		);
+		const updated = {
+			...existing,
+			status: "running",
+			approval: publicApprovalView(approval),
+			updatedAt: nowIso(),
+			validation: { ...(existing.validation ?? {}), evidence },
+			nextActions: ["Use status or await to observe this Task Run"],
+		};
+		delete updated.reason;
+		runtime.record.card = updated;
+		delete runtime.record.previousStatus;
+		persistRecord(runtime);
+		const input = runtime.record.input ?? {};
+		startRunLoop(runtime, input, typeof input.task === "string" ? input.task : "");
+		return cardView(runtime);
+	}
+
+	return cardView(runtime, { reason: `Unsupported approved action: ${approval.action}` });
+}
+
+async function handleReject(params) {
+	const scope = makeScope(params.cwd);
+	const runtime = findRuntime(scope, params);
+	const sourceSession = normalizeSession(params.sourceSession);
+	if (!runtime) return notFoundCard(scope, params, "reject");
+	auditAction(runtime, "reject", sourceSession);
+	const card = runtime.record.card;
+	const requestId =
+		typeof params.requestId === "string"
+			? params.requestId
+			: typeof params.approvalRequestId === "string"
+				? params.approvalRequestId
+				: "";
+	const approval = [...(runtime.record.approvals ?? [])]
+		.reverse()
+		.find((item) => item.requestId === requestId);
+	if (!approval) {
+		return cardView(runtime, { reason: "Approval request was not found for this Task Run" });
+	}
+	if (approval.status !== "pending") {
+		return cardView(runtime, { reason: `Approval request is ${approval.status} and cannot be changed` });
+	}
+	if (expireApproval(approval)) {
+		runtime.record.card = {
+			...card,
+			approval: publicApprovalView(approval),
+			updatedAt: nowIso(),
+		};
+		persistRecord(runtime);
+		auditAction(runtime, "approval-expired", sourceSession);
+		return cardView(runtime, { reason: "Approval request expired before user confirmation" });
+	}
+	const now = nowIso();
+	approval.status = "rejected";
+	approval.decision = "rejected";
+	approval.decidedAt = now;
+	approval.decidedBy = normalizeSession(sourceSession);
+	approval.reason = "User rejected approval; the action was not executed and the Task Run remains awaiting-approval";
+	runtime.record.card = {
+		...card,
+		status: "awaiting-approval",
+		approval: publicApprovalView(approval),
+		reason: "User rejected approval; the action was not executed and the Task Run remains awaiting-approval",
+		updatedAt: now,
+	};
+	persistRecord(runtime);
+	auditAction(runtime, "approval-rejected", sourceSession);
+	return cardView(runtime);
 }
 
 async function handlePause(params) {
@@ -1598,6 +2104,8 @@ async function handleResume(params) {
 	}
 
 	const existing = runtime.record.card;
+	invalidatePendingApprovals(runtime, "superseded", "Task Run was resumed; old approval is no longer valid", sourceSession);
+	runtime.record.generation = (runtime.record.generation ?? 0) + 1;
 	const evidence = [...(existing.validation?.evidence ?? [])];
 	evidence.push("Task Run resumed from suspended state; reopening the same Pi session and Run Workspace");
 	const limitations = (existing.limitations ?? []).filter(
@@ -1614,6 +2122,9 @@ async function handleResume(params) {
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
+		sideEffect: existing.sideEffect,
+		approval: existing.approval,
+		cleanup: existing.cleanup,
 		workspace: { ...workspace, strategy: workspace.strategy ?? "read-only", cwd },
 		output: existing.result?.output ?? "",
 		validation: {
@@ -1655,21 +2166,66 @@ async function handleCancel(params) {
 		await runPromise;
 		return cardView(runtime);
 	}
+	invalidatePendingApprovals(runtime, "cancelled", "Task Run was cancelled; pending approval was not granted", sourceSession);
 	return finalizeTerminated(runtime, runtime.executor, runtime.record.input ?? {}, {
 		kind: "cancelled",
 		previousStatus: status,
 	});
 }
 
+function existingRunForAction(params, scope, action) {
+	if (!params.taskId && !params.runId) return undefined;
+	const runtime = findRuntime(scope, params);
+	if (!runtime) return notFoundCard(scope, params, action);
+	const sourceSession = normalizeSession(params.sourceSession);
+	auditAction(runtime, action, sourceSession);
+	const status = runtime.record.card.status;
+	if (status === "awaiting-approval") {
+		for (const approval of runtime.record.approvals ?? []) expireApproval(approval);
+		const pending = [...(runtime.record.approvals ?? [])]
+			.reverse()
+			.find((approval) => approval.status === "pending" && approval.action === "run");
+		if (pending) return cardView(runtime);
+		const previousRunApproval = [...(runtime.record.approvals ?? [])]
+			.reverse()
+			.find((approval) => approval.action === "run" && approval.parameters);
+		if (previousRunApproval) {
+			createApprovalRequest(runtime, {
+				action: "run",
+				sideEffect: previousRunApproval.sideEffect,
+				target: previousRunApproval.target,
+				summary: previousRunApproval.summary,
+				impact: previousRunApproval.impact,
+				parameters: previousRunApproval.parameters,
+				sourceSession,
+				previousStatus: "running",
+			});
+			return cardView(runtime);
+		}
+	}
+	return cardView(runtime, {
+		reason: `Task Run is already ${status}; old approvals cannot be reused and new work requires a new Task Run`,
+	});
+}
+
 async function handleRun(params) {
+	const scope = makeScope(params.cwd);
+	const existing = existingRunForAction(params, scope, "run");
+	if (existing) return existing;
 	const runtime = createTaskRun(params, "run");
-	if (!TERMINAL_STATUSES.has(runtime.record.card.status)) {
+	if (
+		!TERMINAL_STATUSES.has(runtime.record.card.status) &&
+		runtime.record.card.status !== "awaiting-approval"
+	) {
 		await waitForTerminal(runtime, undefined);
 	}
 	return cardView(runtime);
 }
 
 function handleStart(params) {
+	const scope = makeScope(params.cwd);
+	const existing = existingRunForAction(params, scope, "start");
+	if (existing) return existing;
 	const runtime = createTaskRun(params, "start");
 	return cardView(runtime);
 }
@@ -1742,6 +2298,12 @@ async function handleRequest(request) {
 			return await handleResume(request.params ?? {});
 		case "cancel":
 			return await handleCancel(request.params ?? {});
+		case "apply":
+			return await handleApply(request.params ?? {});
+		case "approve":
+			return await handleApprove(request.params ?? {});
+		case "reject":
+			return await handleReject(request.params ?? {});
 		case "shutdown":
 			setImmediate(() => shutdown());
 			return { ok: true };
