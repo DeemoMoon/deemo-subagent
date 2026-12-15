@@ -13,16 +13,35 @@
  * suspended runs release the Executor after confirmed session save, resume
  * reopens the same session and Run Workspace, cancellation terminates the
  * process group after a grace period, and terminal states cannot resume.
+ * Ticket 11 adds persistent Recovery Evidence, verified Supervisor restart
+ * observation vs. orphaned Runs (never auto-rerun), and protocol/build
+ * handshake with active-Task Run protection on upgrade.
  */
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { BUILTIN_ROLES, collectRequestedCapabilities, listRegistry, resolveProviderSelection } from "./capabilities.mjs";
+import { currentIdentity } from "./identity.mjs";
+import {
+	RECOVERY_EVIDENCE_VERSION,
+	atomicWriteJson,
+	captureProcessSnapshot,
+	filePrefixEvidence,
+	readBootId,
+	sessionEvidence,
+	sha256,
+	sha256Json,
+	verifyProcessSnapshot,
+	verifySessionEvidence,
+} from "./recovery.mjs";
 
-const PROTOCOL_VERSION = 1;
+const IDENTITY = currentIdentity();
+const PROTOCOL_VERSION = IDENTITY.protocol;
+const BUILD_ID = IDENTITY.buildId;
+const RECOVERY_HEARTBEAT_MS = 120;
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const RPC_START_TIMEOUT_MS = 15_000;
 const RPC_CONTROL_TIMEOUT_MS = 15_000;
@@ -30,6 +49,63 @@ const RPC_RUN_TIMEOUT_MS = 90_000;
 const SHUTDOWN_GRACE_MS = 5_000;
 const CANCEL_GRACE_MS = 5_000;
 const RESUME_PROMPT = "Continue the paused task from where it stopped.";
+
+function activeTaskSummaries() {
+	const seen = new Map();
+	const isActiveStatus = (status) => status === "running" || status === "awaiting-approval";
+	for (const runtime of tasksById.values()) {
+		const status = runtime.record.card?.status;
+		if (isActiveStatus(status) || activeTaskIds.has(runtime.taskId)) {
+			seen.set(runtime.taskId, {
+				taskId: runtime.taskId,
+				runId: runtime.record.card?.runId,
+				status,
+			});
+		}
+	}
+	for (const taskId of activeTaskIds) {
+		if (!seen.has(taskId)) {
+			const runtime = tasksById.get(taskId);
+			seen.set(taskId, {
+				taskId,
+				runId: runtime?.record.card?.runId,
+				status: runtime?.record.card?.status ?? "running",
+			});
+		}
+	}
+	// Even a not-yet-loaded persisted running Task Run must protect the old
+	// Supervisor from being silently replaced during an upgrade.
+	try {
+		if (fs.existsSync(scopesRoot)) {
+			for (const scopeEntry of fs.readdirSync(scopesRoot, { withFileTypes: true })) {
+				if (!scopeEntry.isDirectory()) continue;
+				const tasksDir = path.join(scopesRoot, scopeEntry.name, "tasks");
+				if (!fs.existsSync(tasksDir)) continue;
+				for (const taskEntry of fs.readdirSync(tasksDir, { withFileTypes: true })) {
+					if (!taskEntry.isDirectory() || seen.has(taskEntry.name)) continue;
+					const file = path.join(tasksDir, taskEntry.name, "task.json");
+					if (!fs.existsSync(file)) continue;
+					try {
+						const parsed = JSON.parse(fs.readFileSync(file, "utf-8"));
+						const status = parsed?.card?.status;
+						if (isActiveStatus(status)) {
+							seen.set(taskEntry.name, {
+								taskId: taskEntry.name,
+								runId: parsed?.card?.runId,
+								status,
+							});
+						}
+					} catch {
+						/* ignore unreadable persisted task state during handshake */
+					}
+				}
+			}
+		}
+	} catch {
+		/* best-effort protection scan */
+	}
+	return [...seen.values()];
+}
 
 function cancelGraceMs() {
 	const raw = Number(process.env.PI_SUBAGENT_CANCEL_GRACE_MS);
@@ -254,7 +330,313 @@ function makeRuntime(scope, taskId, dir, record) {
 		controlWaiters: new Set(),
 		executor: undefined,
 		runPromise: undefined,
+		recoveryAttempted: false,
+		recoveryEvidence: undefined,
+		heartbeatSeq: 0,
+		heartbeatTimer: undefined,
 	};
+}
+
+function recoveryEvidencePath(runtime) {
+	return path.join(runtime.dir, "run", "recovery.json");
+}
+
+function readRecoveryEvidence(runtime) {
+	const file = recoveryEvidencePath(runtime);
+	if (!fs.existsSync(file)) return undefined;
+	try {
+		return JSON.parse(fs.readFileSync(file, "utf-8"));
+	} catch {
+		return undefined;
+	}
+}
+
+function stopRecoveryHeartbeat(runtime) {
+	if (runtime.heartbeatTimer) {
+		clearInterval(runtime.heartbeatTimer);
+		runtime.heartbeatTimer = undefined;
+	}
+}
+
+function writeRuntimeRecovery(runtime, exec, extra = {}) {
+	if (!exec || typeof exec.getRecoverySnapshot !== "function") return undefined;
+	const snapshot = exec.getRecoverySnapshot();
+	if (!snapshot || !snapshot.process || !snapshot.events) return undefined;
+	const previous = runtime.recoveryEvidence ?? readRecoveryEvidence(runtime) ?? {};
+	const now = nowIso();
+	const phase = extra.phase ?? previous.phase ?? "running";
+	runtime.heartbeatSeq = Math.max(Number(runtime.heartbeatSeq) || 0, Number(previous.heartbeat?.seq) || 0) + 1;
+	const evidence = {
+		version: RECOVERY_EVIDENCE_VERSION,
+		taskId: runtime.taskId,
+		runId: runtime.record.card?.runId,
+		executorId: snapshot.executorId,
+		phase,
+		createdAt: previous.createdAt ?? now,
+		updatedAt: now,
+		launch: snapshot.launch,
+		process: snapshot.process,
+		session: snapshot.session ?? previous.session,
+		events: snapshot.events,
+		heartbeat: {
+			seq: runtime.heartbeatSeq,
+			at: now,
+			phase,
+			logBytes: snapshot.events.bytes,
+			logSha256: snapshot.events.sha256,
+		},
+		timeout: extra.timeout ?? previous.timeout,
+		finalResult:
+			extra.finalResult !== undefined ? extra.finalResult : previous.finalResult === undefined ? null : previous.finalResult,
+	};
+	runtime.recoveryEvidence = evidence;
+	atomicWriteJson(recoveryEvidencePath(runtime), evidence);
+	return evidence;
+}
+
+function startRecoveryHeartbeat(runtime, exec) {
+	stopRecoveryHeartbeat(runtime);
+	runtime.heartbeatTimer = setInterval(() => {
+		if (runtime.executor !== exec) return;
+		try {
+			writeRuntimeRecovery(runtime, exec);
+		} catch {
+			/* heartbeat persistence is best effort while running */
+		}
+	}, RECOVERY_HEARTBEAT_MS);
+	runtime.heartbeatTimer.unref?.();
+}
+
+function persistTerminalRecovery(runtime, exec, card) {
+	if (!exec) return;
+	try {
+		writeRuntimeRecovery(runtime, exec, {
+			phase: card.status,
+			finalResult: {
+				status: card.status,
+				output: card.result?.output ?? "",
+				reason: card.reason,
+				validationPassed: card.validation?.passed ?? false,
+				completedAt: card.updatedAt ?? nowIso(),
+			},
+		});
+	} catch {
+		/* final-result recovery data is best effort */
+	}
+}
+
+function verifyRecoveryEvidence(runtime, evidence, input) {
+	const reasons = [];
+	if (!evidence || typeof evidence !== "object") {
+		reasons.push("Recovery Evidence file is missing or unreadable");
+		return { ok: false, reasons, evidence };
+	}
+	const card = runtime.record.card ?? {};
+	if (evidence.version !== RECOVERY_EVIDENCE_VERSION) {
+		reasons.push(`Unsupported Recovery Evidence version: ${evidence.version}`);
+	}
+	if (evidence.taskId !== runtime.taskId) {
+		reasons.push("Recovery Evidence task identity does not match the Task Run");
+	}
+	if (evidence.runId !== card.runId) {
+		reasons.push("Recovery Evidence run identity does not match the Task Run");
+	}
+	if (evidence.finalResult) {
+		reasons.push("Recovery Evidence already contains a final result for a non-terminal Task Run");
+	}
+
+	const launch = evidence.launch;
+	if (!launch || typeof launch !== "object") {
+		reasons.push("Recovery Evidence has no launch summary");
+	} else {
+		const args = Array.isArray(launch.args) ? launch.args : [];
+		if (typeof launch.command !== "string" || !launch.command) {
+			reasons.push("Launch summary is missing the Executor command");
+		}
+		if (launch.argsSha256 !== sha256Json([launch.command, ...args])) {
+			reasons.push("Launch summary argument digest is inconsistent");
+		}
+		if (launch.runId !== card.runId) {
+			reasons.push("Launch summary run identity does not match the Task Run");
+		}
+		if (!args.some((part) => String(part).includes(String(card.runId)))) {
+			reasons.push("Launch summary arguments do not bind the Task Run session identity");
+		}
+		if (launch.promptPath && !args.some((part) => String(part).includes(String(launch.promptPath)))) {
+			reasons.push("Launch summary arguments do not bind the role prompt resource");
+		}
+		const expectedCwd = resolveWorkspaceIdentity(card.workspace?.cwd ?? input?.cwd ?? process.cwd());
+		if (launch.cwd && path.resolve(String(launch.cwd)) !== expectedCwd) {
+			reasons.push("Launch summary working directory does not match the Task Run");
+		}
+		if (card.role && launch.role && launch.role !== card.role) {
+			reasons.push("Launch summary Role Profile does not match the Task Run");
+		}
+		const expectedModel = card.model ?? input?.model;
+		if (
+			expectedModel &&
+			launch.model &&
+			(launch.model.provider !== expectedModel.provider || launch.model.id !== expectedModel.id)
+		) {
+			reasons.push("Launch summary model does not match the Task Run");
+		}
+		if (!launch.inputFifo || !fs.existsSync(launch.inputFifo)) {
+			reasons.push("Launch summary input FIFO is missing");
+		}
+		if (!launch.stderrLog) {
+			reasons.push("Launch summary has no stderr evidence path");
+		}
+	}
+
+	const processResult = verifyProcessSnapshot(evidence.process);
+	if (!processResult.ok) {
+		reasons.push(processResult.reason);
+	}
+
+	const sessionResult = verifySessionEvidence(evidence.session, launch?.sessionId ?? evidence.session?.id);
+	if (!sessionResult.ok) {
+		reasons.push(sessionResult.reason);
+	} else {
+		const sessionPath = path.resolve(String(evidence.session.file ?? ""));
+		const runDir = path.resolve(path.join(runtime.dir, "run"));
+		if (!sessionPath.startsWith(`${runDir}${path.sep}`)) {
+			reasons.push("Recovery Evidence session path is outside the Run Workspace evidence directory");
+		}
+	}
+
+	const heartbeat = evidence.heartbeat;
+	if (!heartbeat || typeof heartbeat !== "object") {
+		reasons.push("Recovery Evidence has no heartbeat");
+	} else {
+		if (!Number.isInteger(heartbeat.seq) || heartbeat.seq < 1) {
+			reasons.push("Recovery Evidence heartbeat sequence is invalid");
+		}
+		const heartbeatTime = Date.parse(heartbeat.at);
+		if (!Number.isFinite(heartbeatTime)) {
+			reasons.push("Recovery Evidence heartbeat timestamp is invalid");
+		} else {
+			const started = Date.parse(launch?.startedAt);
+			if (Number.isFinite(started) && heartbeatTime < started) {
+				reasons.push("Recovery Evidence heartbeat predates the launch summary");
+			}
+			if (heartbeatTime > Date.now() + 5_000) {
+				reasons.push("Recovery Evidence heartbeat is in the future");
+			}
+		}
+		if (!heartbeat.phase) {
+			reasons.push("Recovery Evidence heartbeat has no phase");
+		}
+		if (heartbeat.logBytes !== evidence.events?.bytes || heartbeat.logSha256 !== evidence.events?.sha256) {
+			reasons.push("Recovery Evidence heartbeat and event log evidence disagree");
+		}
+	}
+
+	const events = evidence.events;
+	if (!events || typeof events !== "object" || !events.logPath) {
+		reasons.push("Recovery Evidence has no event log evidence");
+	} else {
+		const logPath = path.resolve(String(events.logPath));
+		const runDir = path.resolve(path.join(runtime.dir, "run"));
+		if (!logPath.startsWith(`${runDir}${path.sep}`)) {
+			reasons.push("Recovery Evidence event log path is outside the Run Workspace evidence directory");
+		} else {
+			const prefix = filePrefixEvidence(events.logPath, events.bytes);
+			if (!prefix.ok) {
+				reasons.push(prefix.reason);
+			} else if (prefix.sha256 !== events.sha256) {
+				reasons.push("Event log prefix digest does not match Recovery Evidence");
+			} else {
+				const lines = prefix.prefixText.split("\n").filter((line) => line.trim());
+				for (const line of lines) {
+					try {
+						JSON.parse(line);
+					} catch {
+						reasons.push("Event log contains invalid JSON before the recorded offset");
+						break;
+					}
+				}
+				if (Number.isFinite(Number(events.lineCount)) && lines.length < Number(events.lineCount)) {
+					reasons.push("Event log line count is less than recorded Recovery Evidence");
+				}
+			}
+		}
+	}
+
+	return { ok: reasons.length === 0, reasons, evidence };
+}
+
+function markRuntimeOrphaned(runtime, reasons, sourceSession = "supervisor-recovery") {
+	const existing = runtime.record.card ?? {};
+	const timestamp = nowIso();
+	const evidence = [...(existing.validation?.evidence ?? [])];
+	evidence.push("Recovery Evidence verification failed after Supervisor restart:");
+	for (const reason of reasons) evidence.push(`- ${reason}`);
+	evidence.push("Task Run marked orphaned without rerunning its Executor or submitting a duplicate prompt");
+	const limitations = [...(existing.limitations ?? [])];
+	pushUnique(limitations, "Task Run is orphaned; it was not rerun automatically");
+	runtime.record.card = makeCard({
+		taskId: existing.taskId ?? runtime.taskId,
+		runId: existing.runId,
+		status: "orphaned",
+		role: existing.role,
+		model: existing.model,
+		provider: existing.provider,
+		providerDescriptor: existing.providerDescriptor,
+		providerSelection: existing.providerSelection,
+		bundle: existing.bundle,
+		capabilities: existing.capabilities,
+		workspace: { ...(existing.workspace ?? {}) },
+		output: existing.result?.output ?? "",
+		validation: { validator: "recovery-evidence-v1", passed: false, evidence },
+		limitations,
+		nextActions: [
+			"Use cancel to explicitly close the orphaned Task Run or create a new Task Run; automatic retry is disabled",
+		],
+		reason: `Orphaned Run after Supervisor restart: Recovery Evidence could not be verified: ${reasons.join("; ")}`,
+		sourceSession: existing.sourceSession,
+		createdAt: existing.createdAt,
+	});
+	runtime.record.audit.push({
+		action: "orphaned",
+		sessionId: normalizeSession(sourceSession),
+		timestamp,
+	});
+	persistRecord(runtime);
+	try {
+		const outcomeFile = path.join(runtime.dir, "run", "recovery-outcome.json");
+		atomicWriteJson(outcomeFile, {
+			taskId: runtime.taskId,
+			runId: existing.runId,
+			status: "orphaned",
+			verified: false,
+			reasons,
+			at: timestamp,
+		});
+	} catch {
+		/* outcome evidence is best effort */
+	}
+	notifyWaiters(runtime);
+}
+
+function recoverRuntimeIfNeeded(runtime, sourceSession = "supervisor-recovery") {
+	if (runtime.recoveryAttempted) return;
+	const card = runtime.record.card ?? {};
+	if (card.status !== "running") return;
+	runtime.recoveryAttempted = true;
+	const evidence = readRecoveryEvidence(runtime);
+	const verification = verifyRecoveryEvidence(runtime, evidence, runtime.record.input ?? {});
+	if (!verification.ok) {
+		markRuntimeOrphaned(runtime, verification.reasons, sourceSession);
+		return;
+	}
+	try {
+		runtime.recoveryEvidence = verification.evidence;
+		runtime.heartbeatSeq = Number(verification.evidence.heartbeat?.seq) || 0;
+		attachRecoveredRun(runtime, verification.evidence);
+	} catch (error) {
+		const reason = error instanceof Error ? error.message : String(error);
+		markRuntimeOrphaned(runtime, [`Recovered Executor could not be reattached: ${reason}`], sourceSession);
+	}
 }
 
 function registerRuntime(scope, taskId, record) {
@@ -292,6 +674,7 @@ function loadRuntime(scope, taskId) {
 	};
 	const runtime = makeRuntime(scope, taskId, dir, record);
 	tasksById.set(taskId, runtime);
+	recoverRuntimeIfNeeded(runtime);
 	return runtime;
 }
 
@@ -501,107 +884,185 @@ function createRpcExecutor({
 	runDir,
 	runId,
 	existingSessionFile,
+	recoveredEvidence,
 }) {
-	const promptPath = path.join(runDir, "role-prompt.md");
-	let promptText = roleProfile.systemPrompt;
-	const explicitResources = [];
-	for (const resource of provider?.inputResources ?? []) {
-		if (!resource || typeof resource !== "object" || !resource.path) continue;
-		try {
-			const content = fs.readFileSync(resource.path, "utf-8");
-			explicitResources.push(
-				`### ${resource.label ?? resource.type ?? "resource"} (${resource.path})\n${content}`,
-			);
-		} catch {
-			/* declared resource probe should have caught this */
+	const recovered = Boolean(recoveredEvidence);
+	let executorId;
+	let inputFifoPath;
+	let stdoutLogPath;
+	let stderrLogPath;
+	let inputFd;
+	let proc;
+	let pid;
+	let pgid;
+	let launch;
+	let processSnapshot;
+	let promptPath;
+
+	if (recovered) {
+		launch = { ...(recoveredEvidence.launch ?? {}) };
+		processSnapshot = { ...(recoveredEvidence.process ?? {}) };
+		executorId = recoveredEvidence.executorId ?? launch.executorId;
+		inputFifoPath = launch.inputFifo;
+		stdoutLogPath = recoveredEvidence.events?.logPath;
+		stderrLogPath = launch.stderrLog;
+		pid = Number(processSnapshot.pid);
+		pgid = Number(processSnapshot.pgid) || pid;
+		if (!inputFifoPath || !fs.existsSync(inputFifoPath)) {
+			throw new Error("Recovery Evidence is missing the Executor input FIFO");
 		}
-	}
-	for (const content of provider?.inlineResources ?? []) {
-		if (typeof content === "string" && content) explicitResources.push(content);
-	}
-	if (explicitResources.length > 0) {
-		promptText += `\n\n## Explicit Input Resources\n${explicitResources.join("\n\n")}\n`;
-	}
-	fs.writeFileSync(promptPath, promptText, { encoding: "utf-8", mode: 0o600 });
+		if (!stdoutLogPath || !fs.existsSync(stdoutLogPath)) {
+			throw new Error("Recovery Evidence is missing the Executor event log");
+		}
+		inputFd = fs.openSync(inputFifoPath, fs.constants.O_RDWR);
+	} else {
+		promptPath = path.join(runDir, "role-prompt.md");
+		let promptText = roleProfile.systemPrompt;
+		const explicitResources = [];
+		for (const resource of provider?.inputResources ?? []) {
+			if (!resource || typeof resource !== "object" || !resource.path) continue;
+			try {
+				const content = fs.readFileSync(resource.path, "utf-8");
+				explicitResources.push(
+					`### ${resource.label ?? resource.type ?? "resource"} (${resource.path})\n${content}`,
+				);
+			} catch {
+				/* declared resource probe should have caught this */
+			}
+		}
+		for (const content of provider?.inlineResources ?? []) {
+			if (typeof content === "string" && content) explicitResources.push(content);
+		}
+		if (explicitResources.length > 0) {
+			promptText += `\n\n## Explicit Input Resources\n${explicitResources.join("\n\n")}\n`;
+		}
+		fs.writeFileSync(promptPath, promptText, { encoding: "utf-8", mode: 0o600 });
 
-	const providerTools = Array.isArray(provider?.tools) ? provider.tools : [];
-	const args = [
-		"--mode",
-		"rpc",
-		"--agent-dir",
-		runAgentDir,
-		"--session-dir",
-		runDir,
-		"--session-id",
-		runId,
-		"--model",
-		`${model.provider}/${model.id}`,
-		...(providerTools.length > 0 ? ["--tools", providerTools.join(",")] : ["--no-tools"]),
-		"--no-extensions",
-		"--no-skills",
-		"--no-mcp",
-		"--no-context-files",
-		"--no-prompt-templates",
-		"--no-themes",
-		"--offline",
-	];
-	for (const extensionPath of provider?.extensions ?? []) {
-		if (typeof extensionPath === "string" && extensionPath) args.push("--extension", extensionPath);
-	}
-	for (const skillPath of provider?.skills ?? []) {
-		if (typeof skillPath === "string" && skillPath) args.push("--skill", skillPath);
-	}
-	args.push("--append-system-prompt", promptPath);
-	if (thinkingLevel) args.push("--thinking", thinkingLevel);
+		const providerTools = Array.isArray(provider?.tools) ? provider.tools : [];
+		const args = [
+			"--mode",
+			"rpc",
+			"--agent-dir",
+			runAgentDir,
+			"--session-dir",
+			runDir,
+			"--session-id",
+			runId,
+			"--model",
+			`${model.provider}/${model.id}`,
+			...(providerTools.length > 0 ? ["--tools", providerTools.join(",")] : ["--no-tools"]),
+			"--no-extensions",
+			"--no-skills",
+			"--no-mcp",
+			"--no-context-files",
+			"--no-prompt-templates",
+			"--no-themes",
+			"--offline",
+		];
+		for (const extensionPath of provider?.extensions ?? []) {
+			if (typeof extensionPath === "string" && extensionPath) args.push("--extension", extensionPath);
+		}
+		for (const skillPath of provider?.skills ?? []) {
+			if (typeof skillPath === "string" && skillPath) args.push("--skill", skillPath);
+		}
+		args.push("--append-system-prompt", promptPath);
+		if (thinkingLevel) args.push("--thinking", thinkingLevel);
 
-	const invocation = getPiInvocation(args);
-	const childEnv = { ...process.env, PI_CODING_AGENT_DIR: runAgentDir };
-	const proc = spawn(invocation.command, invocation.args, {
-		cwd,
-		shell: false,
-		detached: processGroupsEnabled(),
-		stdio: ["pipe", "pipe", "pipe"],
-		env: childEnv,
-	});
+		executorId = `${runId}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+		inputFifoPath = path.join(runDir, `executor-${executorId}.fifo`);
+		stdoutLogPath = path.join(runDir, `executor-${executorId}.stdout.log`);
+		stderrLogPath = path.join(runDir, `executor-${executorId}.stderr.log`);
+		try {
+			fs.rmSync(inputFifoPath, { force: true });
+		} catch {
+			/* ignore */
+		}
+		execFileSync("mkfifo", ["-m", "600", inputFifoPath], { stdio: "ignore" });
+		fs.writeFileSync(stdoutLogPath, "", { encoding: "utf-8", mode: 0o600 });
+		fs.writeFileSync(stderrLogPath, "", { encoding: "utf-8", mode: 0o600 });
+		inputFd = fs.openSync(inputFifoPath, fs.constants.O_RDWR);
+		const stdoutFd = fs.openSync(stdoutLogPath, "a", 0o600);
+		const stderrFd = fs.openSync(stderrLogPath, "a", 0o600);
+
+		const invocation = getPiInvocation(args);
+		const childEnv = { ...process.env, PI_CODING_AGENT_DIR: runAgentDir };
+		proc = spawn(invocation.command, invocation.args, {
+			cwd,
+			shell: false,
+			detached: processGroupsEnabled(),
+			stdio: [inputFd, stdoutFd, stderrFd],
+			env: childEnv,
+		});
+		try {
+			fs.closeSync(stdoutFd);
+			fs.closeSync(stderrFd);
+		} catch {
+			/* child inherited the descriptors */
+		}
+		pid = proc.pid;
+		processSnapshot = captureProcessSnapshot(pid, [invocation.command, ...invocation.args]);
+		if (!processSnapshot) {
+			processSnapshot = {
+				pid,
+				pgid: pid,
+				bootId: readBootId(),
+				cmdline: [invocation.command, ...invocation.args],
+				cmdlineSha256: sha256Json([invocation.command, ...invocation.args]),
+				cwd: resolveWorkspaceIdentity(cwd),
+			};
+		}
+		pgid = processSnapshot.pgid ?? pid;
+		launch = {
+			executorId,
+			command: invocation.command,
+			args: invocation.args,
+			argsSha256: sha256Json([invocation.command, ...invocation.args]),
+			cwd: resolveWorkspaceIdentity(cwd),
+			runId,
+			role: roleProfile?.name ?? null,
+			model: { provider: model.provider, id: model.id },
+			sessionId: undefined,
+			startedAt: nowIso(),
+			inputFifo: inputFifoPath,
+			stderrLog: stderrLogPath,
+			promptPath,
+		};
+	}
 
 	let resolveClose;
 	const closePromise = new Promise((resolve) => {
 		resolveClose = resolve;
 	});
 
-	let stderr = "";
-	proc.stderr?.on("data", (chunk) => {
-		stderr += chunk.toString();
-		if (stderr.length > 32_000) stderr = stderr.slice(-32_000);
-	});
-	proc.stdin?.on("error", () => {
-		/* child exited while writing a command */
-	});
-
-	let nextCommandId = 1;
-	const pendingResponses = new Map();
-	const eventWaiters = new Set();
 	let spawnError;
 	let closed = false;
 	let closeInfo;
-	let actualModel = { provider: model.provider, id: model.id };
-	let sessionFile = existingSessionFile;
+	let actualModel = recovered
+		? { ...(launch.model ?? { provider: model?.provider ?? "unknown", id: model?.id ?? "unknown" }) }
+		: { provider: model.provider, id: model.id };
+	let sessionFile = recovered ? (recoveredEvidence.session?.file ?? existingSessionFile) : existingSessionFile;
+	let sessionId = recovered ? (recoveredEvidence.session?.id ?? launch.sessionId) : undefined;
 	let lastAssistantError;
 	let streamText = "";
 	let accumulatedText = "";
+	const historicalEvents = [];
+	let collectingHistory = recovered;
+	let consumedLineBytes = recovered ? Number(recoveredEvidence.events?.bytes ?? 0) : 0;
+	let linesProcessed = 0;
+	let lastRecordType;
+
+	let nextCommandId = 1;
+	const commandPrefix = `cmd-${process.pid}-${recovered ? "r" : "n"}-${Date.now().toString(36)}-`;
+	const pendingResponses = new Map();
+	const eventWaiters = new Set();
 
 	const emitEvent = (event) => {
+		if (collectingHistory) historicalEvents.push(event);
 		for (const waiter of [...eventWaiters]) waiter(event);
 	};
 
-	const stdoutAssembler = createLineAssembler((line) => {
-		if (!line.trim()) return;
-		let record;
-		try {
-			record = JSON.parse(line);
-		} catch {
-			return;
-		}
+	const handleRecord = (record) => {
+		lastRecordType = record?.type;
 		if (record?.type === "response" && record.id && pendingResponses.has(record.id)) {
 			const { resolve, reject, timer } = pendingResponses.get(record.id);
 			clearTimeout(timer);
@@ -628,33 +1089,126 @@ function createRpcExecutor({
 			}
 		}
 		emitEvent(record);
-	});
+	};
 
-	proc.stdout?.on("data", (chunk) => {
-		stdoutAssembler.push(chunk.toString("utf-8"));
-	});
-	proc.on("error", (error) => {
-		spawnError = error;
-		for (const { reject, timer } of pendingResponses.values()) {
-			clearTimeout(timer);
-			reject(error);
+	const pumpLog = () => {
+		if (!stdoutLogPath || !fs.existsSync(stdoutLogPath)) return;
+		let stat;
+		try {
+			stat = fs.statSync(stdoutLogPath);
+		} catch {
+			return;
 		}
-		pendingResponses.clear();
-		emitEvent({ type: "process_error", error });
-	});
-	proc.on("close", (code, signal) => {
+		if (stat.size <= consumedLineBytes) return;
+		let raw;
+		try {
+			raw = fs.readFileSync(stdoutLogPath);
+		} catch {
+			return;
+		}
+		if (raw.length <= consumedLineBytes) return;
+		let searchFrom = consumedLineBytes;
+		let lineStart = consumedLineBytes;
+		let newline;
+		while ((newline = raw.indexOf(0x0a, searchFrom)) !== -1) {
+			const line = raw.subarray(lineStart, newline).toString("utf-8").replace(/\r$/, "");
+			if (line.trim()) {
+				linesProcessed++;
+				try {
+					handleRecord(JSON.parse(line));
+				} catch {
+					/* ignore invalid log lines */
+				}
+			}
+			lineStart = newline + 1;
+			searchFrom = lineStart;
+		}
+		if (lineStart > consumedLineBytes) consumedLineBytes = lineStart;
+	};
+
+	if (recovered) {
+		pumpLog();
+		collectingHistory = false;
+	} else {
+		pumpLog();
+	}
+
+	const tailTimer = setInterval(() => {
+		try {
+			pumpLog();
+		} catch {
+			/* tailing is best effort */
+		}
+	}, 20);
+	tailTimer.unref?.();
+
+	const writeRawLine = (payload) => {
+		if (spawnError) throw spawnError;
+		if (closed) throw new Error("Pi RPC child is closed");
+		const buffer = Buffer.from(`${JSON.stringify(payload)}\n`, "utf-8");
+		let offset = 0;
+		const busyDeadline = Date.now() + 2_000;
+		while (offset < buffer.length) {
+			try {
+				offset += fs.writeSync(inputFd, buffer, offset, buffer.length - offset);
+			} catch (error) {
+				if ((error?.code === "EAGAIN" || error?.code === "EWOULDBLOCK") && Date.now() < busyDeadline) {
+					const sleeper = new Int32Array(new SharedArrayBuffer(4));
+					Atomics.wait(sleeper, 0, 0, 5);
+					continue;
+				}
+				throw error;
+			}
+		}
+	};
+
+	const markClosed = (info) => {
+		if (closed) return;
+		try {
+			pumpLog();
+		} catch {
+			/* flush final lines best effort */
+		}
 		closed = true;
-		closeInfo = { code, signal };
-		const tail = stdoutAssembler.pending();
-		if (tail.trim()) stdoutAssembler.push("\n");
+		closeInfo = info;
 		for (const { reject, timer } of pendingResponses.values()) {
 			clearTimeout(timer);
 			reject(new Error("Pi RPC child exited before responding"));
 		}
 		pendingResponses.clear();
-		emitEvent({ type: "process_close", code, signal });
+		emitEvent({ type: "process_close", ...info });
 		resolveClose(closeInfo);
-	});
+	};
+
+	let livenessTimer;
+	if (proc) {
+		proc.on("error", (error) => {
+			spawnError = error;
+			for (const { reject, timer } of pendingResponses.values()) {
+				clearTimeout(timer);
+				reject(error);
+			}
+			pendingResponses.clear();
+			emitEvent({ type: "process_error", error });
+			markClosed({ code: null, signal: null, error: String(error) });
+		});
+		proc.on("close", (code, signal) => {
+			markClosed({ code, signal });
+		});
+	} else {
+		livenessTimer = setInterval(() => {
+			try {
+				pumpLog();
+			} catch {
+				/* ignore */
+			}
+			const verification = verifyProcessSnapshot(processSnapshot);
+			if (!verification.ok) {
+				markClosed({ code: null, signal: null, recovered: true });
+			}
+		}, 100);
+		livenessTimer.unref?.();
+	}
 
 	const sendCommand = (type, payload = {}, timeoutMs = RPC_START_TIMEOUT_MS) =>
 		new Promise((resolve, reject) => {
@@ -666,14 +1220,14 @@ function createRpcExecutor({
 				reject(new Error("Pi RPC child is closed"));
 				return;
 			}
-			const id = `cmd-${nextCommandId++}`;
+			const id = `${commandPrefix}${nextCommandId++}`;
 			const timer = setTimeout(() => {
 				pendingResponses.delete(id);
 				reject(new Error(`RPC command timed out: ${type}`));
 			}, timeoutMs);
 			pendingResponses.set(id, { resolve, reject, timer });
 			try {
-				proc.stdin.write(`${JSON.stringify({ id, type, ...payload })}\n`);
+				writeRawLine({ id, type, ...payload });
 			} catch (error) {
 				clearTimeout(timer);
 				pendingResponses.delete(id);
@@ -682,6 +1236,14 @@ function createRpcExecutor({
 		});
 
 	const waitForEvent = (predicate, timeoutMs) => {
+		if (recovered) {
+			const historical = historicalEvents.find((event) => predicate(event));
+			if (historical) {
+				const promise = Promise.resolve(historical);
+				promise.cancel = () => {};
+				return promise;
+			}
+		}
 		let cancel;
 		let timer;
 		const promise = new Promise((resolve, reject) => {
@@ -711,8 +1273,7 @@ function createRpcExecutor({
 	const sendAbortFireAndForget = () => {
 		if (closed || spawnError) return;
 		try {
-			const id = `cmd-${nextCommandId++}`;
-			proc.stdin.write(`${JSON.stringify({ id, type: "abort" })}\n`);
+			writeRawLine({ id: `${commandPrefix}${nextCommandId++}`, type: "abort" });
 		} catch {
 			/* ignore */
 		}
@@ -720,7 +1281,10 @@ function createRpcExecutor({
 
 	const exec = {
 		proc,
-		pid: proc.pid,
+		pid,
+		pgid,
+		executorId,
+		recovered,
 		closePromise,
 		sendCommand,
 		waitForEvent,
@@ -728,6 +1292,7 @@ function createRpcExecutor({
 		sendAbortFireAndForget,
 		captureState(state) {
 			if (state?.sessionFile) sessionFile = state.sessionFile;
+			if (state?.sessionId) sessionId = state.sessionId;
 			if (state?.model?.provider && state?.model?.id) {
 				actualModel = { provider: state.model.provider, id: state.model.id };
 			}
@@ -748,9 +1313,64 @@ function createRpcExecutor({
 			if (value) sessionFile = value;
 		},
 		getActualModel: () => actualModel,
-		getStderr: () => stderr.trim(),
+		getStderr: () => {
+			try {
+				if (!stderrLogPath || !fs.existsSync(stderrLogPath)) return "";
+				const raw = fs.readFileSync(stderrLogPath, "utf-8");
+				return raw.length > 32_000 ? raw.slice(-32_000).trim() : raw.trim();
+			} catch {
+				return "";
+			}
+		},
+		getLogSnapshot() {
+			let raw = Buffer.alloc(0);
+			try {
+				if (stdoutLogPath && fs.existsSync(stdoutLogPath)) raw = fs.readFileSync(stdoutLogPath);
+			} catch {
+				/* ignore */
+			}
+			const bytes = Math.min(consumedLineBytes, raw.length);
+			const prefix = raw.subarray(0, bytes);
+			return {
+				logPath: stdoutLogPath,
+				bytes,
+				sha256: sha256(prefix),
+				lineCount: linesProcessed,
+				lastType: lastRecordType,
+			};
+		},
+		refreshProcessIdentity() {
+			if (recovered) return processSnapshot;
+			const refreshed = captureProcessSnapshot(pid, processSnapshot?.cmdline ?? ["pi"]);
+			if (refreshed) {
+				processSnapshot = refreshed;
+				pgid = refreshed.pgid ?? pgid;
+			}
+			return processSnapshot;
+		},
+		getRecoverySnapshot() {
+			const session = sessionFile ? sessionEvidence(sessionFile) : undefined;
+			const events = exec.getLogSnapshot();
+			return {
+				executorId,
+				launch: { ...launch, sessionId: session?.id ?? sessionId ?? launch?.sessionId },
+				process: { ...processSnapshot },
+				session,
+				events,
+			};
+		},
+		getLaunch: () => ({ ...launch }),
 		isClosed: () => closed,
 		getCloseInfo: () => closeInfo,
+		dispose() {
+			clearInterval(tailTimer);
+			if (livenessTimer) clearInterval(livenessTimer);
+			try {
+				if (inputFd !== undefined) fs.closeSync(inputFd);
+			} catch {
+				/* ignore */
+			}
+		},
 	};
 	return exec;
 }
@@ -800,18 +1420,11 @@ async function shutdownGracefully(exec, graceMs = 3_000) {
 	if (!exec) return;
 	const proc = exec.proc;
 	const pid = exec.pid;
-	try {
-		proc.stdin?.end();
-	} catch {
-		/* ignore */
-	}
+	// The Executor stdin is a persisted FIFO so a restarted Supervisor can
+	// reattach. Pi RPC mode handles SIGTERM by disposing its session and exiting.
+	killProcessGroup(pid, "SIGTERM", proc);
 	let deadline = Date.now() + Math.min(graceMs, 2_000);
 	while (Date.now() < deadline && isProcessGroupAlive(pid, proc)) await delay(30);
-	if (isProcessGroupAlive(pid, proc)) {
-		killProcessGroup(pid, "SIGTERM", proc);
-		deadline = Date.now() + graceMs;
-		while (Date.now() < deadline && isProcessGroupAlive(pid, proc)) await delay(30);
-	}
 	if (isProcessGroupAlive(pid, proc)) {
 		killProcessGroup(pid, "SIGKILL", proc);
 		deadline = Date.now() + 2_000;
@@ -825,7 +1438,7 @@ async function terminateProcessGroup(exec, graceMs = cancelGraceMs()) {
 	const pid = exec.pid;
 	exec.sendAbortFireAndForget();
 	try {
-		proc.stdin?.end();
+		proc?.stdin?.end();
 	} catch {
 		/* ignore */
 	}
@@ -902,7 +1515,7 @@ function finalizeNormal(runtime, exec, input, outcome) {
 	const sessionFile = workspace.sessionFile;
 	const finalText = outcome.finalText ?? "";
 	const failureReason = outcome.failureReason;
-	const evidence = [];
+	const evidence = [...(existing.validation?.evidence ?? [])].filter((line) => /Recovery Evidence/i.test(String(line)));
 	const limitations = [];
 	if (existing.provider) {
 		evidence.push(`Selected Provider fixed for this Task Run: ${existing.provider}`);
@@ -971,6 +1584,7 @@ function finalizeNormal(runtime, exec, input, outcome) {
 		createdAt: existing.createdAt,
 	});
 	persistRecord(runtime);
+	persistTerminalRecovery(runtime, exec, runtime.record.card);
 	notifyWaiters(runtime);
 	return cardView(runtime);
 }
@@ -1004,6 +1618,7 @@ function finalizeFailed(runtime, exec, input, error) {
 		createdAt: existing.createdAt,
 	});
 	persistRecord(runtime);
+	persistTerminalRecovery(runtime, exec, runtime.record.card);
 	notifyWaiters(runtime);
 	return cardView(runtime);
 }
@@ -1039,6 +1654,7 @@ function finalizeSuspended(runtime, exec, input, pauseResult) {
 		createdAt: existing.createdAt,
 	});
 	persistRecord(runtime);
+	persistTerminalRecovery(runtime, exec, runtime.record.card);
 	notifyWaiters(runtime);
 	return cardView(runtime);
 }
@@ -1053,6 +1669,10 @@ function finalizeTerminated(runtime, exec, input, terminal) {
 
 	if (terminal.kind === "timed-out") {
 		evidence.push(`Task Run timed out after ${terminal.timeoutMs}ms`);
+	} else if (terminal.previousStatus === "orphaned") {
+		evidence.push(
+			"Explicit cancel requested for orphaned Task Run; the unverified Executor identity was not terminated by PID guess",
+		);
 	} else {
 		evidence.push(
 			terminal.previousStatus === "suspended"
@@ -1114,6 +1734,7 @@ function finalizeTerminated(runtime, exec, input, terminal) {
 		createdAt: existing.createdAt,
 	});
 	persistRecord(runtime);
+	persistTerminalRecovery(runtime, exec, runtime.record.card);
 	notifyWaiters(runtime);
 	return cardView(runtime);
 }
@@ -1227,12 +1848,24 @@ function startRunLoop(runtime, input, prompt) {
 		.finally(() => {
 			runtime.runPromise = undefined;
 			runtime.executor = undefined;
+			stopRecoveryHeartbeat(runtime);
 			activeTaskIds.delete(runtime.taskId);
 			notifyWaiters(runtime);
 			touchIdle();
 		});
 	runtime.runPromise = promise;
 	return promise;
+}
+
+async function waitForExecutorSessionEvidence(exec, timeoutMs = 1_000) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		exec.resolveSessionFile();
+		const session = exec.getRecoverySnapshot?.().session;
+		if (session) return session;
+		await delay(30);
+	}
+	return exec.getRecoverySnapshot?.().session;
 }
 
 async function runLoop(runtime, input, prompt) {
@@ -1251,6 +1884,7 @@ async function runLoop(runtime, input, prompt) {
 	if (!input.model) throw new Error("No model selected for the Delegated Task");
 
 	const timeoutMs = resolveRunTimeoutMs(input);
+	const deadlineAt = Date.now() + Math.max(0, timeoutMs);
 	let timeoutTimer;
 	let exec;
 
@@ -1272,7 +1906,10 @@ async function runLoop(runtime, input, prompt) {
 			return await handleControlOutcome(runtime, exec, input, runtime.controlRequested, timeoutMs);
 		}
 
-		timeoutTimer = setTimeout(() => requestRuntimeControl(runtime, "timeout"), Math.max(0, timeoutMs));
+		timeoutTimer = setTimeout(
+			() => requestRuntimeControl(runtime, "timeout"),
+			Math.max(0, deadlineAt - Date.now()),
+		);
 		timeoutTimer.unref?.();
 
 		const state = await exec.sendCommand("get_state");
@@ -1295,6 +1932,15 @@ async function runLoop(runtime, input, prompt) {
 			}
 			throw error;
 		}
+
+		// Persist Recovery Evidence with session + event evidence before observing
+		// the model turn so a crashed Supervisor can later verify this Executor.
+		await waitForExecutorSessionEvidence(exec, 1_000);
+		exec.refreshProcessIdentity?.();
+		const timeoutMeta = { timeoutMs, deadlineAt };
+		writeRuntimeRecovery(runtime, exec, { phase: "awaiting-settled", timeout: timeoutMeta });
+		startRecoveryHeartbeat(runtime, exec);
+
 		const disposition = promptResponse?.disposition;
 		if (disposition === "handled") {
 			settledPromise.catch(() => {});
@@ -1335,7 +1981,176 @@ async function runLoop(runtime, input, prompt) {
 		return finalizeFailed(runtime, exec, input, error);
 	} finally {
 		if (timeoutTimer) clearTimeout(timeoutTimer);
+		stopRecoveryHeartbeat(runtime);
 		if (exec && !exec.isClosed()) await shutdownGracefully(exec, 2_000);
+		exec?.dispose?.();
+	}
+}
+
+function attachRecoveredRun(runtime, evidence) {
+	const existing = runtime.record.card;
+	const input = {
+		...(runtime.record.input ?? {}),
+		role: runtime.record.input?.role ?? existing.role,
+		model: runtime.record.input?.model ?? existing.model,
+		cwd: runtime.record.input?.cwd ?? existing.workspace?.cwd ?? process.cwd(),
+	};
+	const runDir = path.join(runtime.dir, "run");
+	const exec = createRpcExecutor({
+		runAgentDir: agentDir,
+		cwd: input.cwd,
+		model: input.model,
+		roleProfile: BUILTIN_ROLES[input.role],
+		provider: input?.selection?.provider,
+		runDir,
+		runId: existing.runId,
+		existingSessionFile: existing.workspace?.sessionFile ?? evidence.session?.file,
+		recoveredEvidence: evidence,
+	});
+	runtime.executor = exec;
+	const evidenceLines = [...(existing.validation?.evidence ?? [])];
+	if (!evidenceLines.some((line) => /Recovery Evidence verified/i.test(String(line)))) {
+		evidenceLines.push(
+			`Recovery Evidence verified after Supervisor restart: process ${evidence.process.pid}, launch summary, session, heartbeat and event log mutually verified; continuing observation of the same Task Run without rerunning.`,
+		);
+	}
+	runtime.record.card = makeCard({
+		taskId: existing.taskId,
+		runId: existing.runId,
+		status: "running",
+		role: existing.role,
+		model: existing.model ?? input.model,
+		provider: existing.provider,
+		providerDescriptor: existing.providerDescriptor,
+		providerSelection: existing.providerSelection,
+		bundle: existing.bundle,
+		capabilities: existing.capabilities,
+		workspace: {
+			...(existing.workspace ?? { cwd: input.cwd, strategy: "read-only" }),
+			...(evidence.session?.file ? { sessionFile: evidence.session.file } : {}),
+		},
+		output: existing.result?.output ?? "",
+		validation: {
+			validator: "recovery-evidence-v1",
+			passed: false,
+			evidence: evidenceLines,
+		},
+		limitations: [...(existing.limitations ?? [])],
+		nextActions: ["Use status or await to observe this recovered Task Run"],
+		sourceSession: existing.sourceSession,
+		createdAt: existing.createdAt,
+	});
+	runtime.record.audit.push({
+		action: "recovery-verified",
+		sessionId: "supervisor-recovery",
+		timestamp: nowIso(),
+	});
+	persistRecord(runtime);
+
+	activeTaskIds.add(runtime.taskId);
+	if (idleTimer) {
+		clearTimeout(idleTimer);
+		idleTimer = undefined;
+	}
+	runtime.controlRequested = null;
+	const promise = recoverRunLoop(runtime, exec, input, evidence)
+		.catch((error) => {
+			if (!TERMINAL_STATUSES.has(runtime.record.card.status) && runtime.record.card.status !== "suspended") {
+				finalizeFailed(runtime, exec, input, error);
+			}
+		})
+		.finally(() => {
+			runtime.runPromise = undefined;
+			runtime.executor = undefined;
+			stopRecoveryHeartbeat(runtime);
+			activeTaskIds.delete(runtime.taskId);
+			notifyWaiters(runtime);
+			touchIdle();
+		});
+	runtime.runPromise = promise;
+	return promise;
+}
+
+async function recoverRunLoop(runtime, exec, input, evidence) {
+	const timeoutMs = resolveRunTimeoutMs(input);
+	const recordedDeadline = Number(evidence.timeout?.deadlineAt);
+	const deadlineAt = Number.isFinite(recordedDeadline) ? recordedDeadline : Date.now() + Math.max(0, timeoutMs);
+	let timeoutTimer;
+	try {
+		writeRuntimeRecovery(runtime, exec, {
+			phase: evidence.phase && evidence.phase !== "running" ? evidence.phase : "awaiting-settled",
+		});
+		startRecoveryHeartbeat(runtime, exec);
+		timeoutTimer = setTimeout(
+			() => requestRuntimeControl(runtime, "timeout"),
+			Math.max(0, deadlineAt - Date.now()),
+		);
+		timeoutTimer.unref?.();
+
+		if (runtime.controlRequested) {
+			return await handleControlOutcome(runtime, exec, input, runtime.controlRequested, timeoutMs);
+		}
+
+		const settledPromise = exec.waitForEvent((event) => event?.type === "agent_settled", undefined);
+		const closePromise = exec.waitForEvent((event) => event?.type === "process_close", undefined);
+		let controlWaiter;
+		const controlPromise = new Promise((resolve) => {
+			controlWaiter = () => resolve({ kind: "control" });
+			runtime.controlWaiters.add(controlWaiter);
+		});
+		const race = await Promise.race([
+			settledPromise.then((event) => ({ kind: "settled", event })),
+			closePromise.then((event) => ({ kind: "closed", event })),
+			controlPromise,
+		]);
+		if (controlWaiter) runtime.controlWaiters.delete(controlWaiter);
+		settledPromise.catch(() => {});
+		settledPromise.cancel?.();
+		closePromise.catch(() => {});
+		closePromise.cancel?.();
+
+		if (race.kind === "control" || runtime.controlRequested) {
+			return await handleControlOutcome(
+				runtime,
+				exec,
+				input,
+				race.control ?? runtime.controlRequested,
+				timeoutMs,
+			);
+		}
+		if (race.kind === "closed") {
+			return finalizeFailed(
+				runtime,
+				exec,
+				input,
+				new Error("Recovered Pi RPC Executor exited before completing the Task Run"),
+			);
+		}
+		const settled = race.event;
+		let failureReason = settled?.aborted ? "Pi RPC run was aborted" : undefined;
+		let last;
+		try {
+			last = await exec.sendCommand("get_last_assistant_text");
+		} catch (error) {
+			return finalizeFailed(runtime, exec, input, error);
+		}
+		const finalText = typeof last?.text === "string" ? last.text : "";
+		if (!failureReason && !finalText && exec.getLastAssistantError()) failureReason = exec.getLastAssistantError();
+		return finalizeNormal(runtime, exec, input, { finalText, failureReason });
+	} catch (error) {
+		if (runtime.controlRequested) {
+			try {
+				return await handleControlOutcome(runtime, exec, input, runtime.controlRequested, timeoutMs);
+			} catch (controlError) {
+				return finalizeFailed(runtime, exec, input, controlError);
+			}
+		}
+		return finalizeFailed(runtime, exec, input, error);
+	} finally {
+		if (timeoutTimer) clearTimeout(timeoutTimer);
+		stopRecoveryHeartbeat(runtime);
+		if (exec && !exec.isClosed()) await shutdownGracefully(exec, 2_000);
+		exec?.dispose?.();
 	}
 }
 
@@ -1646,8 +2461,14 @@ async function handleCancel(params) {
 	if (!runtime) return notFoundCard(scope, params, "cancel");
 	auditAction(runtime, "cancel", sourceSession);
 	const status = runtime.record.card.status;
-	if (TERMINAL_STATUSES.has(status)) {
+	if (TERMINAL_STATUSES.has(status) && status !== "orphaned") {
 		return cardView(runtime, { reason: `Cannot cancel ${status} Task Run; it is already terminal` });
+	}
+	if (status === "orphaned") {
+		return finalizeTerminated(runtime, runtime.executor, runtime.record.input ?? {}, {
+			kind: "cancelled",
+			previousStatus: "orphaned",
+		});
 	}
 	const runPromise = runtime.runPromise;
 	if (status === "running" && runPromise) {
@@ -1720,10 +2541,59 @@ function handleProviders(params) {
 	});
 }
 
+function handleHandshake(params) {
+	const clientProtocol = params?.protocol;
+	const clientBuildId = params?.buildId;
+	return {
+		protocol: PROTOCOL_VERSION,
+		buildId: BUILD_ID,
+		pid: process.pid,
+		agentDir,
+		activeTasks: activeTaskSummaries(),
+		compatible: Number(clientProtocol) === Number(PROTOCOL_VERSION) && clientBuildId === BUILD_ID,
+		clientProtocol,
+		clientBuildId,
+	};
+}
+
+const IDENTITY_REQUIRED_METHODS = new Set([
+	"providers",
+	"run",
+	"start",
+	"status",
+	"await",
+	"list",
+	"pause",
+	"resume",
+	"cancel",
+]);
+
+function assertRequestIdentity(request) {
+	if (!IDENTITY_REQUIRED_METHODS.has(request.method)) return;
+	if (Number(request.protocol) === Number(PROTOCOL_VERSION) && request.buildId === BUILD_ID) return;
+	throw Object.assign(
+		new Error(
+			`Supervisor protocol/build mismatch: running Supervisor has protocol ${PROTOCOL_VERSION} build ${BUILD_ID}, ` +
+				`request has protocol ${request.protocol} build ${request.buildId}; refusing ${request.method}.`,
+		),
+		{ code: "protocol_mismatch" },
+	);
+}
+
 async function handleRequest(request) {
+	if (request.method === "handshake") {
+		return handleHandshake(request.params ?? {});
+	}
+	assertRequestIdentity(request);
 	switch (request.method) {
 		case "ping":
-			return { protocol: PROTOCOL_VERSION, pid: process.pid, agentDir };
+			return {
+				protocol: PROTOCOL_VERSION,
+				buildId: BUILD_ID,
+				pid: process.pid,
+				agentDir,
+				activeTasks: activeTaskSummaries(),
+			};
 		case "providers":
 			return handleProviders(request.params ?? {});
 		case "run":
@@ -1742,9 +2612,21 @@ async function handleRequest(request) {
 			return await handleResume(request.params ?? {});
 		case "cancel":
 			return await handleCancel(request.params ?? {});
-		case "shutdown":
+		case "shutdown": {
+			const active = activeTaskSummaries();
+			if (active.length > 0) {
+				throw Object.assign(
+					new Error(
+						`Refusing to shut down Supervisor with active Task Runs: ${active
+							.map((task) => `${task.taskId}/${task.runId}`)
+							.join(", ")}`,
+					),
+					{ code: "active_tasks" },
+				);
+			}
 			setImmediate(() => shutdown());
 			return { ok: true };
+		}
 		default:
 			throw Object.assign(new Error(`Unknown Supervisor method: ${request.method}`), { code: "method_not_found" });
 	}

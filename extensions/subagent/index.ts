@@ -332,6 +332,8 @@ export default function (pi: ExtensionAPI) {
 				};
 			} catch (error) {
 				const reason = error instanceof Error ? error.message : String(error);
+				const errorCode = (error as { code?: string } | undefined)?.code;
+				const mismatchBlocked = errorCode === "protocol_mismatch" || errorCode === "protocol_mismatch_active_tasks";
 				if (action === "list") {
 					const result = { tasks: [], count: 0, reason };
 					return {
@@ -350,6 +352,7 @@ export default function (pi: ExtensionAPI) {
 					taskId: params.taskId,
 					runId: params.runId,
 					sourceSession,
+					...(mismatchBlocked ? { status: "blocked" } : {}),
 				});
 				return {
 					content: [{ type: "text", text: JSON.stringify(card, null, 2) }],

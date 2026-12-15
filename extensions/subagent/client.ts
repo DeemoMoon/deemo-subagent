@@ -3,12 +3,14 @@ import * as fs from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { currentIdentity } from "./identity.mjs";
 import { createLineAssembler } from "./line.ts";
 
 const SUPERVISOR_DIR_NAME = "subagent-supervisor";
 const SOCKET_FILE_NAME = "supervisor.sock";
 const CONNECT_TIMEOUT_MS = 10_000;
 const REQUEST_TIMEOUT_MS = 120_000;
+const HANDSHAKE_TIMEOUT_MS = 5_000;
 
 export interface SupervisorPaths {
 	stateDir: string;
@@ -81,15 +83,7 @@ function connectSocket(socketPath: string): Promise<Socket> {
 	});
 }
 
-async function ensureSupervisor(agentDir: string): Promise<Socket> {
-	const paths = supervisorPaths(agentDir);
-
-	try {
-		return await connectSocket(paths.socketPath);
-	} catch {
-		/* not running yet or stale socket */
-	}
-
+async function spawnAndWait(agentDir: string, paths: SupervisorPaths): Promise<Socket> {
 	fs.mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
 	try {
 		fs.rmSync(paths.socketPath, { force: true });
@@ -112,7 +106,19 @@ async function ensureSupervisor(agentDir: string): Promise<Socket> {
 	throw new Error(`Subagent Supervisor did not become ready: ${String(lastError)}`);
 }
 
-function sendOnSocket(socket: Socket, request: unknown): Promise<any> {
+async function ensureSupervisor(agentDir: string): Promise<Socket> {
+	const paths = supervisorPaths(agentDir);
+
+	try {
+		return await connectSocket(paths.socketPath);
+	} catch {
+		/* not running yet or stale socket */
+	}
+
+	return spawnAndWait(agentDir, paths);
+}
+
+function sendRequestOnSocket(socket: Socket, request: unknown, timeoutMs = REQUEST_TIMEOUT_MS): Promise<any> {
 	return new Promise((resolve, reject) => {
 		const assembler = createLineAssembler((line) => {
 			if (!line.trim()) return;
@@ -127,16 +133,19 @@ function sendOnSocket(socket: Socket, request: unknown): Promise<any> {
 			}
 			if (record?.type !== "response" || record.id !== (request as any).id) return;
 			cleanup();
-			socket.destroy();
 			if (record.ok) resolve(record.result);
-			else reject(new Error(record.error?.message ?? "Supervisor request failed"));
+			else {
+				const error = new Error(record.error?.message ?? "Supervisor request failed") as Error & { code?: string };
+				if (record.error?.code) error.code = record.error.code;
+				reject(error);
+			}
 		});
 
 		const timer = setTimeout(() => {
 			cleanup();
 			socket.destroy();
 			reject(new Error("Supervisor request timed out"));
-		}, REQUEST_TIMEOUT_MS);
+		}, timeoutMs);
 
 		const cleanup = () => {
 			clearTimeout(timer);
@@ -161,12 +170,162 @@ function sendOnSocket(socket: Socket, request: unknown): Promise<any> {
 	});
 }
 
+async function handshake(socket: Socket, identity: { protocol: number; buildId: string }): Promise<any> {
+	return sendRequestOnSocket(
+		socket,
+		{
+			id: `handshake-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+			method: "handshake",
+			params: { ...identity, clientPid: process.pid },
+		},
+		HANDSHAKE_TIMEOUT_MS,
+	);
+}
+
+function processAlive(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 1) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function waitForProcessExit(pid: number, timeoutMs: number): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (!processAlive(pid)) return true;
+		await new Promise((resolve) => setTimeout(resolve, 40));
+	}
+	return !processAlive(pid);
+}
+
+async function replaceOldSupervisor(
+	agentDir: string,
+	socket: Socket,
+	old: any,
+	paths: SupervisorPaths,
+): Promise<void> {
+	// No active Task Runs: ask the old Supervisor to exit, then spawn the
+	// current build. Never touch an old Supervisor with active work.
+	try {
+		await sendRequestOnSocket(
+			socket,
+			{
+				id: `shutdown-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+				method: "shutdown",
+				params: { upgrade: true, reason: "protocol_or_build_mismatch" },
+				protocol: old?.protocol,
+				buildId: old?.buildId,
+			},
+			3_000,
+		);
+	} catch {
+		/* fall back to process termination input below after confirming no active tasks */
+	}
+	try {
+		socket.destroy();
+	} catch {
+		/* ignore */
+	}
+
+	const pid = Number(old?.pid);
+	if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && processAlive(pid)) {
+		const exited = await waitForProcessExit(pid, 1_500);
+		if (!exited) {
+			try {
+				process.kill(pid, "SIGTERM");
+			} catch {
+				/* already gone */
+			}
+			await waitForProcessExit(pid, 1_500);
+		}
+	}
+	try {
+		fs.rmSync(paths.socketPath, { force: true });
+	} catch {
+		/* ignore */
+	}
+}
+
+function isTransientHandshakeError(error: unknown): boolean {
+	const code = (error as { code?: string } | undefined)?.code;
+	const message = error instanceof Error ? error.message : String(error);
+	return (
+		code === "ECONNRESET" ||
+		code === "ECONNREFUSED" ||
+		code === "EPIPE" ||
+		/closed the connection before responding/i.test(message)
+	);
+}
+
 export async function callSupervisor(
 	agentDir: string,
 	method: string,
 	params: Record<string, unknown>,
 ): Promise<any> {
-	const socket = await ensureSupervisor(agentDir);
-	const id = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-	return sendOnSocket(socket, { id, method, params });
+	const identity = currentIdentity();
+	const paths = supervisorPaths(agentDir);
+
+	for (let attempt = 0; attempt < 4; attempt++) {
+		const socket = await ensureSupervisor(agentDir);
+		let remote: any;
+		try {
+			remote = await handshake(socket, identity);
+		} catch (error) {
+			socket.destroy();
+			if (attempt < 3 && isTransientHandshakeError(error)) {
+				await new Promise((resolve) => setTimeout(resolve, 60));
+				continue;
+			}
+			throw error;
+		}
+		const compatible =
+			remote &&
+			Number(remote.protocol) === Number(identity.protocol) &&
+			remote.buildId === identity.buildId &&
+			path.resolve(String(remote.agentDir ?? "")) === path.resolve(agentDir);
+
+		if (!compatible) {
+			socket.destroy();
+			const activeTasks = Array.isArray(remote?.activeTasks) ? remote.activeTasks : [];
+			if (activeTasks.length > 0) {
+				const activeSummary = activeTasks
+					.map((task: any) =>
+						typeof task === "string" ? task : `${task.taskId}/${task.runId} (${task.status})`,
+					)
+					.join(", ");
+				const message =
+					`Supervisor protocol/build mismatch: running Supervisor has protocol ${remote?.protocol} build ${remote?.buildId}, ` +
+					`client has protocol ${identity.protocol} build ${identity.buildId}. ` +
+					`Active Task Runs are still running (${activeSummary}); the old Supervisor was not terminated and no new Task Run was submitted to it.`;
+				const error = new Error(message) as Error & { code?: string; activeTasks?: unknown[]; supervisorPid?: number };
+				error.code = "protocol_mismatch_active_tasks";
+				error.activeTasks = activeTasks;
+				error.supervisorPid = remote?.pid;
+				throw error;
+			}
+
+			await replaceOldSupervisor(agentDir, socket, remote, paths);
+			continue;
+		}
+
+		const id = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+		try {
+			const result = await sendRequestOnSocket(socket, {
+				id,
+				method,
+				params,
+				protocol: identity.protocol,
+				buildId: identity.buildId,
+			});
+			socket.destroy();
+			return result;
+		} catch (error) {
+			socket.destroy();
+			throw error;
+		}
+	}
+	throw new Error("Subagent Supervisor could not complete a compatible protocol/build handshake");
 }
