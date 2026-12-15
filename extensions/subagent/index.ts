@@ -1,10 +1,12 @@
 /**
  * Pi-native subagent extension.
  *
- * Ticket 01 exposes the minimal read-only Delegated Task path through the
- * public `subagent` Pi tool: on-demand local Supervisor over OS-local IPC,
- * real Pi RPC Executor, persistent Pi session, explicit read-only capability
- * bundle, and a concise Result Card.
+ * Delegated Task control plane through the public `subagent` Pi tool:
+ * on-demand local Supervisor over OS-local IPC, real Pi RPC Executor,
+ * persistent Pi session, and Supervisor-owned Task/Task Run state scoped by
+ * Pi agent directory + workspace identity. Ticket 02 adds start/status/await/
+ * list, cross-parent-session persistence, source-session audit, non-cancelling
+ * await timeouts, and non-context UI completion notifications.
  */
 
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -38,26 +40,93 @@ export interface ResultCard {
 	limitations: string[];
 	nextActions: string[];
 	reason?: string;
+	sourceSession?: string;
+	audit?: Array<{ action: string; sessionId: string; timestamp: string }>;
+	timedOut?: boolean;
 	createdAt: string;
 	updatedAt: string;
 }
 
+interface ListResult {
+	tasks: ResultCard[];
+	count: number;
+	scope: { workspaceIdentity: string };
+}
+
 const SubagentParams = Type.Object({
-	action: StringEnum(["run"] as const, {
-		description: 'Subagent action. Ticket 01 supports the read-only "run" action.',
+	action: StringEnum(["run", "start", "status", "await", "list"] as const, {
+		description:
+			'Subagent action: "run" creates and waits, "start" creates a background Task Run and returns its Task/Run ID immediately, "status"/"await" inspect one Task Run, and "list" lists Task Runs in the current Task Scope.',
 	}),
 	role: Type.Optional(
 		Type.String({ description: 'Read-only Role Profile name. Default: "scout".' }),
 	),
-	task: Type.String({ description: "Task input for the Delegated Task." }),
+	task: Type.Optional(Type.String({ description: "Task input for the Delegated Task (run/start)." })),
+	taskId: Type.Optional(Type.String({ description: "Stable Task ID returned by start/run." })),
+	runId: Type.Optional(Type.String({ description: "Stable Task Run ID returned by start/run." })),
+	timeoutMs: Type.Optional(
+		Type.Number({ description: "await timeout in milliseconds; timeout returns current state without cancelling." }),
+	),
+	timeout: Type.Optional(Type.Number({ description: "Alias for timeoutMs." })),
 });
 
-function failedCard(reason: string, role: string, task: string): ResultCard {
+const TERMINAL_STATUSES = new Set([
+	"completed",
+	"complete-with-limitations",
+	"blocked",
+	"failed",
+	"cancelled",
+	"timed-out",
+	"orphaned",
+]);
+
+const ERROR_STATUSES = new Set(["blocked", "failed", "cancelled", "timed-out", "orphaned"]);
+
+function isTerminal(status: unknown): boolean {
+	return typeof status === "string" && TERMINAL_STATUSES.has(status);
+}
+
+function getParentSessionId(ctx: any): string {
+	try {
+		const sessionManager = ctx?.sessionManager;
+		const candidates = [
+			sessionManager?.getSessionId?.(),
+			sessionManager?.getSessionFile?.(),
+			sessionManager?.getHeader?.()?.id,
+			ctx?.sessionId,
+			ctx?.sessionFile,
+		];
+		for (const candidate of candidates) {
+			if (typeof candidate === "string" && candidate.trim()) return candidate;
+		}
+	} catch {
+		/* fall back to unknown */
+	}
+	return "unknown";
+}
+
+function getSessionCwd(ctx: any): string {
+	if (typeof ctx?.cwd === "string" && ctx.cwd) return ctx.cwd;
+	try {
+		const cwd = ctx?.sessionManager?.getCwd?.();
+		if (typeof cwd === "string" && cwd) return cwd;
+	} catch {
+		/* fall through */
+	}
+	return process.cwd();
+}
+
+function failedCard(
+	reason: string,
+	role: string,
+	task: string,
+	extra: { taskId?: string; runId?: string; sourceSession?: string; status?: string } = {},
+): ResultCard {
 	const timestamp = new Date().toISOString();
 	return {
-		taskId: "unassigned",
-		runId: "unassigned",
-		status: "failed",
+		taskId: extra.taskId ?? "unassigned",
+		runId: extra.runId ?? "unassigned",
+		status: extra.status ?? "failed",
 		role,
 		workspace: { strategy: "read-only", cwd: "" },
 		result: { output: "", references: [] },
@@ -65,56 +134,153 @@ function failedCard(reason: string, role: string, task: string): ResultCard {
 		limitations: [task ? "Task did not complete" : "Task input was empty"],
 		nextActions: ["Inspect the failure reason and retry with a new Task Run"],
 		reason,
+		...(extra.sourceSession ? { sourceSession: extra.sourceSession } : {}),
 		createdAt: timestamp,
 		updatedAt: timestamp,
 	};
 }
 
+function notifyCompletionOnce(
+	ctx: any,
+	card: ResultCard,
+	notifiedTasks: Set<string>,
+): void {
+	if (!isTerminal(card.status)) return;
+	if (!ctx?.hasUI) return;
+	const notify = ctx?.ui?.notify;
+	if (typeof notify !== "function") return;
+	const key = card.taskId || card.runId;
+	if (key && notifiedTasks.has(key)) return;
+	if (key) notifiedTasks.add(key);
+	const reason = card.reason ? `: ${card.reason}` : "";
+	const message = `Subagent ${card.role || "task"} ${card.taskId}/${card.runId} ${card.status}${reason}`;
+	const type =
+		card.status === "completed" || card.status === "complete-with-limitations"
+			? "info"
+			: card.status === "suspended" || card.status === "awaiting-approval"
+				? "warning"
+				: "error";
+	try {
+		notify(message, type);
+	} catch {
+		/* UI may have closed with the parent session */
+	}
+}
+
+function watchBackgroundTask(
+	agentDir: string,
+	card: ResultCard,
+	ctx: any,
+	notifiedTasks: Set<string>,
+): void {
+	const timeoutMs = 110_000;
+	void (async () => {
+		try {
+			const result = (await callSupervisor(agentDir, "await", {
+				taskId: card.taskId,
+				runId: card.runId,
+				cwd: card.workspace?.cwd,
+				timeoutMs,
+				internal: true,
+			})) as ResultCard;
+			notifyCompletionOnce(ctx, result, notifiedTasks);
+		} catch {
+			/* notification is best effort and only applies while the parent session is alive */
+		}
+	})();
+}
+
+function isListResult(value: any): value is ListResult {
+	return Boolean(value) && Array.isArray(value.tasks);
+}
+
 export default function (pi: ExtensionAPI) {
+	const notifiedTasks = new Set<string>();
+
 	// Tool execute results cannot set runtime error state directly, so patch it through the result hook.
 	pi.on("tool_result", (event) => {
 		if (event.toolName !== "subagent") return;
 		const details = event.details as { status?: string } | undefined;
 		if (!details?.status) return;
-		if (details.status !== "completed" && details.status !== "complete-with-limitations") {
-			return { isError: true };
-		}
+		if (!ERROR_STATUSES.has(details.status)) return;
+		return { isError: true };
 	});
 
 	pi.registerTool({
 		name: "subagent",
 		label: "Subagent",
 		description: [
-			"Delegate a bounded Task Run to an independent Pi-native subagent.",
-			'Use action "run" to execute a read-only Role Profile through the local Subagent Supervisor',
-			"and receive a concise Result Card (status, role, workspace/session reference, validation evidence, limitations, next actions).",
+			"Delegate bounded Task Runs to an independent Pi-native subagent.",
+			'Use action "run" to create and await a read-only Role Profile, "start" to create a background Task Run and return stable Task/Run IDs immediately,',
+			'"status" and "await" to inspect a Task Run across parent sessions (await timeout returns current status without cancelling),',
+			'and "list" to list Task Runs in the current Task Scope.',
+			"Results are concise Result Cards (status, role, workspace/session reference, validation evidence, limitations, next actions).",
 		].join(" "),
 		parameters: SubagentParams,
 
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const action = params.action;
 			const role = params.role ?? "scout";
 			const task = params.task ?? "";
+			const sourceSession = getParentSessionId(ctx);
+			const cwd = getSessionCwd(ctx);
+			const timeoutMs = params.timeoutMs ?? params.timeout;
 
 			try {
 				const model =
-					ctx.model && typeof ctx.model.provider === "string" && typeof ctx.model.id === "string"
+					ctx?.model && typeof ctx.model.provider === "string" && typeof ctx.model.id === "string"
 						? { provider: ctx.model.provider, id: ctx.model.id }
 						: undefined;
-				const card = (await callSupervisor(getAgentDir(), "run", {
+				const agentDir = getAgentDir();
+
+				if (action === "list") {
+					const result = (await callSupervisor(agentDir, "list", {
+						cwd,
+						sourceSession,
+					})) as ListResult;
+					return {
+						content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+						details: result,
+					};
+				}
+
+				const payload: Record<string, unknown> = {
+					cwd,
+					sourceSession,
 					role,
 					task,
-					cwd: ctx.cwd,
 					model,
-					thinkingLevel: ctx.thinkingLevel,
-				})) as ResultCard;
+					thinkingLevel: ctx?.thinkingLevel,
+				};
+				if (params.taskId) payload.taskId = params.taskId;
+				if (params.runId) payload.runId = params.runId;
+				if (timeoutMs !== undefined) payload.timeoutMs = timeoutMs;
 
+				const card = (await callSupervisor(agentDir, action, payload)) as ResultCard;
+				if (action === "start" && !isTerminal(card.status) && ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
+					watchBackgroundTask(agentDir, card, ctx, notifiedTasks);
+				}
+				if (action !== "run" && !isListResult(card)) {
+					notifyCompletionOnce(ctx, card, notifiedTasks);
+				}
 				return {
 					content: [{ type: "text", text: JSON.stringify(card, null, 2) }],
 					details: card,
 				};
 			} catch (error) {
 				const reason = error instanceof Error ? error.message : String(error);
-				const card = failedCard(reason, role, task);
+				if (action === "list") {
+					const result = { tasks: [], count: 0, reason };
+					return {
+						content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+						details: result,
+					};
+				}
+				const card = failedCard(reason, role, task, {
+					taskId: params.taskId,
+					runId: params.runId,
+					sourceSession,
+				});
 				return {
 					content: [{ type: "text", text: JSON.stringify(card, null, 2) }],
 					details: card,
@@ -123,15 +289,31 @@ export default function (pi: ExtensionAPI) {
 		},
 
 		renderCall(args, theme, _context) {
+			const action = args.action || "run";
 			const role = args.role || "scout";
-			const preview = args.task ? (args.task.length > 60 ? `${args.task.slice(0, 60)}...` : args.task) : "...";
-			let text = theme.fg("toolTitle", theme.bold("subagent ")) + theme.fg("accent", role);
-			text += `\n  ${theme.fg("dim", preview)}`;
+			const preview = args.task ? (args.task.length > 60 ? `${args.task.slice(0, 60)}...` : args.task) : "";
+			let text = theme.fg("toolTitle", theme.bold("subagent ")) + theme.fg("accent", action);
+			if (action === "run" || action === "start") text += theme.fg("muted", ` (${role})`);
+			if (args.taskId) text += theme.fg("muted", ` ${args.taskId}`);
+			if (preview) text += `\n  ${theme.fg("dim", preview)}`;
 			return new Text(text, 0, 0);
 		},
 
 		renderResult(result, { expanded }, theme, _context) {
-			const card = result.details as ResultCard | undefined;
+			const details = result.details as any;
+			if (isListResult(details)) {
+				let text = theme.fg("toolTitle", theme.bold("Task Runs")) + theme.fg("muted", ` ${details.tasks.length}`);
+				const limit = expanded ? 50 : 10;
+				for (const card of details.tasks.slice(0, limit)) {
+					text += `\n  ${theme.fg("accent", card.status)} ${theme.fg("toolTitle", card.role)} ${theme.fg("muted", `${card.taskId} / ${card.runId}`)}`;
+				}
+				if (details.tasks.length > limit) {
+					text += `\n  ${theme.fg("dim", `... ${details.tasks.length - limit} more`)}`;
+				}
+				return new Text(text, 0, 0);
+			}
+
+			const card = details as ResultCard | undefined;
 			if (!card) {
 				const text = result.content[0];
 				return new Text(text?.type === "text" ? text.text : "(no output)", 0, 0);
@@ -141,7 +323,9 @@ export default function (pi: ExtensionAPI) {
 					? "success"
 					: card.status === "blocked" || card.status === "awaiting-approval"
 						? "warning"
-						: "error";
+						: card.status === "running" || card.status === "queued"
+							? "accent"
+							: "error";
 			let text =
 				theme.fg(statusColor, card.status) +
 				" " +
@@ -149,21 +333,21 @@ export default function (pi: ExtensionAPI) {
 				theme.fg("muted", ` ${card.taskId} / ${card.runId}`);
 			if (card.reason) text += `\n${theme.fg("error", card.reason)}`;
 			if (expanded) {
-				if (card.result.output) text += `\n${theme.fg("toolOutput", card.result.output)}`;
-				if (card.validation.evidence.length > 0) {
+				if (card.result?.output) text += `\n${theme.fg("toolOutput", card.result.output)}`;
+				const evidence = card.validation?.evidence ?? [];
+				if (evidence.length > 0) {
 					text += `\n${theme.fg("muted", "Validation evidence:")}`;
-					for (const item of card.validation.evidence) text += `\n  ${theme.fg("dim", `- ${item}`)}`;
+					for (const item of evidence) text += `\n  ${theme.fg("dim", `- ${item}`)}`;
 				}
-				if (card.limitations.length > 0) {
+				if ((card.limitations?.length ?? 0) > 0) {
 					text += `\n${theme.fg("warning", `Limitations: ${card.limitations.join("; ")}`)}`;
 				}
-				if (card.workspace.sessionFile) {
+				if (card.workspace?.sessionFile) {
 					text += `\n${theme.fg("dim", `Session: ${card.workspace.sessionFile}`)}`;
 				}
-			} else if (card.result.output) {
-				const preview = card.result.output.length > 120
-					? `${card.result.output.slice(0, 120)}...`
-					: card.result.output;
+			} else if (card.result?.output) {
+				const preview =
+					card.result.output.length > 120 ? `${card.result.output.slice(0, 120)}...` : card.result.output;
 				text += `\n${theme.fg("toolOutput", preview)}`;
 			}
 			return new Text(text, 0, 0);

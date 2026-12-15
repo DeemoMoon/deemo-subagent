@@ -5,6 +5,11 @@
  * executes each Task Run with a real Pi RPC child process and persistent Pi
  * session. Plain ESM so it can be launched by any supported Node runtime
  * without needing Pi's extension loader.
+ *
+ * Ticket 02 adds Supervisor-owned persistent Task/Task Run state, Task Scope
+ * isolation (Pi agent directory + workspace identity), cross-parent-session
+ * start/status/await/list, source-session audit entries, and non-cancelling
+ * await timeouts.
  */
 
 import { spawn } from "node:child_process";
@@ -18,6 +23,16 @@ const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const RPC_START_TIMEOUT_MS = 15_000;
 const RPC_RUN_TIMEOUT_MS = 90_000;
 const SHUTDOWN_GRACE_MS = 5_000;
+
+const TERMINAL_STATUSES = new Set([
+	"completed",
+	"complete-with-limitations",
+	"blocked",
+	"failed",
+	"cancelled",
+	"timed-out",
+	"orphaned",
+]);
 
 const READ_ONLY_BUNDLE = Object.freeze({
 	name: "code-read",
@@ -52,6 +67,7 @@ const { agentDir } = parseArgs(process.argv.slice(2));
 const stateDir = path.join(agentDir, "subagent-supervisor");
 const socketPath = path.join(stateDir, "supervisor.sock");
 const pidFile = path.join(stateDir, "supervisor.pid");
+const scopesRoot = path.join(stateDir, "scopes");
 fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
 try {
 	fs.chmodSync(stateDir, 0o700);
@@ -59,10 +75,22 @@ try {
 	/* best effort */
 }
 
+// taskId -> runtime { taskId, scope, dir, record, waiters }
+const tasksById = new Map();
+const activeTaskIds = new Set();
+
 let idleTimer;
 function touchIdle() {
 	if (idleTimer) clearTimeout(idleTimer);
-	idleTimer = setTimeout(() => shutdown(), IDLE_TIMEOUT_MS);
+	idleTimer = undefined;
+	if (activeTaskIds.size > 0) return;
+	idleTimer = setTimeout(() => {
+		if (activeTaskIds.size > 0) {
+			touchIdle();
+			return;
+		}
+		shutdown();
+	}, IDLE_TIMEOUT_MS);
 	idleTimer.unref();
 }
 
@@ -105,7 +133,53 @@ function nowIso() {
 	return new Date().toISOString();
 }
 
-function makeCard({ taskId, runId, status, role, model, workspace, output, validation, limitations, nextActions, reason }) {
+function normalizeSession(value) {
+	return typeof value === "string" && value.trim() ? value.trim() : "unknown";
+}
+
+function resolveWorkspaceIdentity(cwd) {
+	const absolute = path.resolve(typeof cwd === "string" && cwd ? cwd : process.cwd());
+	try {
+		return fs.realpathSync(absolute);
+	} catch {
+		return absolute;
+	}
+}
+
+function makeScope(cwd) {
+	const workspaceIdentity = resolveWorkspaceIdentity(cwd);
+	const key = crypto.createHash("sha256").update(workspaceIdentity).digest("hex").slice(0, 32);
+	return { agentDir, workspaceIdentity, key };
+}
+
+function scopeDir(scope) {
+	return path.join(scopesRoot, scope.key);
+}
+
+function taskDir(scope, taskId) {
+	return path.join(scopeDir(scope), "tasks", taskId);
+}
+
+function isValidTaskId(taskId) {
+	return typeof taskId === "string" && /^[A-Za-z0-9._-]+$/.test(taskId) && !taskId.includes("..");
+}
+
+function makeCard({
+	taskId,
+	runId,
+	status,
+	role,
+	model,
+	workspace,
+	output,
+	validation,
+	limitations,
+	nextActions,
+	reason,
+	sourceSession,
+	createdAt,
+	updatedAt,
+}) {
 	const timestamp = nowIso();
 	return {
 		taskId,
@@ -122,21 +196,214 @@ function makeCard({ taskId, runId, status, role, model, workspace, output, valid
 		limitations: limitations ?? [],
 		nextActions: nextActions ?? [],
 		...(reason ? { reason } : {}),
-		createdAt: timestamp,
-		updatedAt: timestamp,
+		...(sourceSession ? { sourceSession } : {}),
+		createdAt: createdAt ?? timestamp,
+		updatedAt: updatedAt ?? timestamp,
 	};
 }
 
-function writeTaskRecord(taskId, card, input) {
-	const dir = path.join(stateDir, "tasks", taskId);
+function persistRecord(runtime) {
+	const dir = runtime.dir;
 	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+	try {
+		fs.chmodSync(dir, 0o700);
+	} catch {
+		/* best effort */
+	}
 	const file = path.join(dir, "task.json");
-	fs.writeFileSync(file, JSON.stringify({ input, card }, null, 2), { encoding: "utf-8", mode: 0o600 });
+	const tmp = path.join(
+		dir,
+		`.task-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.tmp`,
+	);
+	fs.writeFileSync(tmp, JSON.stringify(runtime.record, null, 2), { encoding: "utf-8", mode: 0o600 });
+	try {
+		fs.chmodSync(tmp, 0o600);
+	} catch {
+		/* best effort */
+	}
+	fs.renameSync(tmp, file);
 	try {
 		fs.chmodSync(file, 0o600);
 	} catch {
 		/* best effort */
 	}
+}
+
+function registerRuntime(scope, taskId, record) {
+	const dir = taskDir(scope, taskId);
+	const runtime = { taskId, scope, dir, record, waiters: new Set() };
+	tasksById.set(taskId, runtime);
+	persistRecord(runtime);
+	return runtime;
+}
+
+function loadRuntime(scope, taskId) {
+	if (!isValidTaskId(taskId)) return undefined;
+	const existing = tasksById.get(taskId);
+	if (existing) return existing.scope.key === scope.key ? existing : undefined;
+
+	const dir = taskDir(scope, taskId);
+	const file = path.join(dir, "task.json");
+	if (!fs.existsSync(file)) return undefined;
+	let parsed;
+	try {
+		parsed = JSON.parse(fs.readFileSync(file, "utf-8"));
+	} catch {
+		return undefined;
+	}
+	if (!parsed || typeof parsed !== "object") return undefined;
+	const record = {
+		version: parsed.version ?? 1,
+		scope: {
+			agentDir: parsed.scope?.agentDir ?? scope.agentDir,
+			workspaceIdentity: parsed.scope?.workspaceIdentity ?? scope.workspaceIdentity,
+		},
+		input: parsed.input ?? {},
+		card: parsed.card ?? {},
+		audit: Array.isArray(parsed.audit) ? parsed.audit : [],
+	};
+	const runtime = { taskId, scope, dir, record, waiters: new Set() };
+	tasksById.set(taskId, runtime);
+	return runtime;
+}
+
+function loadScopeRuntimes(scope) {
+	const tasksDir = path.join(scopeDir(scope), "tasks");
+	if (!fs.existsSync(tasksDir)) return [];
+	let entries = [];
+	try {
+		entries = fs.readdirSync(tasksDir, { withFileTypes: true });
+	} catch {
+		return [];
+	}
+	for (const entry of entries) {
+		if (!entry.isDirectory()) continue;
+		if (tasksById.has(entry.name)) continue;
+		loadRuntime(scope, entry.name);
+	}
+	const runtimes = [];
+	for (const runtime of tasksById.values()) {
+		if (runtime.scope.key === scope.key) runtimes.push(runtime);
+	}
+	return runtimes.sort((a, b) => {
+		const at = String(a.record.card?.createdAt ?? "");
+		const bt = String(b.record.card?.createdAt ?? "");
+		if (at !== bt) return at < bt ? -1 : 1;
+		return a.taskId < b.taskId ? -1 : a.taskId > b.taskId ? 1 : 0;
+	});
+}
+
+function cardView(runtime, extra = {}) {
+	const card = runtime.record.card;
+	return {
+		...card,
+		workspace: { ...(card.workspace ?? {}) },
+		result: {
+			...(card.result ?? {}),
+			references: [...(card.result?.references ?? [])],
+		},
+		validation: {
+			...(card.validation ?? {}),
+			evidence: [...(card.validation?.evidence ?? [])],
+		},
+		limitations: [...(card.limitations ?? [])],
+		nextActions: [...(card.nextActions ?? [])],
+		audit: runtime.record.audit.map((entry) => ({ ...entry })),
+		...extra,
+	};
+}
+
+function auditAction(runtime, action, sourceSession) {
+	runtime.record.audit.push({
+		action,
+		sessionId: normalizeSession(sourceSession),
+		timestamp: nowIso(),
+	});
+	persistRecord(runtime);
+}
+
+function notifyWaiters(runtime) {
+	for (const waiter of [...runtime.waiters]) {
+		try {
+			waiter();
+		} catch {
+			/* waiter cleanup is best effort */
+		}
+	}
+}
+
+function waitForTerminal(runtime, timeoutMs) {
+	if (TERMINAL_STATUSES.has(runtime.record.card.status)) {
+		return Promise.resolve({ timedOut: false });
+	}
+	return new Promise((resolve) => {
+		let timer;
+		let settled = false;
+		const finish = (timedOut) => {
+			if (settled) return;
+			settled = true;
+			runtime.waiters.delete(waiter);
+			if (timer) clearTimeout(timer);
+			resolve({ timedOut });
+		};
+		const waiter = () => {
+			if (TERMINAL_STATUSES.has(runtime.record.card.status)) finish(false);
+		};
+		runtime.waiters.add(waiter);
+		if (typeof timeoutMs === "number") {
+			timer = setTimeout(() => finish(true), timeoutMs);
+		}
+	});
+}
+
+function parseTimeoutMs(params) {
+	const raw = params.timeoutMs ?? params.timeout;
+	if (raw === undefined || raw === null) return undefined;
+	const number = Number(raw);
+	if (!Number.isFinite(number) || number < 0) return 0;
+	return number;
+}
+
+function notFoundCard(scope, params, action) {
+	const timestamp = nowIso();
+	const taskId = typeof params.taskId === "string" && params.taskId ? params.taskId : "unassigned";
+	const runId = typeof params.runId === "string" && params.runId ? params.runId : "unassigned";
+	const reason = "Task not found in current Task Scope";
+	return makeCard({
+		taskId,
+		runId,
+		status: "blocked",
+		role: typeof params.role === "string" ? params.role : "",
+		workspace: { strategy: "read-only", cwd: scope.workspaceIdentity },
+		validation: {
+			validator: "task-scope-v1",
+			passed: false,
+			evidence: [`No Task Run available for ${action} in the current Task Scope`],
+		},
+		limitations: ["Task is not visible in the current Task Scope"],
+		nextActions: ["Use list to inspect Task Runs visible in this Task Scope"],
+		reason,
+		sourceSession: normalizeSession(params.sourceSession),
+		createdAt: timestamp,
+		updatedAt: timestamp,
+	});
+}
+
+function findRuntime(scope, params) {
+	const taskId = typeof params.taskId === "string" ? params.taskId.trim() : "";
+	const runId = typeof params.runId === "string" ? params.runId.trim() : "";
+	if (taskId) {
+		const runtime = loadRuntime(scope, taskId);
+		if (!runtime) return undefined;
+		if (runId && runtime.record.card.runId !== runId) return undefined;
+		return runtime;
+	}
+	if (runId) {
+		for (const runtime of loadScopeRuntimes(scope)) {
+			if (runtime.record.card.runId === runId) return runtime;
+		}
+	}
+	return undefined;
 }
 
 function waitForExit(proc, timeoutMs) {
@@ -370,18 +637,49 @@ async function executeRpcRun({ agentDir: runAgentDir, cwd, task, model, thinking
 	};
 }
 
-async function handleRun(params) {
+function validateTaskParams({ roleName, task, model, cwd }) {
+	if (!task.trim()) {
+		return {
+			reason: "Task input is empty",
+			nextActions: ["Provide a non-empty task description"],
+		};
+	}
+	if (!BUILTIN_ROLES[roleName]) {
+		return {
+			reason: `Unknown Role Profile: ${roleName}. Available: ${Object.keys(BUILTIN_ROLES).join(", ")}`,
+			nextActions: ["Choose an available read-only Role Profile"],
+		};
+	}
+	if (!model || typeof model.provider !== "string" || typeof model.id !== "string") {
+		return {
+			reason: "No model selected for the Delegated Task",
+			nextActions: ["Select an available model in the parent Pi session"],
+		};
+	}
+	if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+		return {
+			reason: `Task workspace does not exist: ${cwd}`,
+			nextActions: ["Run the task from an existing workspace directory"],
+		};
+	}
+	return undefined;
+}
+
+function createTaskRun(params, action) {
 	const roleName = typeof params.role === "string" && params.role ? params.role : "scout";
 	const task = typeof params.task === "string" ? params.task : "";
-	const cwd = typeof params.cwd === "string" ? params.cwd : process.cwd();
+	const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : process.cwd();
 	const model = params.model;
 	const thinkingLevel = typeof params.thinkingLevel === "string" ? params.thinkingLevel : undefined;
+	const sourceSession = normalizeSession(params.sourceSession);
 
+	const scope = makeScope(cwd);
 	const taskId = `task-${crypto.randomUUID()}`;
 	const runId = `run-${crypto.randomUUID()}`;
 	const baseWorkspace = { strategy: "read-only", cwd };
 
-	if (!task.trim()) {
+	const blocked = validateTaskParams({ roleName, task, model, cwd });
+	if (blocked) {
 		const card = makeCard({
 			taskId,
 			runId,
@@ -389,59 +687,74 @@ async function handleRun(params) {
 			role: roleName,
 			model,
 			workspace: baseWorkspace,
-			reason: "Task input is empty",
-			nextActions: ["Provide a non-empty task description"],
+			validation: {
+				validator: "minimal-read-only-v1",
+				passed: false,
+				evidence: [blocked.reason],
+			},
+			limitations: ["Task did not complete"],
+			nextActions: blocked.nextActions,
+			reason: blocked.reason,
+			sourceSession,
 		});
-		writeTaskRecord(taskId, card, params);
-		return card;
+		const record = {
+			version: 1,
+			scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
+			input: { ...params, cwd },
+			card,
+			audit: [],
+		};
+		const runtime = registerRuntime(scope, taskId, record);
+		auditAction(runtime, action, sourceSession);
+		return runtime;
 	}
 
-	const roleProfile = BUILTIN_ROLES[roleName];
-	if (!roleProfile) {
-		const card = makeCard({
-			taskId,
-			runId,
-			status: "blocked",
+	const card = makeCard({
+		taskId,
+		runId,
+		status: "running",
+		role: roleName,
+		model,
+		workspace: baseWorkspace,
+		validation: {
+			validator: "minimal-read-only-v1",
+			passed: false,
+			evidence: ["Task Run started in background"],
+		},
+		nextActions: ["Use status or await to observe this Task Run"],
+		sourceSession,
+	});
+	const record = {
+		version: 1,
+		scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
+		input: { ...params, cwd },
+		card,
+		audit: [],
+	};
+	const runtime = registerRuntime(scope, taskId, record);
+	auditAction(runtime, action, sourceSession);
+
+	activeTaskIds.add(taskId);
+	if (idleTimer) {
+		clearTimeout(idleTimer);
+		idleTimer = undefined;
+	}
+	setImmediate(() => {
+		void runTask(runtime, {
 			role: roleName,
+			task,
+			cwd,
 			model,
-			workspace: baseWorkspace,
-			reason: `Unknown Role Profile: ${roleName}. Available: ${Object.keys(BUILTIN_ROLES).join(", ")}`,
-			nextActions: ["Choose an available read-only Role Profile"],
-		});
-		writeTaskRecord(taskId, card, params);
-		return card;
-	}
-
-	if (!model || typeof model.provider !== "string" || typeof model.id !== "string") {
-		const card = makeCard({
-			taskId,
+			thinkingLevel,
 			runId,
-			status: "blocked",
-			role: roleName,
-			workspace: baseWorkspace,
-			reason: "No model selected for the Delegated Task",
-			nextActions: ["Select an available model in the parent Pi session"],
 		});
-		writeTaskRecord(taskId, card, params);
-		return card;
-	}
+	});
+	return runtime;
+}
 
-	if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
-		const card = makeCard({
-			taskId,
-			runId,
-			status: "blocked",
-			role: roleName,
-			model,
-			workspace: baseWorkspace,
-			reason: `Task workspace does not exist: ${cwd}`,
-			nextActions: ["Run the task from an existing workspace directory"],
-		});
-		writeTaskRecord(taskId, card, params);
-		return card;
-	}
-
-	const runDir = path.join(stateDir, "tasks", taskId, "run");
+async function runTask(runtime, params) {
+	const { taskId, runId } = runtime.record.card;
+	const runDir = path.join(runtime.dir, "run");
 	fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
 	try {
 		fs.chmodSync(runDir, 0o700);
@@ -449,81 +762,169 @@ async function handleRun(params) {
 		/* best effort */
 	}
 
-	const bundle = READ_ONLY_BUNDLE;
-	const execution = await executeRpcRun({
-		agentDir,
-		cwd,
-		task,
-		model,
-		thinkingLevel,
-		roleProfile,
-		bundle,
-		runDir,
-		runId,
-	});
+	let execution;
+	try {
+		const roleProfile = BUILTIN_ROLES[params.role];
+		const bundle = READ_ONLY_BUNDLE;
+		execution = await executeRpcRun({
+			agentDir,
+			cwd: params.cwd,
+			task: params.task,
+			model: params.model,
+			thinkingLevel: params.thinkingLevel,
+			roleProfile,
+			bundle,
+			runDir,
+			runId,
+		});
+	} catch (error) {
+		execution = {
+			status: "failed",
+			failureReason: error instanceof Error ? error.message : String(error),
+			actualModel: params.model,
+			sessionFile: undefined,
+			finalText: "",
+			stderr: "",
+		};
+	}
 
-	const sessionFile = execution.sessionFile;
-	const workspace = { ...baseWorkspace, ...(sessionFile ? { sessionFile } : {}) };
-	const evidence = [];
-	const limitations = [];
+	try {
+		const existing = runtime.record.card;
+		const sessionFile = execution.sessionFile;
+		const workspace = { ...(existing.workspace ?? { cwd: params.cwd, strategy: "read-only" }) };
+		if (sessionFile) workspace.sessionFile = sessionFile;
+		const evidence = [];
+		const limitations = [];
 
-	evidence.push(
-		execution.failureReason
-			? `Pi RPC child did not complete cleanly: ${execution.failureReason}`
-			: "Pi RPC child completed after agent_settled",
-	);
-	if (sessionFile && fs.existsSync(sessionFile)) {
-		const size = fs.statSync(sessionFile).size;
-		evidence.push(`Persistent Pi session saved: ${sessionFile} (${size} bytes)`);
-		if (size <= 0) {
-			limitations.push("Persistent Pi session file is empty");
+		evidence.push(
+			execution.failureReason
+				? `Pi RPC child did not complete cleanly: ${execution.failureReason}`
+				: "Pi RPC child completed after agent_settled",
+		);
+		if (sessionFile && fs.existsSync(sessionFile)) {
+			const size = fs.statSync(sessionFile).size;
+			evidence.push(`Persistent Pi session saved: ${sessionFile} (${size} bytes)`);
+			if (size <= 0) {
+				limitations.push("Persistent Pi session file is empty");
+			}
+		} else {
+			limitations.push("Persistent Pi session file was not found");
 		}
-	} else {
-		limitations.push("Persistent Pi session file was not found");
-	}
-	if (execution.finalText.trim()) {
-		evidence.push(`Assistant response captured (${execution.finalText.trim().length} chars)`);
-	} else {
-		limitations.push("Assistant response was empty");
-	}
-	if (execution.stderr && execution.status !== "completed") {
-		limitations.push(`Pi RPC stderr: ${execution.stderr}`);
-	}
+		if (execution.finalText.trim()) {
+			evidence.push(`Assistant response captured (${execution.finalText.trim().length} chars)`);
+		} else {
+			limitations.push("Assistant response was empty");
+		}
+		if (execution.stderr && execution.status !== "completed") {
+			limitations.push(`Pi RPC stderr: ${execution.stderr}`);
+		}
 
-	const validationPassed =
-		execution.status === "completed" &&
-		Boolean(execution.finalText.trim()) &&
-		Boolean(sessionFile && fs.existsSync(sessionFile) && fs.statSync(sessionFile).size > 0);
+		const validationPassed =
+			execution.status === "completed" &&
+			Boolean(execution.finalText.trim()) &&
+			Boolean(sessionFile && fs.existsSync(sessionFile) && fs.statSync(sessionFile).size > 0);
 
-	let status = execution.status;
-	let reason = execution.failureReason;
-	if (status === "completed" && !validationPassed) {
-		status = "blocked";
-		reason = `Result Validator rejected the Task Run: ${limitations.join("; ") || "missing evidence"}`;
+		let status = execution.status;
+		let reason = execution.failureReason;
+		if (status === "completed" && !validationPassed) {
+			status = "blocked";
+			reason = `Result Validator rejected the Task Run: ${limitations.join("; ") || "missing evidence"}`;
+		}
+
+		runtime.record.card = makeCard({
+			taskId,
+			runId,
+			status,
+			role: existing.role,
+			model: execution.actualModel,
+			workspace,
+			output: execution.finalText,
+			validation: {
+				validator: "minimal-read-only-v1",
+				passed: validationPassed,
+				evidence,
+			},
+			limitations,
+			nextActions:
+				status === "completed"
+					? []
+					: [status === "blocked" ? "Resolve the blocked reason before retrying" : "Inspect the run evidence; retry creates a new Task Run"],
+			reason,
+			sourceSession: existing.sourceSession,
+			createdAt: existing.createdAt,
+		});
+		persistRecord(runtime);
+	} catch (error) {
+		const existing = runtime.record.card;
+		const reason = error instanceof Error ? error.message : String(error);
+		runtime.record.card = makeCard({
+			taskId,
+			runId,
+			status: "failed",
+			role: existing.role,
+			model: params.model,
+			workspace: existing.workspace ?? { strategy: "read-only", cwd: params.cwd },
+			validation: { validator: "minimal-read-only-v1", passed: false, evidence: [`Supervisor failed to record Task Run: ${reason}`] },
+			limitations: ["Task Run state could not be finalized"],
+			nextActions: ["Inspect the Supervisor failure and start a new Task Run"],
+			reason,
+			sourceSession: existing.sourceSession,
+			createdAt: existing.createdAt,
+		});
+		persistRecord(runtime);
+	} finally {
+		activeTaskIds.delete(taskId);
+		notifyWaiters(runtime);
+		touchIdle();
 	}
+}
 
-	const card = makeCard({
-		taskId,
-		runId,
-		status,
-		role: roleName,
-		model: execution.actualModel,
-		workspace,
-		output: execution.finalText,
-		validation: {
-			validator: "minimal-read-only-v1",
-			passed: validationPassed,
-			evidence,
-		},
-		limitations,
-		nextActions:
-			status === "completed"
-				? []
-				: [status === "blocked" ? "Resolve the blocked reason before retrying" : "Inspect the run evidence; retry creates a new Task Run"],
-		reason,
-	});
-	writeTaskRecord(taskId, card, params);
-	return card;
+async function handleRun(params) {
+	const runtime = createTaskRun(params, "run");
+	if (!TERMINAL_STATUSES.has(runtime.record.card.status)) {
+		await waitForTerminal(runtime, undefined);
+	}
+	return cardView(runtime);
+}
+
+function handleStart(params) {
+	const runtime = createTaskRun(params, "start");
+	return cardView(runtime);
+}
+
+function handleStatus(params) {
+	const scope = makeScope(params.cwd);
+	const runtime = findRuntime(scope, params);
+	const sourceSession = normalizeSession(params.sourceSession);
+	if (!runtime) return notFoundCard(scope, params, "status");
+	auditAction(runtime, "status", sourceSession);
+	return cardView(runtime);
+}
+
+async function handleAwait(params) {
+	const scope = makeScope(params.cwd);
+	const runtime = findRuntime(scope, params);
+	const sourceSession = normalizeSession(params.sourceSession);
+	if (!runtime) return notFoundCard(scope, params, "await");
+	if (!params.internal) auditAction(runtime, "await", sourceSession);
+	const timeoutMs = parseTimeoutMs(params);
+	const { timedOut } = await waitForTerminal(runtime, timeoutMs);
+	return cardView(runtime, timedOut ? { timedOut: true } : {});
+}
+
+function handleList(params) {
+	const scope = makeScope(params.cwd);
+	const sourceSession = normalizeSession(params.sourceSession);
+	const runtimes = loadScopeRuntimes(scope);
+	for (const runtime of runtimes) {
+		auditAction(runtime, "list", sourceSession);
+	}
+	const tasks = runtimes.map((runtime) => cardView(runtime));
+	return {
+		tasks,
+		count: tasks.length,
+		scope: { workspaceIdentity: scope.workspaceIdentity },
+	};
 }
 
 async function handleRequest(request) {
@@ -532,6 +933,14 @@ async function handleRequest(request) {
 			return { protocol: PROTOCOL_VERSION, pid: process.pid, agentDir };
 		case "run":
 			return await handleRun(request.params ?? {});
+		case "start":
+			return handleStart(request.params ?? {});
+		case "status":
+			return handleStatus(request.params ?? {});
+		case "await":
+			return await handleAwait(request.params ?? {});
+		case "list":
+			return handleList(request.params ?? {});
 		case "shutdown":
 			setImmediate(() => shutdown());
 			return { ok: true };

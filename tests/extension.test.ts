@@ -62,15 +62,20 @@ describe("subagent 装配", () => {
 		assert.deepEqual([...tools.keys()], ["subagent"]);
 		const tool = tools.get("subagent");
 		assert.ok(tool?.parameters?.properties);
-		assert.deepEqual(Object.keys(tool.parameters.properties).sort(), ["action", "role", "task"]);
+		assert.deepEqual(
+			Object.keys(tool.parameters.properties).sort(),
+			["action", "role", "runId", "task", "taskId", "timeout", "timeoutMs"],
+		);
 		for (const oldField of ["agent", "tasks", "chain", "agentScope", "confirmProjectAgents", "cwd"]) {
 			assert.equal(oldField in tool.parameters.properties, false, `旧参数 ${oldField} 不应留在新契约里`);
 		}
 	});
 
-	test("description 说明只读 run 与 Result Card", () => {
+	test("description 说明 run/start/status/await/list 与 Result Card", () => {
 		const tool = load().tools.get("subagent");
-		assert.match(tool?.description ?? "", /run/);
+		for (const action of ["run", "start", "status", "await", "list"]) {
+			assert.match(tool?.description ?? "", new RegExp(action));
+		}
 		assert.match(tool?.description ?? "", /Result Card/i);
 	});
 
@@ -80,6 +85,7 @@ describe("subagent 装配", () => {
 		assert.equal(typeof handler, "function");
 		assert.equal(handler?.({ toolName: "bash", details: { status: "blocked" } }), undefined);
 		assert.equal(handler?.({ toolName: "subagent", details: { status: "completed" } }), undefined);
+		assert.equal(handler?.({ toolName: "subagent", details: { status: "running" } }), undefined);
 		assert.deepEqual(handler?.({ toolName: "subagent", details: { status: "blocked" } }), { isError: true });
 		assert.deepEqual(handler?.({ toolName: "subagent", details: { status: "failed" } }), { isError: true });
 	});
