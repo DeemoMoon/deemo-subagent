@@ -78,12 +78,18 @@ describe("subagent 装配", () => {
 				"model",
 				"parentRunId",
 				"parentTaskId",
+				"pin",
+				"pinned",
 				"provider",
 				"references",
 				"resultContract",
+				"retentionDays",
+				"retentionMode",
+				"retentionMs",
 				"reviewScope",
 				"role",
 				"runId",
+				"summaryOnly",
 				"target",
 				"targetRunId",
 				"targetTaskId",
@@ -101,7 +107,14 @@ describe("subagent 装配", () => {
 	test("注册 subagent_apply 工具并暴露 promote/integrate/cleanup", () => {
 		const tool = load().tools.get("subagent_apply");
 		assert.ok(tool?.parameters?.properties);
-		assert.deepEqual(Object.keys(tool.parameters.properties).sort(), ["action", "runId", "target", "taskId"]);
+		assert.deepEqual(Object.keys(tool.parameters.properties).sort(), [
+			"action",
+			"mode",
+			"runId",
+			"summaryOnly",
+			"target",
+			"taskId",
+		]);
 		for (const action of ["promote", "integrate", "cleanup"]) {
 			assert.match(tool?.description ?? "", new RegExp(action));
 		}

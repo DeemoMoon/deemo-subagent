@@ -183,6 +183,59 @@ try {
 	/* best effort */
 }
 
+function hardenPrivatePermissions(rootPath) {
+	if (!rootPath || !fs.existsSync(rootPath)) return;
+	let stat;
+	try {
+		stat = fs.lstatSync(rootPath);
+	} catch {
+		return;
+	}
+	if (stat.isSymbolicLink()) return;
+	if (stat.isDirectory()) {
+		try {
+			fs.chmodSync(rootPath, 0o700);
+		} catch {
+			/* best effort */
+		}
+		let entries = [];
+		try {
+			entries = fs.readdirSync(rootPath);
+		} catch {
+			return;
+		}
+		for (const entry of entries) hardenPrivatePermissions(path.join(rootPath, entry));
+		return;
+	}
+	if (stat.isFile()) {
+		const mode = (stat.mode & 0o111) !== 0 ? 0o700 : 0o600;
+		try {
+			fs.chmodSync(rootPath, mode);
+		} catch {
+			/* best effort */
+		}
+	}
+}
+
+function ensurePrivateDir(dirPath, root = stateDir) {
+	fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+	const resolvedRoot = path.resolve(root);
+	let current = path.resolve(dirPath);
+	while (current === resolvedRoot || current.startsWith(`${resolvedRoot}${path.sep}`)) {
+		try {
+			fs.chmodSync(current, 0o700);
+		} catch {
+			/* best effort */
+		}
+		if (current === resolvedRoot) break;
+		const parent = path.dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+}
+
+hardenPrivatePermissions(stateDir);
+
 // taskId -> runtime { taskId, scope, dir, record, waiters }
 const tasksById = new Map();
 const activeTaskIds = new Set();
@@ -251,6 +304,99 @@ function nowIso() {
 
 function normalizeSession(value) {
 	return typeof value === "string" && value.trim() ? value.trim() : "unknown";
+}
+
+function parseBooleanParam(value) {
+	if (typeof value === "boolean") return value;
+	if (typeof value === "number") return Number.isFinite(value) ? value !== 0 : undefined;
+	if (typeof value === "string") {
+		const normalized = value.trim().toLowerCase();
+		if (["true", "1", "yes", "on", "enable", "enabled"].includes(normalized)) return true;
+		if (["false", "0", "no", "off", "disable", "disabled"].includes(normalized)) return false;
+	}
+	return undefined;
+}
+
+function parseSummaryOnlyParam(params) {
+	if (!params || typeof params !== "object") return false;
+	const isSummaryModeString = (value) =>
+		typeof value === "string" && /^(?:summary|summary[-_ ]?only|only)$/i.test(value.trim());
+	for (const key of ["summaryOnly", "summary-only", "summary_only", "summaryMode", "summary_mode"]) {
+		const raw = params[key];
+		if (isSummaryModeString(raw)) return true;
+		const parsed = parseBooleanParam(raw);
+		if (parsed !== undefined) return parsed;
+	}
+	if (isSummaryModeString(params.retention)) return true;
+	const retention = params.retention;
+	if (retention && typeof retention === "object") {
+		for (const key of ["summaryOnly", "summary-only", "mode", "policy"]) {
+			const raw = retention[key];
+			if (isSummaryModeString(raw)) return true;
+			const parsed = parseBooleanParam(raw);
+			if (parsed !== undefined) return parsed;
+		}
+	}
+	if (params.summary !== undefined) {
+		if (isSummaryModeString(params.summary)) return true;
+		const parsed = parseBooleanParam(params.summary);
+		if (parsed !== undefined) return parsed;
+	}
+	const modeRaw = params.retentionMode ?? params.retention_mode ?? params.mode;
+	if (isSummaryModeString(modeRaw)) return true;
+	return false;
+}
+
+function resolveRetentionInfo(config, params) {
+	const dayMs = 24 * 60 * 60 * 1000;
+	const configured = config?.retention ?? {};
+	let ms = Number(configured.retentionMs ?? configured.ms);
+	if (!Number.isFinite(ms) || ms < 0) {
+		const days = Number(configured.retentionDays ?? configured.days);
+		ms = Number.isFinite(days) && days >= 0 ? days * dayMs : 14 * dayMs;
+	}
+	let explicitMs;
+	for (const candidate of [params?.retentionMs, params?.retention?.retentionMs, params?.retention?.ms]) {
+		if (candidate === undefined || candidate === null || candidate === "") continue;
+		const parsed = Number(candidate);
+		if (Number.isFinite(parsed) && parsed >= 0) {
+			explicitMs = parsed;
+			break;
+		}
+	}
+	let explicitDays;
+	for (const candidate of [
+		params?.retentionDays,
+		params?.logRetentionDays,
+		params?.retention?.retentionDays,
+		params?.retention?.days,
+	]) {
+		if (candidate === undefined || candidate === null || candidate === "") continue;
+		const parsed = Number(candidate);
+		if (Number.isFinite(parsed) && parsed >= 0) {
+			explicitDays = parsed;
+			break;
+		}
+	}
+	if (explicitMs !== undefined) ms = explicitMs;
+	else if (explicitDays !== undefined) ms = explicitDays * dayMs;
+	const maxRetentionDays = Number(configured.maxRetentionDays ?? configured.maxDays);
+	if (Number.isFinite(maxRetentionDays) && maxRetentionDays >= 1 && ms > maxRetentionDays * dayMs) {
+		ms = maxRetentionDays * dayMs;
+	}
+	const days = ms / dayMs;
+	return {
+		policy: `${days}-day`,
+		retentionDays: days,
+		days,
+		retentionMs: ms,
+		defaultRetentionDays: Number.isFinite(Number(configured.defaultRetentionDays))
+			? Number(configured.defaultRetentionDays)
+			: 14,
+		...(Number.isFinite(maxRetentionDays) && maxRetentionDays >= 1
+			? { maxRetentionDays, maxDays: maxRetentionDays }
+			: {}),
+	};
 }
 
 function resolveWorkspaceIdentity(cwd) {
@@ -837,11 +983,19 @@ function buildReviewPrompt(task, reviewContext) {
 
 function persistRecord(runtime) {
 	const dir = runtime.dir;
-	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-	try {
-		fs.chmodSync(dir, 0o700);
-	} catch {
-		/* best effort */
+	ensurePrivateDir(dir);
+	if (runtime.record.card && typeof runtime.record.card === "object") {
+		if (runtime.record.pinned !== undefined) runtime.record.card.pinned = Boolean(runtime.record.pinned);
+		if (runtime.record.summaryOnly !== undefined) runtime.record.card.summaryOnly = Boolean(runtime.record.summaryOnly);
+		if (runtime.record.retention !== undefined) {
+			runtime.record.card.retention = cloneJson(runtime.record.retention);
+			if (runtime.record.retention.retentionDays !== undefined) {
+				runtime.record.card.retentionDays = runtime.record.retention.retentionDays;
+			}
+			if (runtime.record.retention.retentionMs !== undefined) {
+				runtime.record.card.retentionMs = runtime.record.retention.retentionMs;
+			}
+		}
 	}
 	const file = path.join(dir, "task.json");
 	const tmp = path.join(
@@ -859,6 +1013,10 @@ function persistRecord(runtime) {
 		fs.chmodSync(file, 0o600);
 	} catch {
 		/* best effort */
+	}
+	const status = runtime.record.card?.status;
+	if (TERMINAL_STATUSES.has(status) || status === "suspended" || runtime.record.summaryPruned) {
+		hardenPrivatePermissions(runtime.dir);
 	}
 }
 
@@ -1230,6 +1388,16 @@ function loadRuntime(scope, taskId) {
 		generation: Number.isInteger(parsed.generation) ? parsed.generation : 0,
 		...(parsed.previousStatus ? { previousStatus: parsed.previousStatus } : {}),
 		...(parsed.cleanup ? { cleanup: parsed.cleanup } : {}),
+		...(parsed.pinned !== undefined || parsed.card?.pinned !== undefined
+			? { pinned: Boolean(parsed.pinned ?? parsed.card?.pinned) }
+			: {}),
+		...(parsed.summaryOnly !== undefined || parsed.card?.summaryOnly !== undefined
+			? { summaryOnly: Boolean(parsed.summaryOnly ?? parsed.card?.summaryOnly) }
+			: {}),
+		...(parsed.retention !== undefined || parsed.card?.retention !== undefined
+			? { retention: cloneJson(parsed.retention ?? parsed.card?.retention) }
+			: {}),
+		...(parsed.summaryPruned ? { summaryPruned: true } : {}),
 	};
 	const runtime = makeRuntime(scope, taskId, dir, record);
 	tasksById.set(taskId, runtime);
@@ -1265,8 +1433,14 @@ function loadScopeRuntimes(scope) {
 
 function cardView(runtime, extra = {}) {
 	const card = runtime.record.card;
+	const retentionInfo = runtime.record.retention ?? card.retention;
 	return {
 		...card,
+		pinned: Boolean(runtime.record.pinned ?? card.pinned),
+		summaryOnly: Boolean(runtime.record.summaryOnly ?? card.summaryOnly),
+		...(retentionInfo ? { retention: cloneJson(retentionInfo) } : {}),
+		...(retentionInfo?.retentionDays !== undefined ? { retentionDays: retentionInfo.retentionDays } : {}),
+		...(retentionInfo?.retentionMs !== undefined ? { retentionMs: retentionInfo.retentionMs } : {}),
 		...(card.approval ? { approval: { ...card.approval } } : {}),
 		...(card.cleanup
 			? {
@@ -3506,6 +3680,7 @@ function finalizeBlocked(runtime, reason, options = {}) {
 		createdAt: existing.createdAt ?? timestamp,
 	});
 	persistRecord(runtime);
+	applyRetentionPoliciesForRuntime(runtime, { sourceSession: existing.sourceSession ?? "summary-only" });
 	notifyWaiters(runtime);
 	return cardView(runtime);
 }
@@ -3902,6 +4077,7 @@ function finalizeNormal(runtime, exec, input, outcome) {
 	if (reviewedCommit) reviewedCommit.verificationEvidence = [...evidence];
 	persistRecord(runtime);
 	persistTerminalRecovery(runtime, exec, runtime.record.card);
+	applyRetentionPoliciesForRuntime(runtime, { sourceSession: existing.sourceSession ?? "summary-only" });
 	notifyWaiters(runtime);
 	return cardView(runtime);
 }
@@ -3945,6 +4121,7 @@ function finalizeFailed(runtime, exec, input, error) {
 	});
 	persistRecord(runtime);
 	persistTerminalRecovery(runtime, exec, runtime.record.card);
+	applyRetentionPoliciesForRuntime(runtime, { sourceSession: existing.sourceSession ?? "summary-only" });
 	notifyWaiters(runtime);
 	return cardView(runtime);
 }
@@ -3990,6 +4167,7 @@ function finalizeSuspended(runtime, exec, input, pauseResult) {
 	});
 	persistRecord(runtime);
 	persistTerminalRecovery(runtime, exec, runtime.record.card);
+	applyRetentionPoliciesForRuntime(runtime, { sourceSession: existing.sourceSession ?? "summary-only" });
 	notifyWaiters(runtime);
 	return cardView(runtime);
 }
@@ -4079,6 +4257,7 @@ function finalizeTerminated(runtime, exec, input, terminal) {
 	});
 	persistRecord(runtime);
 	persistTerminalRecovery(runtime, exec, runtime.record.card);
+	applyRetentionPoliciesForRuntime(runtime, { sourceSession: existing.sourceSession ?? "summary-only" });
 	notifyWaiters(runtime);
 	return cardView(runtime);
 }
@@ -5267,6 +5446,10 @@ function createTaskRun(params, action) {
 		maxTurns: config.budget.maxTurns,
 	};
 	const timeoutFields = { timeoutMs };
+	const pinned = parseBooleanParam(params.pin ?? params.pinned) ?? false;
+	const summaryOnly = parseSummaryOnlyParam(params);
+	const retention = resolveRetentionInfo(config, params);
+	const retentionFields = { pinned, summaryOnly, retention };
 	const parentModelRef = normalizeModelRef(params.parentModel ?? params.model);
 
 	const intent = detectReviewIntent(params, action, cwd, roleName);
@@ -5358,6 +5541,7 @@ function createTaskRun(params, action) {
 				...(inputExtra ?? {}),
 				...(selectionInfo?.selectionInput ?? {}),
 			},
+			...retentionFields,
 			card,
 			audit: [],
 		};
@@ -5685,6 +5869,7 @@ function createTaskRun(params, action) {
 			version: 1,
 			scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
 			input: selectionInput,
+			...retentionFields,
 			card,
 			audit: [],
 			approvals: [],
@@ -5734,6 +5919,7 @@ function createTaskRun(params, action) {
 			version: 1,
 			scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
 			input: selectionInput,
+			...retentionFields,
 			card,
 			audit: [],
 			approvals: [],
@@ -5802,6 +5988,7 @@ function createTaskRun(params, action) {
 		version: 1,
 		scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
 		input: selectionInput,
+		...retentionFields,
 		card,
 		audit: [],
 		approvals: [],
@@ -6273,26 +6460,347 @@ function executePromotion(runtime, approval, sourceSession) {
 	return cardView(runtime);
 }
 
-function performCleanupArtifacts(runtime, sourceSession) {
-	const runDir = path.resolve(runtime.dir, "run");
+function performCleanupArtifacts(runtime, sourceSession, options = {}) {
 	const taskRoot = path.resolve(runtime.dir);
-	if (runDir !== path.join(taskRoot, "run")) {
+	const scopesRootResolved = path.resolve(scopesRoot);
+	if (!taskRoot.startsWith(`${scopesRootResolved}${path.sep}`)) {
 		throw new Error("Refusing to cleanup a path outside Supervisor-owned Task Run storage");
 	}
-	const existed = fs.existsSync(runDir);
-	if (existed) fs.rmSync(runDir, { recursive: true, force: true });
+	const existing = runtime.record.card ?? {};
+	const workspaceInfo = existing.workspace ?? {};
+	const workspaceResolved = path.resolve(taskRoot, "workspace");
+	const worktreePath =
+		typeof workspaceInfo.worktree === "string" && workspaceInfo.worktree
+			? path.resolve(workspaceInfo.worktree)
+			: workspaceInfo.isolation === "git-worktree"
+				? workspaceResolved
+				: undefined;
+	if (
+		worktreePath &&
+		(worktreePath === workspaceResolved || worktreePath.startsWith(`${taskRoot}${path.sep}`)) &&
+		fs.existsSync(worktreePath)
+	) {
+		if (workspaceInfo.isolation === "git-worktree" && typeof workspaceInfo.repositoryRoot === "string") {
+			try {
+				runGit(workspaceInfo.repositoryRoot, ["worktree", "remove", "--force", worktreePath], {
+					allowFailure: true,
+				});
+			} catch {
+				/* fall back to direct Supervisor-owned path removal and prune below */
+			}
+		}
+	}
+	let entriesBefore = [];
+	try {
+		entriesBefore = fs.readdirSync(taskRoot);
+	} catch {
+		entriesBefore = [];
+	}
+	const removed = [];
+	const kept = [path.join(taskRoot, "task.json")];
+	for (const entry of entriesBefore) {
+		if (entry === "task.json") continue;
+		const full = path.join(taskRoot, entry);
+		if (fs.existsSync(full) || fs.existsSync(path.dirname(full))) {
+			removed.push(full);
+		}
+		fs.rmSync(full, { recursive: true, force: true });
+	}
+	let branchRemoved;
+	if (workspaceInfo.isolation === "git-worktree" && typeof workspaceInfo.repositoryRoot === "string") {
+		try {
+			runGit(workspaceInfo.repositoryRoot, ["worktree", "prune"], { allowFailure: true });
+		} catch {
+			/* best effort metadata cleanup */
+		}
+		const taskBranch = typeof workspaceInfo.branch === "string" ? workspaceInfo.branch.trim() : "";
+		const targetBranches = new Set(
+			[
+				existing.integration?.targetBranch,
+				existing.integration?.branch,
+				workspaceInfo.baseState?.branch,
+			].filter((value) => typeof value === "string" && value.trim()),
+		);
+		if (taskBranch && taskBranch.startsWith("subagent/") && !targetBranches.has(taskBranch)) {
+			try {
+				const removedBranch = runGit(workspaceInfo.repositoryRoot, ["branch", "-D", taskBranch], {
+					allowFailure: true,
+				});
+				if (removedBranch.ok) branchRemoved = taskBranch;
+			} catch {
+				/* branch cleanup is best effort; target branches are never touched */
+			}
+		}
+	}
+	if (existing.promotion?.status === "completed" && typeof existing.promotion?.target === "string") {
+		pushUnique(kept, existing.promotion.target);
+	}
+	if (existing.integration?.status === "completed") {
+		if (typeof existing.integration?.repositoryRoot === "string") {
+			pushUnique(kept, existing.integration.repositoryRoot);
+		}
+		if (typeof existing.integration?.targetLocation === "string") {
+			pushUnique(kept, existing.integration.targetLocation);
+		}
+	}
 	const cleanup = {
 		status: "completed",
 		action: "cleanup",
-		target: runDir,
-		removed: existed ? [runDir] : [],
-		kept: [path.join(taskRoot, "task.json")],
+		trigger: options.trigger ?? "explicit",
+		mode: options.mode ?? "full",
+		target: taskRoot,
+		removed,
+		kept,
+		...(branchRemoved ? { branchesRemoved: [branchRemoved] } : {}),
 		decidedBy: normalizeSession(sourceSession),
 		executedAt: nowIso(),
 		sideEffect: "controlled-delivery",
+		...(options.approvalRequestId ? { approvalRequestId: options.approvalRequestId } : {}),
+		...(options.retentionMs !== undefined
+			? {
+					retentionMs: options.retentionMs,
+					retentionDays: options.retentionMs / (24 * 60 * 60 * 1000),
+					policy: `${options.retentionMs / (24 * 60 * 60 * 1000)}-day`,
+				}
+			: {}),
 	};
 	runtime.record.cleanup = cleanup;
 	return cleanup;
+}
+
+function applySummaryOnlyPrivacy(runtime) {
+	const card = runtime.record.card ?? {};
+	const workspace = card.workspace ?? {};
+	const result = card.result ?? {};
+	const redactedWorkspace = {
+		strategy: workspace.strategy ?? "read-only",
+		cwd: workspace.cwd,
+		...(workspace.isolation ? { isolation: workspace.isolation } : {}),
+		detailsRetained: false,
+	};
+	if (workspace.target && card.promotion?.status === "completed") {
+		redactedWorkspace.target = workspace.target;
+	}
+	runtime.record.input = {
+		role: card.role,
+		cwd: workspace.cwd,
+		summaryOnly: true,
+		taskRedacted: true,
+		detailsRedacted: true,
+	};
+	runtime.record.card = {
+		...card,
+		summaryOnly: true,
+		workspace: redactedWorkspace,
+		result: {
+			output: result.output ?? "",
+			references: [],
+			artifacts: [],
+			commits: [],
+		},
+		artifacts: [],
+		commits: [],
+		references: [],
+		dependencies: [],
+		validation: {
+			validator: card.validation?.validator ?? "minimal-read-only-v1",
+			passed: Boolean(card.validation?.passed),
+			evidence: ["Detailed logs, session and Run Workspace removed by summary-only retention mode"],
+		},
+		limitations: [...(card.limitations ?? [])],
+		nextActions: [...(card.nextActions ?? [])],
+		cleanup: runtime.record.cleanup,
+	};
+	delete runtime.record.card.resultContract;
+	delete runtime.record.card.promotion;
+	delete runtime.record.card.integration;
+	delete runtime.record.card.approval;
+	delete runtime.record.card.sideEffect;
+	delete runtime.record.card.review;
+	delete runtime.record.card.candidateCommit;
+	delete runtime.record.card.reviewedCommit;
+}
+
+function maybeApplySummaryOnly(runtime, sourceSession = "summary-only") {
+	if (!runtime.record.summaryOnly) return false;
+	const status = runtime.record.card?.status;
+	if (!TERMINAL_STATUSES.has(status)) return false;
+	if (runtime.record.summaryPruned) return false;
+	runtime.record.summaryPruned = true;
+	const cleanup = performCleanupArtifacts(runtime, sourceSession, {
+		trigger: "summary-only",
+		mode: "summary-only",
+	});
+	applySummaryOnlyPrivacy(runtime);
+	runtime.record.card.cleanup = cleanup;
+	runtime.record.card.updatedAt = nowIso();
+	runtime.record.audit.push({
+		action: "summary-only:applied",
+		sessionId: normalizeSession(sourceSession),
+		timestamp: nowIso(),
+	});
+	persistRecord(runtime);
+	return true;
+}
+
+function runtimeRetentionMs(runtime, config) {
+	const configured = Number(config?.retention?.retentionMs ?? config?.retention?.ms);
+	if (Number.isFinite(configured) && configured >= 0) return configured;
+	const own = Number(runtime.record.retention?.retentionMs);
+	if (Number.isFinite(own) && own >= 0) return own;
+	return 14 * 24 * 60 * 60 * 1000;
+}
+
+function runtimeAgeBase(runtime, extraTimestamps = []) {
+	const card = runtime.record.card ?? {};
+	const raw = [card.createdAt, card.updatedAt, ...extraTimestamps];
+	const times = [];
+	for (const value of raw) {
+		if (typeof value === "number" && Number.isFinite(value)) times.push(value);
+		else if (typeof value === "string" && value.trim()) {
+			const parsed = Date.parse(value);
+			if (Number.isFinite(parsed)) times.push(parsed);
+		}
+	}
+	try {
+		const stat = fs.statSync(path.join(runtime.dir, "task.json"));
+		if (Number.isFinite(stat.mtimeMs)) times.push(stat.mtimeMs);
+	} catch {
+		/* task file may already be gone */
+	}
+	if (times.length === 0) return undefined;
+	return Math.min(...times);
+}
+
+function pruneForAutomaticRetention(runtime, { sourceSession, retentionMs, now = Date.now() }) {
+	const cleanup = performCleanupArtifacts(runtime, sourceSession, {
+		trigger: "automatic-retention",
+		mode: "full",
+		retentionMs,
+	});
+	const existing = runtime.record.card ?? {};
+	runtime.record.card = {
+		...existing,
+		cleanup,
+		updatedAt: new Date(now).toISOString(),
+	};
+	runtime.record.audit.push({
+		action: "retention-cleanup",
+		sessionId: normalizeSession(sourceSession),
+		timestamp: nowIso(),
+	});
+	persistRecord(runtime);
+	return true;
+}
+
+function applyRetentionPoliciesForRuntime(
+	runtime,
+	{ sourceSession = "automatic-retention", config, now = Date.now(), extraTimestamps = [] } = {},
+) {
+	const card = runtime.record.card ?? {};
+	const status = card.status;
+	if (!TERMINAL_STATUSES.has(status)) return false;
+	if (runtime.record.summaryOnly) {
+		return maybeApplySummaryOnly(runtime, sourceSession);
+	}
+	if (runtime.record.pinned) return false;
+	if (runtime.record.cleanup?.status === "completed") return false;
+	const effectiveConfig = config ?? loadSubagentConfig({ agentDir });
+	const retentionMs = runtimeRetentionMs(runtime, effectiveConfig);
+	const oldest = runtimeAgeBase(runtime, extraTimestamps);
+	if (oldest === undefined) return false;
+	if (now - oldest < retentionMs) return false;
+	return pruneForAutomaticRetention(runtime, { sourceSession, retentionMs, now });
+}
+
+function sweepExpiredTasks({ sourceSession = "automatic-retention", now = Date.now() } = {}) {
+	const config = loadSubagentConfig({ agentDir });
+	let cleaned = 0;
+	let scanned = 0;
+	if (!fs.existsSync(scopesRoot)) return { scanned, cleaned };
+	let scopeEntries = [];
+	try {
+		scopeEntries = fs.readdirSync(scopesRoot, { withFileTypes: true });
+	} catch {
+		return { scanned, cleaned };
+	}
+	for (const scopeEntry of scopeEntries) {
+		if (!scopeEntry.isDirectory()) continue;
+		const tasksDir = path.join(scopesRoot, scopeEntry.name, "tasks");
+		if (!fs.existsSync(tasksDir)) continue;
+		let taskEntries = [];
+		try {
+			taskEntries = fs.readdirSync(tasksDir, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const taskEntry of taskEntries) {
+			if (!taskEntry.isDirectory()) continue;
+			const taskId = taskEntry.name;
+			if (!isValidTaskId(taskId)) continue;
+			const dir = path.join(tasksDir, taskId);
+			const file = path.join(dir, "task.json");
+			if (!fs.existsSync(file)) continue;
+			let parsed;
+			try {
+				parsed = JSON.parse(fs.readFileSync(file, "utf-8"));
+			} catch {
+				continue;
+			}
+			const diskCard = parsed?.card ?? {};
+			const activeRuntime = tasksById.get(taskId);
+			const activeStatuses = new Set(["running", "queued", "awaiting-approval", "suspended"]);
+			if (activeStatuses.has(diskCard.status)) continue;
+			if (activeRuntime && activeStatuses.has(activeRuntime.record.card?.status)) continue;
+			scanned++;
+			let runtime =
+				activeRuntime && activeRuntime.scope.key === scopeEntry.name
+					? activeRuntime
+					: activeRuntime ??
+						loadRuntime(
+							{
+								agentDir,
+								workspaceIdentity: parsed?.scope?.workspaceIdentity ?? dir,
+								key: scopeEntry.name,
+							},
+							taskId,
+						);
+			if (!runtime) continue;
+			if (parsed?.pinned !== undefined || parsed?.card?.pinned !== undefined) {
+				runtime.record.pinned = Boolean(parsed.pinned ?? parsed.card?.pinned);
+			}
+			if (parsed?.summaryOnly !== undefined || parsed?.card?.summaryOnly !== undefined) {
+				runtime.record.summaryOnly = Boolean(parsed.summaryOnly ?? parsed.card?.summaryOnly);
+			}
+			if (parsed?.retention !== undefined || parsed?.card?.retention !== undefined) {
+				runtime.record.retention = cloneJson(parsed.retention ?? parsed.card?.retention);
+			}
+			if (runtime.record.card && typeof runtime.record.card === "object") {
+				if (typeof diskCard.createdAt === "string" && diskCard.createdAt) {
+					runtime.record.card.createdAt = diskCard.createdAt;
+				}
+				if (typeof diskCard.updatedAt === "string" && diskCard.updatedAt) {
+					runtime.record.card.updatedAt = diskCard.updatedAt;
+				}
+			}
+			const timestamps = [diskCard.createdAt, diskCard.updatedAt].filter(
+				(value) => typeof value === "string" && value.trim(),
+			);
+			try {
+				timestamps.push(fs.statSync(file).mtimeMs);
+			} catch {
+				/* ignore */
+			}
+			const applied = applyRetentionPoliciesForRuntime(runtime, {
+				sourceSession,
+				config,
+				now,
+				extraTimestamps: timestamps,
+			});
+			if (applied) cleaned++;
+		}
+	}
+	return { scanned, cleaned };
 }
 
 function resolveReviewedCommitRuntime(runtime, scope) {
@@ -6864,19 +7372,22 @@ async function handleApply(params) {
 					[...(runtime.record.approvals ?? [])].reverse().find((item) => item.previousStatus)?.previousStatus ??
 					"completed"
 				: status;
+		const summaryOnlyMode = parseSummaryOnlyParam(params);
 		const parameters = {
 			action: "cleanup",
 			taskId: runtime.taskId,
 			runId: runtime.record.card.runId,
 			target,
+			...(summaryOnlyMode ? { summaryOnly: true } : {}),
 		};
 		createApprovalRequest(runtime, {
 			action: "cleanup",
 			sideEffect: "controlled-delivery",
 			target,
 			summary: `Cleanup Task Run artifacts and persistent session for ${runtime.taskId}/${runtime.record.card.runId}`,
-			impact:
-				"Removes Supervisor-owned Run artifacts, session and staged workspace; retains Task record summary and never touches delivered project targets.",
+			impact: summaryOnlyMode
+				? "Removes Supervisor-owned logs, session, Run Workspace and detailed inputs while retaining only Task status and final summary; never touches delivered project targets."
+				: "Removes Supervisor-owned Run artifacts, session and staged workspace; retains Task record summary and never touches delivered project targets.",
 			parameters,
 			sourceSession,
 			previousStatus,
@@ -7011,7 +7522,17 @@ async function handleApprove(params) {
 	}
 
 	if (approval.action === "cleanup") {
-		const cleanup = performCleanupArtifacts(runtime, sourceSession);
+		const summaryOnlyMode = Boolean(approval.parameters?.summaryOnly);
+		const cleanup = performCleanupArtifacts(runtime, sourceSession, {
+			trigger: "explicit",
+			mode: summaryOnlyMode ? "summary-only" : "full",
+			approvalRequestId: approval.requestId,
+		});
+		if (summaryOnlyMode) {
+			runtime.record.summaryOnly = true;
+			runtime.record.summaryPruned = true;
+			applySummaryOnlyPrivacy(runtime);
+		}
 		const existing = runtime.record.card;
 		const previous =
 			approval.previousStatus && approval.previousStatus !== "awaiting-approval"
@@ -7028,6 +7549,7 @@ async function handleApprove(params) {
 			sideEffect: approval.sideEffect,
 			approval: publicApprovalView(approval),
 			cleanup,
+			...(summaryOnlyMode ? { summaryOnly: true } : {}),
 			updatedAt: nowIso(),
 			validation: { ...(existing.validation ?? {}), evidence },
 			nextActions: [],
@@ -7461,6 +7983,39 @@ function handleList(params) {
 	};
 }
 
+function handlePin(params) {
+	const scope = makeScope(params.cwd);
+	const runtime = findRuntime(scope, params);
+	const sourceSession = normalizeSession(params.sourceSession);
+	const action = typeof params.action === "string" ? params.action : "pin";
+	if (!runtime) return notFoundCard(scope, params, action);
+	let pinned;
+	if (action === "unpin") pinned = false;
+	else pinned = parseBooleanParam(params.pin ?? params.pinned) ?? true;
+	runtime.record.pinned = Boolean(pinned);
+	runtime.record.card = { ...runtime.record.card, pinned: Boolean(pinned) };
+	auditAction(runtime, pinned ? "pin" : "unpin", sourceSession);
+	return cardView(runtime);
+}
+
+function handleSummaryOnly(params) {
+	const scope = makeScope(params.cwd);
+	const runtime = findRuntime(scope, params);
+	const sourceSession = normalizeSession(params.sourceSession);
+	const action = typeof params.action === "string" ? params.action : "summary-only";
+	if (!runtime) return notFoundCard(scope, params, action);
+	const parsed = parseBooleanParam(params.summaryOnly ?? params["summary-only"] ?? params.enabled);
+	const summaryOnly = parsed !== undefined ? parsed : true;
+	runtime.record.summaryOnly = summaryOnly;
+	runtime.record.card = { ...runtime.record.card, summaryOnly };
+	if (summaryOnly) runtime.record.summaryPruned = false;
+	auditAction(runtime, summaryOnly ? "summary-only" : "summary-full", sourceSession);
+	if (summaryOnly) {
+		applyRetentionPoliciesForRuntime(runtime, { sourceSession, now: Date.now() });
+	}
+	return cardView(runtime);
+}
+
 function handleProviders(params) {
 	const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : process.cwd();
 	const result = listRegistry({
@@ -7501,6 +8056,11 @@ const IDENTITY_REQUIRED_METHODS = new Set([
 	"pause",
 	"resume",
 	"cancel",
+	"pin",
+	"unpin",
+	"summary",
+	"summary-only",
+	"summaryOnly",
 	"apply",
 	"approve",
 	"reject",
@@ -7523,6 +8083,13 @@ async function handleRequest(request) {
 		return handleHandshake(request.params ?? {});
 	}
 	assertRequestIdentity(request);
+	if (!["ping", "shutdown"].includes(request.method)) {
+		try {
+			sweepExpiredTasks({ sourceSession: "automatic-retention" });
+		} catch {
+			/* retention sweep is best effort and must not block control requests */
+		}
+	}
 	if (["run", "start", "status", "await", "list", "resume"].includes(request.method)) {
 		scheduleQueued();
 	}
@@ -7555,8 +8122,17 @@ async function handleRequest(request) {
 			return await handleResume(request.params ?? {});
 		case "cancel":
 			return await handleCancel(request.params ?? {});
+		case "pin":
+		case "unpin":
+			return handlePin(request.params ?? {});
+		case "summary":
+		case "summary-only":
+		case "summaryOnly":
+			return handleSummaryOnly(request.params ?? {});
 		case "apply":
 			return await handleApply(request.params ?? {});
+		case "sweep":
+			return sweepExpiredTasks({ sourceSession: request.params?.sourceSession ?? "automatic-retention" });
 		case "approve":
 			return await handleApprove(request.params ?? {});
 		case "reject":
@@ -7656,5 +8232,18 @@ server.listen(socketPath, () => {
 		/* best effort */
 	}
 	fs.writeFileSync(pidFile, `${process.pid}\n`, { encoding: "utf-8", mode: 0o600 });
+	try {
+		sweepExpiredTasks({ sourceSession: "automatic-retention" });
+	} catch {
+		/* startup retention sweep is best effort */
+	}
+	const retentionTimer = setInterval(() => {
+		try {
+			sweepExpiredTasks({ sourceSession: "automatic-retention" });
+		} catch {
+			/* periodic retention sweep is best effort */
+		}
+	}, 250);
+	retentionTimer.unref?.();
 	touchIdle();
 });

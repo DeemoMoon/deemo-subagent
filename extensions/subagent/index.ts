@@ -36,6 +36,9 @@ export interface ResultCard {
 	approval?: Record<string, unknown>;
 	cleanup?: Record<string, unknown>;
 	integration?: Record<string, unknown>;
+	pinned?: boolean;
+	summaryOnly?: boolean;
+	retention?: Record<string, unknown>;
 	workspace: {
 		strategy: string;
 		cwd: string;
@@ -98,10 +101,26 @@ interface ProvidersResult {
 
 const SubagentParams = Type.Object({
 	action: StringEnum(
-		["providers", "run", "review", "start", "status", "await", "list", "pause", "resume", "cancel"] as const,
+		[
+			"providers",
+			"run",
+			"review",
+			"start",
+			"status",
+			"await",
+			"list",
+			"pause",
+			"resume",
+			"cancel",
+			"pin",
+			"unpin",
+			"summary",
+			"summary-only",
+			"summaryOnly",
+		] as const,
 		{
 			description:
-				'Subagent action: "providers" lists the explicit Capability Bundles, Role Profiles and Provider Registry with Capability Probe results; "run" creates and waits, "review" explicitly creates an independent reviewer Task Run for a completed implementer candidate commit, "start" creates a background Task Run and returns its Task/Run ID immediately, "status"/"await" inspect one Task Run, "list" lists Task Runs in the current Task Scope, "pause" suspends a running Task Run after confirming the Pi session is saved, "resume" reopens the same Pi session and Run Workspace for a suspended Task Run, and "cancel" terminates the Executor process group and enters the terminal cancelled state.',
+				'Subagent action: "providers" lists the explicit Capability Bundles, Role Profiles and Provider Registry with Capability Probe results; "run" creates and waits, "review" explicitly creates an independent reviewer Task Run for a completed implementer candidate commit, "start" creates a background Task Run and returns its Task/Run ID immediately, "status"/"await" inspect one Task Run, "list" lists Task Runs in the current Task Scope, "pause" suspends a running Task Run after confirming the Pi session is saved, "resume" reopens the same Pi session and Run Workspace for a suspended Task Run, "cancel" terminates the Executor process group and enters the terminal cancelled state, "pin"/"unpin" protect a Task Run from automatic retention cleanup, and "summary-only" retains only status and final summary while removing detailed logs, session, Run Workspace and detailed input.',
 		},
 	),
 	role: Type.Optional(
@@ -190,16 +209,42 @@ const SubagentParams = Type.Object({
 		}),
 	),
 	timeout: Type.Optional(Type.Number({ description: "Alias for timeoutMs." })),
+	pin: Type.Optional(
+		Type.Boolean({
+			description:
+				"Pin the Task Run so automatic retention cleanup never removes its detailed logs, session or Run Workspace (run/start pin on create, pin action toggles).",
+		}),
+	),
+	pinned: Type.Optional(Type.Boolean({ description: "Alias for pin." })),
+	summaryOnly: Type.Optional(
+		Type.Boolean({
+			description:
+				"Retain only Task status and final summary for this Task Run; detailed logs, session, Run Workspace and detailed inputs are removed and skip retention waiting.",
+		}),
+	),
+	retentionMode: Type.Optional(
+		Type.String({ description: 'Retention mode: "full" (default) or "summary-only".' }),
+	),
+	retentionDays: Type.Optional(
+		Type.Number({ description: "Optional per-task detailed-log retention override in days (default 14 days, configurable in Pi agent directory)." }),
+	),
+	retentionMs: Type.Optional(
+		Type.Number({ description: "Optional per-task detailed-log retention override in milliseconds." }),
+	),
 });
 
 const SubagentApplyParams = Type.Object({
 	action: StringEnum(["promote", "integrate", "cleanup"] as const, {
 		description:
-			'Controlled delivery/apply action: "cleanup" removes Supervisor-owned Task Run artifacts/session after Approval Policy confirmation; "promote" and "integrate" are controlled-delivery entry points.',
+			'Controlled delivery/apply action: "cleanup" removes Supervisor-owned Task Run logs, session and Run Workspace after Approval Policy confirmation (optionally summary-only); "promote" and "integrate" are controlled-delivery entry points.',
 	}),
 	taskId: Type.Optional(Type.String({ description: "Stable Task ID returned by subagent start/run." })),
 	runId: Type.Optional(Type.String({ description: "Stable Task Run ID returned by subagent start/run." })),
 	target: Type.Optional(Type.String({ description: "Declared target for controlled delivery actions." })),
+	summaryOnly: Type.Optional(
+		Type.Boolean({ description: "With cleanup, retain only status and final summary after removing detailed logs, session, Run Workspace and input details." }),
+	),
+	mode: Type.Optional(Type.String({ description: 'Optional cleanup mode: "full" (default) or "summary-only".' })),
 });
 
 const TERMINAL_STATUSES = new Set([
@@ -422,6 +467,7 @@ export default function (pi: ExtensionAPI) {
 			"Tasks are scheduled with configurable defaults (4 running Executors per workspace, 8 per Supervisor, FIFO per workspace and round-robin across workspaces); suspended and awaiting-approval Runs do not occupy slots.",
 			"Delegation depth defaults to 1 and is explicitly allowed at most 2; models inherit the parent and may only narrow within Role Profile and parent budget bounds, and the actual Executor model is recorded.",
 			"Declare dependsOn to gate a downstream Task Run on successful, validated upstream Task Runs; downstream receives structured Result Cards, validation evidence and explicit artifact/commit references, never upstream stdout, logs or hidden history.",
+			"Detailed logs are retained for 14 days by default and automatically cleaned up per Task Scope; pin protects a Task Run from retention cleanup, summary-only retains only status and final summary, and explicit cleanup never deletes promoted or integrated target files.",
 			"Side Effects read and isolated-write run without per-file approval; controlled-delivery and external-action remain awaiting-approval until an active Pi UI confirms them.",
 			"Results are concise Result Cards (status, role, provider, workspace/session reference, result/artifact/commit references, candidate/Reviewed Commit handles, validation evidence, limitations, next actions).",
 		].join(" "),
@@ -516,8 +562,25 @@ export default function (pi: ExtensionAPI) {
 				}
 				if (params.dependsOn) payload.dependsOn = params.dependsOn;
 				if (params.references) payload.references = params.references;
+				if (params.pin !== undefined) payload.pin = params.pin;
+				if (params.pinned !== undefined) payload.pinned = params.pinned;
+				if (params.summaryOnly !== undefined) payload.summaryOnly = params.summaryOnly;
+				if (params.retentionMode !== undefined) payload.retentionMode = params.retentionMode;
+				if (params.retentionDays !== undefined) payload.retentionDays = params.retentionDays;
+				if (params.retentionMs !== undefined) payload.retentionMs = params.retentionMs;
 				const extras = params as Record<string, unknown>;
-				for (const key of ["refs", "artifactRefs", "commitRefs", "targetPath", "destination", "outputPath"]) {
+				for (const key of [
+					"refs",
+					"artifactRefs",
+					"commitRefs",
+					"targetPath",
+					"destination",
+					"outputPath",
+					"summary-only",
+					"summary",
+					"summaryMode",
+					"retention",
+				]) {
 					if (extras[key] !== undefined) payload[key] = extras[key];
 				}
 
@@ -672,7 +735,7 @@ export default function (pi: ExtensionAPI) {
 			"Execute controlled delivery or cleanup actions for a Delegated Task Run.",
 			"Side Effects read and isolated-write need no per-file approval; controlled-delivery and external-action require a single-use Approval Policy confirmation in an active Pi UI.",
 			'Use action "promote" to deliver a validated office Staged Artifact to its declared target after Approval Policy confirmation and Base State drift checks; target drift blocks and shows the current diff until re-confirmed, and no target is written without a single-use Approval Token.',
-			'Use action "cleanup" to remove Supervisor-owned Task Run artifacts/session after user confirmation; without an active Pi UI confirmation the Task Run remains awaiting-approval and nothing is deleted.',
+			'Use action "cleanup" to remove Supervisor-owned Task Run logs, session, Run Workspace and artifacts after user confirmation; without an active Pi UI confirmation the Task Run remains awaiting-approval and nothing is deleted, and cleanup never touches promoted or integrated target files.',
 			"Approval credentials are minted and consumed inside the Supervisor and are never returned to the model or reusable after resume, retry, or parameter changes.",
 			'"integrate" applies only an exact approved Reviewed Commit to its declared Base State target branch after Approval Policy confirmation, Base State and clean-workspace checks; target drift, dirty worktrees and conflicts are blocked without automatic rebase, merge, conflict resolution or force, and the Run Workspace is preserved.',
 		].join(" "),
@@ -701,6 +764,8 @@ export default function (pi: ExtensionAPI) {
 				if (params.taskId) payload.taskId = params.taskId;
 				if (params.runId) payload.runId = params.runId;
 				if (params.target) payload.target = params.target;
+				if (params.summaryOnly !== undefined) payload.summaryOnly = params.summaryOnly;
+				if (params.mode !== undefined) payload.mode = params.mode;
 
 				let card = (await callSupervisor(agentDir, "apply", payload)) as ResultCard;
 				if (card.status === "awaiting-approval" && card.approval?.status === "pending") {

@@ -20,6 +20,8 @@ export const DEFAULT_SCHEDULING = Object.freeze({
 export const HARD_MAX_DELEGATION_DEPTH = 2;
 export const DEFAULT_RUN_TIMEOUT_MS = 90_000;
 export const DEFAULT_SUMMARY_MAX_CHARS = 50_000;
+export const DEFAULT_RETENTION_DAYS = 14;
+export const DEFAULT_RETENTION_MS = DEFAULT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
 function isPlainObject(value) {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -668,6 +670,78 @@ export function loadSubagentConfig({ agentDir }) {
 			budgetRaw.summaryMaxChars,
 		) ?? DEFAULT_SUMMARY_MAX_CHARS;
 
+	const retentionRaw = isPlainObject(raw.retention) ? raw.retention : {};
+	const envRetentionMsRaw = process.env.PI_SUBAGENT_RETENTION_MS;
+	const envRetentionDaysRaw = process.env.PI_SUBAGENT_RETENTION_DAYS;
+	const envRetentionMs =
+		envRetentionMsRaw !== undefined && envRetentionMsRaw !== ""
+			? firstNonNegativeNumber(envRetentionMsRaw)
+			: undefined;
+	const envRetentionDays =
+		envRetentionDaysRaw !== undefined && envRetentionDaysRaw !== ""
+			? firstNonNegativeNumber(envRetentionDaysRaw)
+			: undefined;
+	const configuredRetentionMs = firstNonNegativeNumber(
+		retentionRaw.retentionMs,
+		retentionRaw.ms,
+		retentionRaw.durationMs,
+		retentionRaw.detailRetentionMs,
+		retentionRaw.logRetentionMs,
+		raw.retentionMs,
+		raw.logRetentionMs,
+		raw.detailRetentionMs,
+		defaultsRaw.retentionMs,
+		defaultsRaw.logRetentionMs,
+		limitsRaw.retentionMs,
+		limitsRaw.logRetentionMs,
+		budgetRaw.retentionMs,
+	);
+	const configuredRetentionDays = firstNonNegativeNumber(
+		retentionRaw.retentionDays,
+		retentionRaw.days,
+		retentionRaw.defaultDays,
+		retentionRaw.logRetentionDays,
+		retentionRaw.detailRetentionDays,
+		raw.retentionDays,
+		raw.logRetentionDays,
+		raw.defaultRetentionDays,
+		raw.detailRetentionDays,
+		defaultsRaw.retentionDays,
+		defaultsRaw.logRetentionDays,
+		defaultsRaw.defaultRetentionDays,
+		limitsRaw.retentionDays,
+		limitsRaw.logRetentionDays,
+		budgetRaw.retentionDays,
+	);
+	const configuredMaxRetentionDays = firstPositiveNumber(
+		retentionRaw.maxRetentionDays,
+		retentionRaw.maxDays,
+		raw.maxRetentionDays,
+		raw.maxLogRetentionDays,
+		defaultsRaw.maxRetentionDays,
+		limitsRaw.maxRetentionDays,
+	);
+	let retentionMs;
+	let retentionDays;
+	if (envRetentionMs !== undefined) {
+		retentionMs = envRetentionMs;
+		retentionDays = envRetentionMs / (24 * 60 * 60 * 1000);
+	} else if (envRetentionDays !== undefined) {
+		retentionDays = envRetentionDays;
+		retentionMs = envRetentionDays * 24 * 60 * 60 * 1000;
+	} else if (configuredRetentionMs !== undefined) {
+		retentionMs = configuredRetentionMs;
+		retentionDays = configuredRetentionMs / (24 * 60 * 60 * 1000);
+	} else if (configuredRetentionDays !== undefined) {
+		retentionDays = configuredRetentionDays;
+		retentionMs = configuredRetentionDays * 24 * 60 * 60 * 1000;
+	} else {
+		retentionDays = DEFAULT_RETENTION_DAYS;
+		retentionMs = DEFAULT_RETENTION_MS;
+	}
+	const maxRetentionDays =
+		configuredMaxRetentionDays !== undefined ? Math.max(1, configuredMaxRetentionDays) : undefined;
+
 	const maxTokens = firstPositiveNumber(
 		budgetRaw.maxTokens,
 		budgetRaw.maxTotalTokens,
@@ -772,6 +846,15 @@ export function loadSubagentConfig({ agentDir }) {
 			allowedModels: globalAllowedModels,
 			defaultModel,
 			maxCost,
+		},
+		retention: {
+			policy: `${retentionDays}-day`,
+			retentionDays,
+			days: retentionDays,
+			retentionMs,
+			defaultRetentionDays: DEFAULT_RETENTION_DAYS,
+			defaultRetentionMs: DEFAULT_RETENTION_MS,
+			...(maxRetentionDays !== undefined ? { maxRetentionDays, maxDays: maxRetentionDays } : {}),
 		},
 		roles,
 		sources,
@@ -919,6 +1002,9 @@ export function publicConfigView(config) {
 			allowedModels: [...(config.models.allowedModels ?? [])],
 			...(config.models.defaultModel ? { defaultModel: config.models.defaultModel } : {}),
 			...(config.models.maxCost !== undefined ? { maxCost: config.models.maxCost } : {}),
+		},
+		retention: {
+			...(config.retention ?? {}),
 		},
 		roles: Object.keys(config.roles ?? {}),
 		sources: [...(config.sources ?? [])],
