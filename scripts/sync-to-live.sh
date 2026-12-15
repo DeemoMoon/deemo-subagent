@@ -35,7 +35,7 @@ for arg in "$@"; do
 done
 
 # 运行时文件（SOURCE.md 也一起下发：它就放在代码旁边，改的人会看到）
-files=(index.ts agents.ts SOURCE.md)
+files=(index.ts agents.ts client.ts line.ts config.mjs capabilities.mjs identity.mjs recovery.mjs supervisor.mjs SOURCE.md)
 
 commit="$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 dirty=""

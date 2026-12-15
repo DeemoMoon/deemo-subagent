@@ -5,3 +5,5 @@
 **Considered Options**: 把任务只保存在父 Pi extension 进程内；继续使用一次性 `--mode json -p --no-session` 子进程；维护多个 Pi 版本的兼容 adapter。当前设计优先满足跨会话持久任务与可验证恢复，直接适配当前 Pi 版本。
 
 **Consequences**: 需要本机 IPC、协议和构建标识检查以及 `orphaned` 状态；父 Pi 会话离线不会中断任务，Supervisor 空闲时退出。Pi 升级后同步调整扩展和测试，不保留旧 Supervisor 协议。
+
+**Implementation**: 当前实现通过 `extensions/subagent/client.ts` + `supervisor.mjs` 提供按 Pi agent directory 隔离的 OS-local IPC 与真实 `--mode rpc` Executor，任务存储在 `subagent-supervisor/` 下；协议/构建握手、Recovery Evidence 与 orphaned 处理由 `identity.mjs` / `recovery.mjs` 完成。支持版本固定在仓库根目录 `.pi-version`（1.10.0），`scripts/check-pi-version.sh` 与真实 RPC 集成测试用于 Pi 升级同步检查。

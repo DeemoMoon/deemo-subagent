@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# 提交前跑单测（不 spawn 子进程、不访问网络，约 1 秒）。
+# 提交前做 shell 语法检查并跑完整测试（真实 Supervisor/Pi RPC；不访问外部网络，约数分钟）。
 #
 # 启用：git config core.hooksPath scripts/hooks
 # 临时跳过：git commit --no-verify
 set -euo pipefail
 
 repo="$(git rev-parse --show-toplevel)"
-echo "[pre-commit] 跑单测…"
+echo "[pre-commit] shell 语法检查与完整测试…"
+bash -n "$repo"/scripts/*.sh "$repo"/scripts/hooks/* "$repo"/tests/run.sh
 bash "$repo/tests/run.sh"

@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
-# 跑 subagent 的单测。
+# 跑 subagent 的完整测试（含真实 Supervisor / Pi RPC / 持久 session / Git worktree）。
 #
-# 和 web-tools 一样：扩展在 <agent-dir>/extensions 下，那里没有 node_modules，
-# 而 index.ts 会 import pi-agent-core / pi-ai 等。这里在临时目录搭一个
-# node_modules，把 extensions/ 与 tests/ 拷进去再跑 node --test。
+# 扩展在 <agent-dir>/extensions 下，那里没有 node_modules，而 index.ts 会 import
+# pi-agent-core / pi-ai 等。这里在临时目录搭一个 node_modules，把 extensions/ 与
+# tests/ 拷进去再跑 node --test。测试使用本地确定性模型 fixture，不访问外部网络。
 #
 #   bash tests/run.sh
-#
-# 只读：不改 ~/.pi/agent 下任何文件；不 spawn 子 agent；不访问网络。
 
 set -euo pipefail
 

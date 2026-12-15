@@ -10,15 +10,20 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
       - name: Install pinned pi runtime
-        run: npm install --global @earendil-works/pi-coding-agent@1.10.0
+        run: |
+          version="$(tr -d '[:space:]' < .pi-version)"
+          npm install --global "@earendil-works/pi-coding-agent@${version}"
       - name: Validate shell scripts
         run: |
-          bash -n scripts/*.sh scripts/hooks/*
-      - name: Run tests
+          bash -n scripts/*.sh scripts/hooks/* tests/run.sh
+      - name: Check pinned Pi version and upgrade checklist
+        run: bash scripts/check-pi-version.sh
+      - name: Run tests on current pinned Pi (real Supervisor + Pi RPC)
         run: bash tests/run.sh

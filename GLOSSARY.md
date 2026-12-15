@@ -1,6 +1,6 @@
 # Subagent Orchestration
 
-This target Pi-native architecture defines how the extension delegates bounded work to independent agents while making authority, isolation, and results explicit across coding and office tasks. It describes accepted design intent, not the capabilities of the current extension.
+This glossary defines how the implemented Pi-native v1 subagent extension delegates bounded work to independent agents while making authority, isolation, and results explicit across coding and office tasks. It describes the current extension contract and the vocabulary used by its tools, persisted Task Runs, and acceptance tests.
 
 ## Language
 

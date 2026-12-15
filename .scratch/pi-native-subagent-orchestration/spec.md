@@ -1,4 +1,4 @@
-Status: ready-for-agent
+Status: implemented (v1; verified by ticket 13)
 
 # Pi-native Subagent Orchestration
 
@@ -213,7 +213,7 @@ Status: ready-for-agent
 
 - 一个 **Delegated Task** 由 Role Profile、Authority Policy、Workspace Strategy、Result Contract、Approval Policy、Capability Requirement、任务输入和预算共同描述。
 - Role Profile 继续来自 Pi 的 Agent Markdown 发现机制；扩展校验角色专长、最大 Authority Policy、允许的 Capability Bundle/Workspace Strategy/Result Contract、允许的子角色、默认模型与预算。
-- 项目级 Role Profile 受项目确认保护；任何项目级能力、可执行工具或资源扩展都不能绕过确认。
+- v1 的 Role Profile 与配置只从内置定义和 Pi agent directory 读取；项目工作区文件不参与配置发现，因此不能静默扩大权限。若未来增加项目级 Role Profile / Bundle，首次使用必须经过显式确认并记录审计。
 - Task 可指定具体需求与约束；缺省属性从 Role Profile 继承；Task 只能收窄 Role Profile 与父任务策略，不能扩大。
 - 子角色默认不可使用 `subagent` 工具，默认最大委派深度 1；Role Profile 显式允许时最多 2，并由 Supervisor 强制校验。
 - 子任务默认继承父模型与 thinking level；Role Profile 可声明允许模型集合和默认模型；Task 只能在集合及父级预算内收窄选择；Supervisor 记录实际模型，模型不可用时在启动前 blocked，不做静默未知回退。
@@ -222,7 +222,7 @@ Status: ready-for-agent
 ### 4. Capability Bundles and Provider Registry
 
 - **Capability Bundle** 是显式、具名、可审查的 Input Resource、Pi tools 和 Provider 集合；Executor 不继承 ambient Pi extensions、skills、MCP 或全局 PATH 程序。
-- Bundle 来源仅限扩展内置、Pi agent directory 中的用户级配置，以及经首次确认的项目级 Pi 配置；只有被已启用 Bundle 引用的资源才能贡献 Provider。
+- Bundle 来源仅限扩展内置与 Pi agent directory 中的显式用户级配置；项目工作区配置不自动贡献 Bundle/Provider（未来若支持项目级配置，须经首次确认并审计）；只有被已启用 Bundle 引用的资源才能贡献 Provider。
 - 内置逻辑 Bundle：`code-read`、`code-change`、`research`、`local-artifacts`。前两者服务代码角色，后两者服务办公角色；v1 不提供自动发送、上传或提交类内置 Bundle。
 - **Provider Descriptor** 声明 Capability Requirement、格式/质量约束、验证方式、Side Effect、网络、凭证和成本要求；**Capability Probe** 在任务启动前确认当前可用性；**Provider Registry** 由 Supervisor 持有。
 - Task 声明 Capability Requirement，不写死工具名。父 agent 在合格候选中选择 Provider；缺失候选时 `start` 返回 blocked；多候选未指定时返回候选清单并等待选择；恰好一个候选时 Supervisor 可自动选择并记录；Run 创建后 Provider 固定。
@@ -300,7 +300,7 @@ Status: ready-for-agent
 ### 测试场景
 
 - 工具注册与 schema：两个公开工具的 action/参数被 Pi 接受；旧参数协议不被当作新契约；工具结果不改变其他工具。
-- Capability Bundle：未声明 Bundle 的 Pi extension、skill、MCP、PATH 程序不出现在 Registry 或 child allowlist；显式测试 Bundle 的资源可见；项目级 Bundle 触发确认。
+- Capability Bundle：未声明 Bundle 的 Pi extension、skill、MCP、PATH 程序不出现在 Registry 或 child allowlist；显式测试 Bundle 的资源可见；项目工作区文件不会静默进入 Registry 或 child allowlist。
 - Provider：缺候选 blocked、单候选自动记录、多候选要求选择、Probe 失败不启动、Run 前后 Provider 固定、Provider 工具只在被选中时注入。
 - Task lifecycle：run/start/status/await/list/cancel/pause/resume 状态转换；await 超时不取消；cancel 终止进程组且不可 resume；失败和取消不自动重试。
 - Session/恢复：pause 关闭 RPC 后 session 可用；resume 使用同一 session 和 Run Workspace；Supervisor 重启能验证存活；无法验证时标为 orphaned；不自动重跑。
@@ -337,3 +337,10 @@ Status: ready-for-agent
 - 本 spec 不依赖特定外部 agent CLI、Kimi 角色名或源码布局；借鉴的只是已在当前设计中独立成立的抽象原则。
 - 本 spec 不要求首版实现所有外部办公 Provider；`local-artifacts` 的能力由显式 Provider Bundle 决定，缺 Provider 时返回 blocked，不临时安装依赖或猜测转换结果。
 - 本 spec 的实现顺序可以按“真实 Pi RPC + Supervisor seam → 显式 Bundle/Provider → Run Workspace/交付 → 审批与恢复”拆分，但任何拆分都不得用 mock 替代最终 v1 的外部 seam 验收。
+
+## v1 实现与验收状态
+
+- 当前实现固定适配 `.pi-version` 中的 Pi 1.10.0；`scripts/check-pi-version.sh` 与 `.github/workflows/check.yml` 检查固定版本、shell 语法与当前 Pi 的真实 RPC 测试路径，Pi 升级时同步更新扩展、集成测试、文档和 `.pi-version`。
+- 公开工具契约为 `subagent`（`providers`、`run`、`review`、`start`、`status`、`await`、`list`、`pause`、`resume`、`cancel`、`pin`、`unpin`、`summary-only`）与 `subagent_apply`（`promote`、`integrate`、`cleanup`）；旧 `single`/`parallel`/`chain` 协议已移除。
+- 配置只从内置定义与 Pi agent directory 读取（Role Profile 的 `agents/*.md`、`subagent/config.json`、`subagent/bundles.json` 等）；项目工作区不参与配置发现，也不会静默扩大子 agent 权限。
+- `tests/v1-acceptance.test.ts` 通过公开工具 seam 使用确定性本地测试模型/Provider 组合代码与办公完整旅程，验证真实 Supervisor、真实 Pi RPC、持久 session、worktree/review/integration、staged artifact/promotion、审批、依赖、调度、恢复与保留行为；各 ticket 的场景测试继续保留。

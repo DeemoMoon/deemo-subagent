@@ -5,3 +5,5 @@
 **Considered Options**: 使用 child Pi 的默认发现和全局工具集合；在 Role Profile 中写死可执行文件名称；向 child 暴露一个泛化的万能 Provider 调用工具。显式 Bundle 和具名 Provider 让任务保持工具无关，同时保留选择权和可审计性。
 
 **Consequences**: Provider 必须有可验证 descriptor 和 probe；缺能力、候选不唯一或选择失效时在创建 Run 前返回 `blocked`。更换 Provider 必须创建新的 Task Run；新增工具链只需增加或替换 Provider 实现。
+
+**Implementation**: 内置逻辑 Bundle 为 `code-read`、`code-change`、`research`、`local-artifacts`，Registry 只由内置定义与 Pi agent directory 下的显式用户级配置（如 `subagent/bundles.json`）构造，不扫描 ambient extensions/skills/MCP/PATH 或项目工作区配置。选中的 Provider 通过 child Pi 的 `--tools` 与显式 `--extension`/`--skill`/输入资源注入，不存在万能 Provider 工具；Probe 在创建 Run 前执行并记录证据。

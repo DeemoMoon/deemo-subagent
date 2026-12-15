@@ -1,14 +1,12 @@
 /**
- * Pi-native subagent extension.
+ * Pi-native subagent extension (v1).
  *
- * Delegated Task control plane through the public `subagent` Pi tool:
- * on-demand local Supervisor over OS-local IPC, real Pi RPC Executor,
- * persistent Pi session, and Supervisor-owned Task/Task Run state scoped by
- * Pi agent directory + workspace identity. Ticket 02 adds start/status/await/
- * list, cross-parent-session persistence, source-session audit, non-cancelling
- * await timeouts, and non-context UI completion notifications. Ticket 04 adds
- * pause/resume/cancel/timeout lifecycle controls with suspended state,
- * process-group cancellation, and terminal-state guards.
+ * Delegated Task control plane through the public `subagent` and
+ * `subagent_apply` Pi tools: on-demand local Supervisor over OS-local IPC,
+ * real Pi RPC Executor, persistent Pi sessions, explicit Capability Bundles /
+ * Provider Registry, isolated Run Workspaces, approval-gated delivery,
+ * dependencies, scheduling, recovery, retention and cleanup. Task state is
+ * Supervisor-owned and scoped by Pi agent directory + workspace identity.
  */
 
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";

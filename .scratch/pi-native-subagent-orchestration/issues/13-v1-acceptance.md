@@ -4,10 +4,10 @@
 
 **Blocked by:** 01: Pi RPC 最小端到端链路; 02: 后台任务控制与 Task Scope; 03: 显式 Capability Bundle、Provider Registry 与选择; 04: 暂停、恢复、取消与超时生命周期; 05: Approval Policy、Approval Token 与受控副作用; 06: 日常办公 Staged Artifact、Promotion 与 Result Validator; 07: 代码 Run Workspace、候选 commit 与独立审查; 08: Approval-gated Integration; 09: 任务依赖与结构化结果引用; 10: 调度预算、模型约束与队列公平性; 11: Supervisor 重启、协议不匹配与 orphaned 恢复; 12: 保留期、隐私、清理与摘要模式
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 真实 Pi RPC 集成测试组合代码实现/review/integration 与办公 artifact/promotion 两条完整旅程
-- [ ] 公开工具 seam 覆盖生命周期、审批、工作区、验证、依赖、调度和恢复的关键行为
-- [ ] 测试不依赖网络或 live 模型；CI、shell 检查和 Pi 版本更新检查可用
-- [ ] README、spec、ADR、GLOSSARY 与最终行为一致，旧一次性 API 文档不再作为契约
-- [ ] 所有前序 ticket 的验收标准在组合场景中通过，无新增产品行为
+- [x] 真实 Pi RPC 集成测试组合代码实现/review/integration 与办公 artifact/promotion 两条完整旅程
+- [x] 公开工具 seam 覆盖生命周期、审批、工作区、验证、依赖、调度和恢复的关键行为
+- [x] 测试不依赖网络或 live 模型；CI、shell 检查和 Pi 版本更新检查可用
+- [x] README、spec、ADR、GLOSSARY 与最终行为一致，旧一次性 API 文档不再作为契约
+- [x] 所有前序 ticket 的验收标准在组合场景中通过，无新增产品行为
