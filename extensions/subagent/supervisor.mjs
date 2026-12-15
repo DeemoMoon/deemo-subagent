@@ -9,7 +9,10 @@
  * Ticket 02 adds Supervisor-owned persistent Task/Task Run state, Task Scope
  * isolation (Pi agent directory + workspace identity), cross-parent-session
  * start/status/await/list, source-session audit entries, and non-cancelling
- * await timeouts.
+ * await timeouts. Ticket 04 adds pause/resume/cancel/timeout lifecycle:
+ * suspended runs release the Executor after confirmed session save, resume
+ * reopens the same session and Run Workspace, cancellation terminates the
+ * process group after a grace period, and terminal states cannot resume.
  */
 
 import { spawn } from "node:child_process";
@@ -21,8 +24,21 @@ import * as path from "node:path";
 const PROTOCOL_VERSION = 1;
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const RPC_START_TIMEOUT_MS = 15_000;
+const RPC_CONTROL_TIMEOUT_MS = 15_000;
 const RPC_RUN_TIMEOUT_MS = 90_000;
 const SHUTDOWN_GRACE_MS = 5_000;
+const CANCEL_GRACE_MS = 5_000;
+const RESUME_PROMPT = "Continue the paused task from where it stopped.";
+
+function cancelGraceMs() {
+	const raw = Number(process.env.PI_SUBAGENT_CANCEL_GRACE_MS);
+	return Number.isFinite(raw) && raw >= 0 ? raw : CANCEL_GRACE_MS;
+}
+
+function defaultRunTimeoutMs() {
+	const raw = Number(process.env.PI_SUBAGENT_RUN_TIMEOUT_MS);
+	return Number.isFinite(raw) && raw > 0 ? raw : RPC_RUN_TIMEOUT_MS;
+}
 
 const TERMINAL_STATUSES = new Set([
 	"completed",
@@ -229,9 +245,23 @@ function persistRecord(runtime) {
 	}
 }
 
+function makeRuntime(scope, taskId, dir, record) {
+	return {
+		taskId,
+		scope,
+		dir,
+		record,
+		waiters: new Set(),
+		controlRequested: null,
+		controlWaiters: new Set(),
+		executor: undefined,
+		runPromise: undefined,
+	};
+}
+
 function registerRuntime(scope, taskId, record) {
 	const dir = taskDir(scope, taskId);
-	const runtime = { taskId, scope, dir, record, waiters: new Set() };
+	const runtime = makeRuntime(scope, taskId, dir, record);
 	tasksById.set(taskId, runtime);
 	persistRecord(runtime);
 	return runtime;
@@ -262,7 +292,7 @@ function loadRuntime(scope, taskId) {
 		card: parsed.card ?? {},
 		audit: Array.isArray(parsed.audit) ? parsed.audit : [],
 	};
-	const runtime = { taskId, scope, dir, record, waiters: new Set() };
+	const runtime = makeRuntime(scope, taskId, dir, record);
 	tasksById.set(taskId, runtime);
 	return runtime;
 }
@@ -406,47 +436,74 @@ function findRuntime(scope, params) {
 	return undefined;
 }
 
-function waitForExit(proc, timeoutMs) {
-	return new Promise((resolve) => {
-		if (proc.exitCode !== null || proc.signalCode !== null) {
-			resolve({ code: proc.exitCode, signal: proc.signalCode });
-			return;
+function delay(ms) {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function processGroupsEnabled() {
+	return process.platform !== "win32";
+}
+
+function killProcessGroup(pid, signal, proc) {
+	if (!pid) return false;
+	if (processGroupsEnabled()) {
+		try {
+			process.kill(-pid, signal);
+			return true;
+		} catch (error) {
+			if (error?.code === "ESRCH") return false;
 		}
-		const timer = setTimeout(() => {
-			proc.removeListener("close", onClose);
-			resolve(null);
-		}, timeoutMs);
-		const onClose = (code, signal) => {
-			clearTimeout(timer);
-			resolve({ code, signal });
-		};
-		proc.once("close", onClose);
-	});
+	}
+	try {
+		proc?.kill(signal);
+		return true;
+	} catch {
+		return false;
+	}
 }
 
-async function stopRpcChild(proc) {
-	if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
-	try {
-		proc.stdin.end();
-	} catch {
-		/* ignore */
+function isProcessGroupAlive(pid, proc) {
+	if (!pid) return false;
+	if (processGroupsEnabled()) {
+		try {
+			process.kill(-pid, 0);
+			return true;
+		} catch (error) {
+			if (error?.code === "EPERM") return true;
+			return false;
+		}
 	}
-	try {
-		proc.kill("SIGTERM");
-	} catch {
-		/* ignore */
-	}
-	const exited = await waitForExit(proc, SHUTDOWN_GRACE_MS);
-	if (exited) return;
-	try {
-		proc.kill("SIGKILL");
-	} catch {
-		/* ignore */
-	}
-	await waitForExit(proc, 2_000);
+	return Boolean(proc && proc.exitCode === null && proc.signalCode === null);
 }
 
-async function executeRpcRun({ agentDir: runAgentDir, cwd, task, model, thinkingLevel, roleProfile, bundle, runDir, runId }) {
+function findSessionFileInRunDir(runDir) {
+	if (!fs.existsSync(runDir)) return undefined;
+	const files = fs.readdirSync(runDir).filter((name) => name.endsWith(".jsonl"));
+	if (files.length === 0) return undefined;
+	return path.join(runDir, files[files.length - 1]);
+}
+
+function extractMessageText(message) {
+	const content = message?.content;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	return content
+		.filter((block) => block?.type === "text")
+		.map((block) => block.text ?? "")
+		.join("");
+}
+
+function createRpcExecutor({
+	runAgentDir,
+	cwd,
+	model,
+	thinkingLevel,
+	roleProfile,
+	bundle,
+	runDir,
+	runId,
+	existingSessionFile,
+}) {
 	const promptPath = path.join(runDir, "role-prompt.md");
 	fs.writeFileSync(promptPath, roleProfile.systemPrompt, { encoding: "utf-8", mode: 0o600 });
 
@@ -480,8 +537,14 @@ async function executeRpcRun({ agentDir: runAgentDir, cwd, task, model, thinking
 	const proc = spawn(invocation.command, invocation.args, {
 		cwd,
 		shell: false,
+		detached: processGroupsEnabled(),
 		stdio: ["pipe", "pipe", "pipe"],
 		env: childEnv,
+	});
+
+	let resolveClose;
+	const closePromise = new Promise((resolve) => {
+		resolveClose = resolve;
 	});
 
 	let stderr = "";
@@ -489,14 +552,21 @@ async function executeRpcRun({ agentDir: runAgentDir, cwd, task, model, thinking
 		stderr += chunk.toString();
 		if (stderr.length > 32_000) stderr = stderr.slice(-32_000);
 	});
+	proc.stdin?.on("error", () => {
+		/* child exited while writing a command */
+	});
 
 	let nextCommandId = 1;
 	const pendingResponses = new Map();
 	const eventWaiters = new Set();
 	let spawnError;
 	let closed = false;
+	let closeInfo;
 	let actualModel = { provider: model.provider, id: model.id };
+	let sessionFile = existingSessionFile;
 	let lastAssistantError;
+	let streamText = "";
+	let accumulatedText = "";
 
 	const emitEvent = (event) => {
 		for (const waiter of [...eventWaiters]) waiter(event);
@@ -518,9 +588,21 @@ async function executeRpcRun({ agentDir: runAgentDir, cwd, task, model, thinking
 			else resolve(record.data ?? {});
 			return;
 		}
+		if (record?.type === "message_start" && record.message?.role === "assistant") {
+			streamText = "";
+		}
+		if (record?.type === "message_update") {
+			const delta = record.assistantMessageEvent;
+			if (delta?.type === "text_delta" && typeof delta.delta === "string") streamText += delta.delta;
+		}
 		if (record?.type === "message_end" && record.message?.role === "assistant") {
 			if (record.message.stopReason === "error" || record.message.errorMessage) {
 				lastAssistantError = record.message.errorMessage || "Assistant turn failed";
+			}
+			const text = extractMessageText(record.message);
+			if (text.trim()) {
+				accumulatedText = accumulatedText ? `${accumulatedText}\n\n${text}` : text;
+				streamText = text;
 			}
 		}
 		emitEvent(record);
@@ -538,49 +620,63 @@ async function executeRpcRun({ agentDir: runAgentDir, cwd, task, model, thinking
 		pendingResponses.clear();
 		emitEvent({ type: "process_error", error });
 	});
-	proc.on("close", () => {
+	proc.on("close", (code, signal) => {
 		closed = true;
+		closeInfo = { code, signal };
 		const tail = stdoutAssembler.pending();
 		if (tail.trim()) stdoutAssembler.push("\n");
 		for (const { reject, timer } of pendingResponses.values()) {
 			clearTimeout(timer);
-			reject(new Error(closed ? "Pi RPC child exited before responding" : "Pi RPC child closed"));
+			reject(new Error("Pi RPC child exited before responding"));
 		}
 		pendingResponses.clear();
-		emitEvent({ type: "process_close" });
+		emitEvent({ type: "process_close", code, signal });
+		resolveClose(closeInfo);
 	});
 
-	const sendCommand = (type, payload = {}) =>
+	const sendCommand = (type, payload = {}, timeoutMs = RPC_START_TIMEOUT_MS) =>
 		new Promise((resolve, reject) => {
 			if (spawnError) {
 				reject(spawnError);
+				return;
+			}
+			if (closed) {
+				reject(new Error("Pi RPC child is closed"));
 				return;
 			}
 			const id = `cmd-${nextCommandId++}`;
 			const timer = setTimeout(() => {
 				pendingResponses.delete(id);
 				reject(new Error(`RPC command timed out: ${type}`));
-			}, RPC_START_TIMEOUT_MS);
+			}, timeoutMs);
 			pendingResponses.set(id, { resolve, reject, timer });
-			proc.stdin.write(`${JSON.stringify({ id, type, ...payload })}\n`);
+			try {
+				proc.stdin.write(`${JSON.stringify({ id, type, ...payload })}\n`);
+			} catch (error) {
+				clearTimeout(timer);
+				pendingResponses.delete(id);
+				reject(error);
+			}
 		});
 
 	const waitForEvent = (predicate, timeoutMs) => {
 		let cancel;
+		let timer;
 		const promise = new Promise((resolve, reject) => {
-			const timer = setTimeout(() => {
-				eventWaiters.delete(waiter);
-				reject(new Error(`Timed out waiting for Pi RPC event`));
-			}, timeoutMs);
 			const waiter = (event) => {
-				if (predicate(event)) {
-					clearTimeout(timer);
-					eventWaiters.delete(waiter);
-					resolve(event);
-				}
+				if (!predicate(event)) return;
+				if (timer) clearTimeout(timer);
+				eventWaiters.delete(waiter);
+				resolve(event);
 			};
+			if (typeof timeoutMs === "number") {
+				timer = setTimeout(() => {
+					eventWaiters.delete(waiter);
+					reject(new Error("Timed out waiting for Pi RPC event"));
+				}, timeoutMs);
+			}
 			cancel = () => {
-				clearTimeout(timer);
+				if (timer) clearTimeout(timer);
 				eventWaiters.delete(waiter);
 				resolve(undefined);
 			};
@@ -590,51 +686,607 @@ async function executeRpcRun({ agentDir: runAgentDir, cwd, task, model, thinking
 		return promise;
 	};
 
-	let sessionFile;
-	let finalText = "";
-	let failureReason;
+	const sendAbortFireAndForget = () => {
+		if (closed || spawnError) return;
+		try {
+			const id = `cmd-${nextCommandId++}`;
+			proc.stdin.write(`${JSON.stringify({ id, type: "abort" })}\n`);
+		} catch {
+			/* ignore */
+		}
+	};
+
+	const exec = {
+		proc,
+		pid: proc.pid,
+		closePromise,
+		sendCommand,
+		waitForEvent,
+		abortTurn: () => sendCommand("abort", {}, RPC_CONTROL_TIMEOUT_MS),
+		sendAbortFireAndForget,
+		captureState(state) {
+			if (state?.sessionFile) sessionFile = state.sessionFile;
+			if (state?.model?.provider && state?.model?.id) {
+				actualModel = { provider: state.model.provider, id: state.model.id };
+			}
+		},
+		resolveSessionFile() {
+			if (sessionFile && fs.existsSync(sessionFile)) return sessionFile;
+			if (!sessionFile) sessionFile = findSessionFileInRunDir(runDir);
+			return sessionFile;
+		},
+		getPartialText() {
+			if (accumulatedText && streamText && accumulatedText.endsWith(streamText)) return accumulatedText;
+			if (accumulatedText && streamText) return `${accumulatedText}\n\n${streamText}`;
+			return streamText || accumulatedText || "";
+		},
+		getLastAssistantError: () => lastAssistantError,
+		getSessionFile: () => sessionFile,
+		setSessionFile(value) {
+			if (value) sessionFile = value;
+		},
+		getActualModel: () => actualModel,
+		getStderr: () => stderr.trim(),
+		isClosed: () => closed,
+		getCloseInfo: () => closeInfo,
+	};
+	return exec;
+}
+
+async function confirmSessionSaved(sessionFile) {
+	if (!sessionFile) return { ok: false, reason: "Pi RPC did not report a session file" };
+	const deadline = Date.now() + 1_000;
+	let lastReason = "session file does not exist";
+	while (Date.now() < deadline) {
+		try {
+			if (fs.existsSync(sessionFile)) {
+				const stat = fs.statSync(sessionFile);
+				if (stat.size > 0) {
+					const content = fs.readFileSync(sessionFile, "utf-8");
+					const lines = content.split("\n").filter((line) => line.trim());
+					if (lines.length > 0) {
+						let header;
+						try {
+							header = JSON.parse(lines[0]);
+						} catch {
+							header = undefined;
+						}
+						if (header?.type === "session") {
+							if (lines.length >= 2) return { ok: true, bytes: stat.size };
+							lastReason = "session file has no persisted entries";
+						} else {
+							lastReason = "session file header is invalid";
+						}
+					} else {
+						lastReason = "session file is empty";
+					}
+				} else {
+					lastReason = "session file is empty";
+				}
+			} else {
+				lastReason = "session file does not exist";
+			}
+		} catch (error) {
+			lastReason = error instanceof Error ? error.message : String(error);
+		}
+		await delay(50);
+	}
+	return { ok: false, reason: lastReason };
+}
+
+async function shutdownGracefully(exec, graceMs = 3_000) {
+	if (!exec) return;
+	const proc = exec.proc;
+	const pid = exec.pid;
 	try {
-		const state = await sendCommand("get_state");
-		if (state?.sessionFile) sessionFile = state.sessionFile;
-		if (state?.model?.provider && state?.model?.id) {
-			actualModel = { provider: state.model.provider, id: state.model.id };
+		proc.stdin?.end();
+	} catch {
+		/* ignore */
+	}
+	let deadline = Date.now() + Math.min(graceMs, 2_000);
+	while (Date.now() < deadline && isProcessGroupAlive(pid, proc)) await delay(30);
+	if (isProcessGroupAlive(pid, proc)) {
+		killProcessGroup(pid, "SIGTERM", proc);
+		deadline = Date.now() + graceMs;
+		while (Date.now() < deadline && isProcessGroupAlive(pid, proc)) await delay(30);
+	}
+	if (isProcessGroupAlive(pid, proc)) {
+		killProcessGroup(pid, "SIGKILL", proc);
+		deadline = Date.now() + 2_000;
+		while (Date.now() < deadline && isProcessGroupAlive(pid, proc)) await delay(20);
+	}
+	await Promise.race([exec.closePromise, delay(1_000)]);
+}
+
+async function terminateProcessGroup(exec, graceMs = cancelGraceMs()) {
+	const proc = exec.proc;
+	const pid = exec.pid;
+	exec.sendAbortFireAndForget();
+	try {
+		proc.stdin?.end();
+	} catch {
+		/* ignore */
+	}
+	killProcessGroup(pid, "SIGTERM", proc);
+	const deadline = Date.now() + Math.max(0, graceMs);
+	while (Date.now() < deadline && isProcessGroupAlive(pid, proc)) await delay(30);
+	let forced = false;
+	if (isProcessGroupAlive(pid, proc)) {
+		forced = true;
+		killProcessGroup(pid, "SIGKILL", proc);
+		const killDeadline = Date.now() + 2_000;
+		while (Date.now() < killDeadline && isProcessGroupAlive(pid, proc)) await delay(20);
+	}
+	await Promise.race([exec.closePromise, delay(1_000)]);
+	return { forced, graceMs: Math.max(0, graceMs), pid };
+}
+
+function requestRuntimeControl(runtime, kind) {
+	const priority = { pause: 1, timeout: 2, cancel: 3 };
+	const current = runtime.controlRequested;
+	if (current && priority[current] >= priority[kind]) return;
+	runtime.controlRequested = kind;
+	for (const waiter of [...runtime.controlWaiters]) {
+		try {
+			waiter();
+		} catch {
+			/* ignore waiter errors */
+		}
+	}
+}
+
+function waitForSettledOrControl(runtime, settledPromise) {
+	if (runtime.controlRequested) return Promise.resolve({ kind: "control" });
+	let waiter;
+	const controlPromise = new Promise((resolve) => {
+		waiter = () => resolve({ kind: "control" });
+		runtime.controlWaiters.add(waiter);
+	});
+	return Promise.race([
+		settledPromise.then((event) => ({ kind: "settled", event })),
+		controlPromise,
+	]).finally(() => {
+		if (waiter) runtime.controlWaiters.delete(waiter);
+	});
+}
+
+function resolveRunTimeoutMs(input) {
+	const raw = input?.timeoutMs ?? input?.runTimeoutMs;
+	if (raw !== undefined && raw !== null) {
+		const parsed = Number(raw);
+		return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+	}
+	return defaultRunTimeoutMs();
+}
+
+function cardWorkspace(runtime, input, exec) {
+	const existing = runtime.record.card?.workspace ?? {};
+	const workspace = {
+		strategy: existing.strategy ?? "read-only",
+		cwd: existing.cwd ?? input?.cwd ?? process.cwd(),
+	};
+	const sessionFile = existing.sessionFile ?? exec?.resolveSessionFile();
+	if (sessionFile) workspace.sessionFile = sessionFile;
+	return workspace;
+}
+
+function pushUnique(list, value) {
+	if (value && !list.includes(value)) list.push(value);
+}
+
+function finalizeNormal(runtime, exec, input, outcome) {
+	const existing = runtime.record.card;
+	const workspace = cardWorkspace(runtime, input, exec);
+	const sessionFile = workspace.sessionFile;
+	const finalText = outcome.finalText ?? "";
+	const failureReason = outcome.failureReason;
+	const evidence = [];
+	const limitations = [];
+	evidence.push(
+		failureReason
+			? `Pi RPC child did not complete cleanly: ${failureReason}`
+			: "Pi RPC child completed after agent_settled",
+	);
+	if (sessionFile && fs.existsSync(sessionFile)) {
+		const size = fs.statSync(sessionFile).size;
+		evidence.push(`Persistent Pi session saved: ${sessionFile} (${size} bytes)`);
+		if (size <= 0) limitations.push("Persistent Pi session file is empty");
+	} else {
+		limitations.push("Persistent Pi session file was not found");
+	}
+	if (finalText.trim()) {
+		evidence.push(`Assistant response captured (${finalText.trim().length} chars)`);
+	} else {
+		limitations.push("Assistant response was empty");
+	}
+	const stderr = exec?.getStderr?.() ?? "";
+	if (stderr && failureReason) limitations.push(`Pi RPC stderr: ${stderr}`);
+
+	const validationPassed =
+		!failureReason &&
+		Boolean(finalText.trim()) &&
+		Boolean(sessionFile && fs.existsSync(sessionFile) && fs.statSync(sessionFile).size > 0);
+
+	let status = failureReason ? "failed" : "completed";
+	let reason = failureReason;
+	if (status === "completed" && !validationPassed) {
+		status = "blocked";
+		reason = `Result Validator rejected the Task Run: ${limitations.join("; ") || "missing evidence"}`;
+	}
+
+	runtime.record.card = makeCard({
+		taskId: existing.taskId,
+		runId: existing.runId,
+		status,
+		role: existing.role,
+		model: exec?.getActualModel?.() ?? input.model,
+		workspace,
+		output: finalText,
+		validation: {
+			validator: "minimal-read-only-v1",
+			passed: validationPassed,
+			evidence,
+		},
+		limitations,
+		nextActions:
+			status === "completed"
+				? []
+				: [
+						status === "blocked"
+							? "Resolve the blocked reason before retrying"
+							: "Inspect the run evidence; retry creates a new Task Run",
+					],
+		reason,
+		sourceSession: existing.sourceSession,
+		createdAt: existing.createdAt,
+	});
+	persistRecord(runtime);
+	notifyWaiters(runtime);
+	return cardView(runtime);
+}
+
+function finalizeFailed(runtime, exec, input, error) {
+	const existing = runtime.record.card;
+	const reason = error instanceof Error ? error.message : String(error);
+	const workspace = cardWorkspace(runtime, input, exec);
+	const evidence = [...(existing.validation?.evidence ?? [])];
+	evidence.push(`Task Run failed: ${reason}`);
+	const limitations = [...(existing.limitations ?? [])];
+	pushUnique(limitations, "Task Run did not complete");
+	runtime.record.card = makeCard({
+		taskId: existing.taskId,
+		runId: existing.runId,
+		status: "failed",
+		role: existing.role,
+		model: exec?.getActualModel?.() ?? input?.model ?? existing.model,
+		workspace,
+		output: existing.result?.output || exec?.getPartialText?.() || "",
+		validation: { validator: "minimal-read-only-v1", passed: false, evidence },
+		limitations,
+		nextActions: ["Inspect the failure reason and start a new Task Run"],
+		reason,
+		sourceSession: existing.sourceSession,
+		createdAt: existing.createdAt,
+	});
+	persistRecord(runtime);
+	notifyWaiters(runtime);
+	return cardView(runtime);
+}
+
+function finalizeSuspended(runtime, exec, input, pauseResult) {
+	const existing = runtime.record.card;
+	const workspace = cardWorkspace(runtime, input, exec);
+	if (pauseResult.sessionFile) workspace.sessionFile = pauseResult.sessionFile;
+	const output = existing.result?.output || exec?.getPartialText?.() || "";
+	const evidence = [...(existing.validation?.evidence ?? [])];
+	evidence.push(
+		`Paused after aborting the current Pi turn; Pi session saved: ${workspace.sessionFile} (${pauseResult.bytes} bytes)`,
+	);
+	const limitations = [...(existing.limitations ?? [])];
+	pushUnique(limitations, "Task Run is suspended; resume continues the same Pi session and Run Workspace");
+	runtime.record.card = makeCard({
+		taskId: existing.taskId,
+		runId: existing.runId,
+		status: "suspended",
+		role: existing.role,
+		model: exec?.getActualModel?.() ?? input.model ?? existing.model,
+		workspace,
+		output,
+		validation: { validator: "minimal-read-only-v1", passed: false, evidence },
+		limitations,
+		nextActions: ["Use resume to continue this Task Run"],
+		sourceSession: existing.sourceSession,
+		createdAt: existing.createdAt,
+	});
+	persistRecord(runtime);
+	notifyWaiters(runtime);
+	return cardView(runtime);
+}
+
+function finalizeTerminated(runtime, exec, input, terminal) {
+	const existing = runtime.record.card;
+	const workspace = cardWorkspace(runtime, input, exec);
+	const sessionFile = workspace.sessionFile;
+	const partial = exec?.getPartialText?.() || existing.result?.output || "";
+	const evidence = [...(existing.validation?.evidence ?? [])];
+	const limitations = [...(existing.limitations ?? [])];
+
+	if (terminal.kind === "timed-out") {
+		evidence.push(`Task Run timed out after ${terminal.timeoutMs}ms`);
+	} else {
+		evidence.push(
+			terminal.previousStatus === "suspended"
+				? "Cancel requested while suspended; no Executor process was running"
+				: "Cancel requested; sent graceful termination to the Executor process group",
+		);
+	}
+	if (terminal.termination) {
+		if (terminal.termination.forced) {
+			evidence.push(
+				`Process group ${terminal.termination.pid} did not exit within ${terminal.termination.graceMs}ms grace; SIGKILL sent to the process group`,
+			);
+		} else {
+			evidence.push(
+				`Process group ${terminal.termination.pid} terminated within ${terminal.termination.graceMs}ms grace`,
+			);
+		}
+	}
+	if (sessionFile && fs.existsSync(sessionFile)) {
+		const size = fs.statSync(sessionFile).size;
+		evidence.push(`Persistent Pi session retained: ${sessionFile} (${size} bytes)`);
+	} else {
+		pushUnique(limitations, "Persistent Pi session file was not found");
+	}
+	if (partial.trim()) {
+		evidence.push(`Partial output retained (${partial.trim().length} chars)`);
+		pushUnique(limitations, "Partial output retained");
+	} else {
+		pushUnique(limitations, "No output was captured before termination");
+	}
+	if (terminal.kind === "timed-out") {
+		pushUnique(limitations, "Task Run timed out");
+	} else {
+		pushUnique(limitations, "Task Run was cancelled");
+	}
+
+	const reason =
+		terminal.kind === "timed-out"
+			? `Task Run timed out after ${terminal.timeoutMs}ms`
+			: "Task Run cancelled";
+	runtime.record.card = makeCard({
+		taskId: existing.taskId,
+		runId: existing.runId,
+		status: terminal.kind,
+		role: existing.role,
+		model: exec?.getActualModel?.() ?? input?.model ?? existing.model,
+		workspace,
+		output: partial,
+		validation: { validator: "minimal-read-only-v1", passed: false, evidence },
+		limitations,
+		nextActions: ["Create a new Task Run to redo this work"],
+		reason,
+		sourceSession: existing.sourceSession,
+		createdAt: existing.createdAt,
+	});
+	persistRecord(runtime);
+	notifyWaiters(runtime);
+	return cardView(runtime);
+}
+
+async function pauseExecutor(runtime, exec) {
+	try {
+		await exec.abortTurn();
+	} catch (error) {
+		if (runtime.controlRequested && runtime.controlRequested !== "pause") return { ok: false, superseded: true };
+		const reason = error instanceof Error ? error.message : String(error);
+		return { ok: false, reason: `Pause failed while aborting the current Pi turn: ${reason}` };
+	}
+	if (runtime.controlRequested && runtime.controlRequested !== "pause") return { ok: false, superseded: true };
+
+	let state;
+	try {
+		state = await exec.sendCommand("get_state");
+	} catch (error) {
+		if (runtime.controlRequested && runtime.controlRequested !== "pause") return { ok: false, superseded: true };
+		const reason = error instanceof Error ? error.message : String(error);
+		return { ok: false, reason: `Pause failed while confirming Pi session state: ${reason}` };
+	}
+	exec.captureState(state);
+	if (runtime.controlRequested && runtime.controlRequested !== "pause") return { ok: false, superseded: true };
+
+	const sessionFile = state?.sessionFile ?? exec.getSessionFile() ?? exec.resolveSessionFile();
+	const confirmation = await confirmSessionSaved(sessionFile);
+	if (!confirmation.ok) {
+		return {
+			ok: false,
+			reason: `Pause could not confirm that the Pi session was saved: ${confirmation.reason}`,
+		};
+	}
+	if (runtime.controlRequested && runtime.controlRequested !== "pause") return { ok: false, superseded: true };
+	await shutdownGracefully(exec, 3_000);
+	return { ok: true, sessionFile, bytes: confirmation.bytes };
+}
+
+async function handleControlOutcome(runtime, exec, input, initialControl, timeoutMs) {
+	let control = runtime.controlRequested ?? initialControl;
+	while (true) {
+		const current = runtime.controlRequested ?? control;
+		if (current === "pause") {
+			const paused = await pauseExecutor(runtime, exec);
+			if (paused.ok) {
+				const latest = runtime.controlRequested ?? "pause";
+				if (latest === "pause") return finalizeSuspended(runtime, exec, input, paused);
+				control = latest;
+				continue;
+			}
+			if (paused.superseded) {
+				control = runtime.controlRequested ?? "cancel";
+				continue;
+			}
+			return finalizeFailed(runtime, exec, input, new Error(paused.reason));
+		}
+		const terminalKind = current === "timeout" && runtime.controlRequested !== "cancel" ? "timed-out" : "cancelled";
+		const termination = await terminateProcessGroup(exec, cancelGraceMs());
+		if (terminalKind === "timed-out") {
+			return finalizeTerminated(runtime, exec, input, {
+				kind: "timed-out",
+				timeoutMs,
+				termination,
+			});
+		}
+		return finalizeTerminated(runtime, exec, input, {
+			kind: "cancelled",
+			termination,
+			previousStatus: runtime.record.card.status,
+		});
+	}
+}
+
+function startRunLoop(runtime, input, prompt) {
+	activeTaskIds.add(runtime.taskId);
+	if (idleTimer) {
+		clearTimeout(idleTimer);
+		idleTimer = undefined;
+	}
+	runtime.controlRequested = null;
+	runtime.executor = undefined;
+	const promise = runLoop(runtime, input, prompt)
+		.catch((error) => {
+			if (!TERMINAL_STATUSES.has(runtime.record.card.status) && runtime.record.card.status !== "suspended") {
+				const existing = runtime.record.card;
+				const reason = error instanceof Error ? error.message : String(error);
+				const workspace = { ...(existing.workspace ?? { cwd: input?.cwd ?? process.cwd(), strategy: "read-only" }) };
+				runtime.record.card = makeCard({
+					taskId: existing.taskId,
+					runId: existing.runId,
+					status: "failed",
+					role: existing.role,
+					model: existing.model ?? input?.model,
+					workspace,
+					validation: { validator: "minimal-read-only-v1", passed: false, evidence: [`Supervisor failed to run Task Run: ${reason}`] },
+					limitations: ["Task Run state could not be finalized"],
+					nextActions: ["Inspect the Supervisor failure and start a new Task Run"],
+					reason,
+					sourceSession: existing.sourceSession,
+					createdAt: existing.createdAt,
+				});
+				persistRecord(runtime);
+				notifyWaiters(runtime);
+			}
+		})
+		.finally(() => {
+			runtime.runPromise = undefined;
+			runtime.executor = undefined;
+			activeTaskIds.delete(runtime.taskId);
+			notifyWaiters(runtime);
+			touchIdle();
+		});
+	runtime.runPromise = promise;
+	return promise;
+}
+
+async function runLoop(runtime, input, prompt) {
+	const { runId } = runtime.record.card;
+	const runDir = path.join(runtime.dir, "run");
+	fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
+	try {
+		fs.chmodSync(runDir, 0o700);
+	} catch {
+		/* best effort */
+	}
+
+	const roleProfile = BUILTIN_ROLES[input.role];
+	const bundle = READ_ONLY_BUNDLE;
+	if (!roleProfile) throw new Error(`Unknown Role Profile: ${input.role}`);
+	if (!input.model) throw new Error("No model selected for the Delegated Task");
+
+	const timeoutMs = resolveRunTimeoutMs(input);
+	let timeoutTimer;
+	let exec;
+
+	try {
+		exec = createRpcExecutor({
+			runAgentDir: agentDir,
+			cwd: input.cwd,
+			model: input.model,
+			thinkingLevel: input.thinkingLevel,
+			roleProfile,
+			bundle,
+			runDir,
+			runId,
+			existingSessionFile: runtime.record.card?.workspace?.sessionFile,
+		});
+		runtime.executor = exec;
+
+		if (runtime.controlRequested) {
+			return await handleControlOutcome(runtime, exec, input, runtime.controlRequested, timeoutMs);
 		}
 
-		const settledPromise = waitForEvent((event) => event?.type === "agent_settled", RPC_RUN_TIMEOUT_MS);
-		const promptResponse = await sendCommand("prompt", { message: task });
+		timeoutTimer = setTimeout(() => requestRuntimeControl(runtime, "timeout"), Math.max(0, timeoutMs));
+		timeoutTimer.unref?.();
+
+		const state = await exec.sendCommand("get_state");
+		exec.captureState(state);
+		await exec.sendCommand("set_auto_retry", { enabled: false });
+
+		if (runtime.controlRequested) {
+			return await handleControlOutcome(runtime, exec, input, runtime.controlRequested, timeoutMs);
+		}
+
+		const settledPromise = exec.waitForEvent((event) => event?.type === "agent_settled", undefined);
+		let promptResponse;
+		try {
+			promptResponse = await exec.sendCommand("prompt", { message: prompt });
+		} catch (error) {
+			settledPromise.catch(() => {});
+			settledPromise.cancel?.();
+			if (runtime.controlRequested) {
+				return await handleControlOutcome(runtime, exec, input, runtime.controlRequested, timeoutMs);
+			}
+			throw error;
+		}
 		const disposition = promptResponse?.disposition;
 		if (disposition === "handled") {
 			settledPromise.catch(() => {});
 			settledPromise.cancel?.();
-			failureReason = "Prompt was handled without starting an agent run";
-		} else {
-			const settled = await settledPromise;
-			if (settled?.aborted) failureReason = "Pi RPC run was aborted";
+			return finalizeNormal(runtime, exec, input, {
+				finalText: "",
+				failureReason: "Prompt was handled without starting an agent run",
+			});
 		}
 
-		const last = await sendCommand("get_last_assistant_text");
-		finalText = typeof last?.text === "string" ? last.text : "";
-		if (!failureReason && !finalText && lastAssistantError) failureReason = lastAssistantError;
+		const race = await waitForSettledOrControl(runtime, settledPromise);
+		if (race.kind === "control" || runtime.controlRequested) {
+			settledPromise.catch(() => {});
+			settledPromise.cancel?.();
+			return await handleControlOutcome(
+				runtime,
+				exec,
+				input,
+				race.control ?? runtime.controlRequested,
+				timeoutMs,
+			);
+		}
+
+		const settled = race.event;
+		let failureReason = settled?.aborted ? "Pi RPC run was aborted" : undefined;
+		const last = await exec.sendCommand("get_last_assistant_text");
+		const finalText = typeof last?.text === "string" ? last.text : "";
+		if (!failureReason && !finalText && exec.getLastAssistantError()) failureReason = exec.getLastAssistantError();
+		return finalizeNormal(runtime, exec, input, { finalText, failureReason });
 	} catch (error) {
-		failureReason = error instanceof Error ? error.message : String(error);
+		if (runtime.controlRequested) {
+			try {
+				return await handleControlOutcome(runtime, exec, input, runtime.controlRequested, timeoutMs);
+			} catch (controlError) {
+				return finalizeFailed(runtime, exec, input, controlError);
+			}
+		}
+		return finalizeFailed(runtime, exec, input, error);
 	} finally {
-		await stopRpcChild(proc);
+		if (timeoutTimer) clearTimeout(timeoutTimer);
+		if (exec && !exec.isClosed()) await shutdownGracefully(exec, 2_000);
 	}
-
-	if (!sessionFile) {
-		// Fall back to looking up the persisted session file in the run directory.
-		const files = fs.existsSync(runDir) ? fs.readdirSync(runDir).filter((name) => name.endsWith(".jsonl")) : [];
-		if (files.length > 0) sessionFile = path.join(runDir, files[files.length - 1]);
-	}
-
-	return {
-		status: failureReason ? "failed" : "completed",
-		failureReason,
-		actualModel,
-		sessionFile,
-		finalText,
-		stderr: stderr.trim(),
-	};
 }
 
 function validateTaskParams({ roleName, task, model, cwd }) {
@@ -672,11 +1324,15 @@ function createTaskRun(params, action) {
 	const model = params.model;
 	const thinkingLevel = typeof params.thinkingLevel === "string" ? params.thinkingLevel : undefined;
 	const sourceSession = normalizeSession(params.sourceSession);
+	const rawTimeout = params.timeoutMs ?? params.timeout;
+	const timeoutMs =
+		rawTimeout !== undefined && rawTimeout !== null ? parseTimeoutMs({ timeoutMs: rawTimeout }) : undefined;
 
 	const scope = makeScope(cwd);
 	const taskId = `task-${crypto.randomUUID()}`;
 	const runId = `run-${crypto.randomUUID()}`;
 	const baseWorkspace = { strategy: "read-only", cwd };
+	const input = { ...params, cwd, ...(timeoutMs !== undefined ? { timeoutMs } : {}) };
 
 	const blocked = validateTaskParams({ roleName, task, model, cwd });
 	if (blocked) {
@@ -727,156 +1383,133 @@ function createTaskRun(params, action) {
 	const record = {
 		version: 1,
 		scope: { agentDir: scope.agentDir, workspaceIdentity: scope.workspaceIdentity },
-		input: { ...params, cwd },
+		input,
 		card,
 		audit: [],
 	};
 	const runtime = registerRuntime(scope, taskId, record);
 	auditAction(runtime, action, sourceSession);
-
-	activeTaskIds.add(taskId);
-	if (idleTimer) {
-		clearTimeout(idleTimer);
-		idleTimer = undefined;
-	}
-	setImmediate(() => {
-		void runTask(runtime, {
-			role: roleName,
-			task,
-			cwd,
-			model,
-			thinkingLevel,
-			runId,
-		});
-	});
+	startRunLoop(runtime, input, task);
 	return runtime;
 }
 
-async function runTask(runtime, params) {
-	const { taskId, runId } = runtime.record.card;
-	const runDir = path.join(runtime.dir, "run");
-	fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
-	try {
-		fs.chmodSync(runDir, 0o700);
-	} catch {
-		/* best effort */
-	}
-
-	let execution;
-	try {
-		const roleProfile = BUILTIN_ROLES[params.role];
-		const bundle = READ_ONLY_BUNDLE;
-		execution = await executeRpcRun({
-			agentDir,
-			cwd: params.cwd,
-			task: params.task,
-			model: params.model,
-			thinkingLevel: params.thinkingLevel,
-			roleProfile,
-			bundle,
-			runDir,
-			runId,
+async function handlePause(params) {
+	const scope = makeScope(params.cwd);
+	const runtime = findRuntime(scope, params);
+	const sourceSession = normalizeSession(params.sourceSession);
+	if (!runtime) return notFoundCard(scope, params, "pause");
+	auditAction(runtime, "pause", sourceSession);
+	const status = runtime.record.card.status;
+	if (status === "suspended") return cardView(runtime);
+	if (status !== "running") {
+		return cardView(runtime, {
+			reason: `Cannot pause ${status} Task Run; pause only applies to running Task Runs`,
 		});
-	} catch (error) {
-		execution = {
-			status: "failed",
-			failureReason: error instanceof Error ? error.message : String(error),
-			actualModel: params.model,
-			sessionFile: undefined,
-			finalText: "",
-			stderr: "",
-		};
 	}
+	const runPromise = runtime.runPromise;
+	if (!runPromise) {
+		return cardView(runtime, { reason: "Cannot pause Task Run because no Executor is active" });
+	}
+	requestRuntimeControl(runtime, "pause");
+	await runPromise;
+	return cardView(runtime);
+}
 
-	try {
-		const existing = runtime.record.card;
-		const sessionFile = execution.sessionFile;
-		const workspace = { ...(existing.workspace ?? { cwd: params.cwd, strategy: "read-only" }) };
-		if (sessionFile) workspace.sessionFile = sessionFile;
-		const evidence = [];
-		const limitations = [];
+async function handleResume(params) {
+	const scope = makeScope(params.cwd);
+	const runtime = findRuntime(scope, params);
+	const sourceSession = normalizeSession(params.sourceSession);
+	if (!runtime) return notFoundCard(scope, params, "resume");
+	auditAction(runtime, "resume", sourceSession);
+	const card = runtime.record.card;
+	const status = card.status;
+	if (status !== "suspended") {
+		const reason = TERMINAL_STATUSES.has(status)
+			? `Cannot resume ${status} Task Run; redoing this work requires creating a new Task Run`
+			: `Cannot resume ${status} Task Run because only suspended Task Runs can be resumed`;
+		return cardView(runtime, { reason });
+	}
+	if (runtime.runPromise) return cardView(runtime, { reason: "Task Run is already running" });
 
-		evidence.push(
-			execution.failureReason
-				? `Pi RPC child did not complete cleanly: ${execution.failureReason}`
-				: "Pi RPC child completed after agent_settled",
+	const workspace = { ...(card.workspace ?? {}) };
+	const sessionFile = workspace.sessionFile;
+	const input = runtime.record.input ?? {};
+	if (!sessionFile || !fs.existsSync(sessionFile) || fs.statSync(sessionFile).size <= 0) {
+		return finalizeFailed(
+			runtime,
+			undefined,
+			input,
+			new Error("Cannot resume suspended Task Run: persistent Pi session file is missing or empty"),
 		);
-		if (sessionFile && fs.existsSync(sessionFile)) {
-			const size = fs.statSync(sessionFile).size;
-			evidence.push(`Persistent Pi session saved: ${sessionFile} (${size} bytes)`);
-			if (size <= 0) {
-				limitations.push("Persistent Pi session file is empty");
-			}
-		} else {
-			limitations.push("Persistent Pi session file was not found");
-		}
-		if (execution.finalText.trim()) {
-			evidence.push(`Assistant response captured (${execution.finalText.trim().length} chars)`);
-		} else {
-			limitations.push("Assistant response was empty");
-		}
-		if (execution.stderr && execution.status !== "completed") {
-			limitations.push(`Pi RPC stderr: ${execution.stderr}`);
-		}
-
-		const validationPassed =
-			execution.status === "completed" &&
-			Boolean(execution.finalText.trim()) &&
-			Boolean(sessionFile && fs.existsSync(sessionFile) && fs.statSync(sessionFile).size > 0);
-
-		let status = execution.status;
-		let reason = execution.failureReason;
-		if (status === "completed" && !validationPassed) {
-			status = "blocked";
-			reason = `Result Validator rejected the Task Run: ${limitations.join("; ") || "missing evidence"}`;
-		}
-
-		runtime.record.card = makeCard({
-			taskId,
-			runId,
-			status,
-			role: existing.role,
-			model: execution.actualModel,
-			workspace,
-			output: execution.finalText,
-			validation: {
-				validator: "minimal-read-only-v1",
-				passed: validationPassed,
-				evidence,
-			},
-			limitations,
-			nextActions:
-				status === "completed"
-					? []
-					: [status === "blocked" ? "Resolve the blocked reason before retrying" : "Inspect the run evidence; retry creates a new Task Run"],
-			reason,
-			sourceSession: existing.sourceSession,
-			createdAt: existing.createdAt,
-		});
-		persistRecord(runtime);
-	} catch (error) {
-		const existing = runtime.record.card;
-		const reason = error instanceof Error ? error.message : String(error);
-		runtime.record.card = makeCard({
-			taskId,
-			runId,
-			status: "failed",
-			role: existing.role,
-			model: params.model,
-			workspace: existing.workspace ?? { strategy: "read-only", cwd: params.cwd },
-			validation: { validator: "minimal-read-only-v1", passed: false, evidence: [`Supervisor failed to record Task Run: ${reason}`] },
-			limitations: ["Task Run state could not be finalized"],
-			nextActions: ["Inspect the Supervisor failure and start a new Task Run"],
-			reason,
-			sourceSession: existing.sourceSession,
-			createdAt: existing.createdAt,
-		});
-		persistRecord(runtime);
-	} finally {
-		activeTaskIds.delete(taskId);
-		notifyWaiters(runtime);
-		touchIdle();
 	}
+	const cwd = input.cwd ?? workspace.cwd ?? process.cwd();
+	const model = input.model ?? card.model;
+	if (!model) {
+		return finalizeFailed(
+			runtime,
+			undefined,
+			input,
+			new Error("Cannot resume suspended Task Run: original model is unavailable"),
+		);
+	}
+
+	const existing = runtime.record.card;
+	const evidence = [...(existing.validation?.evidence ?? [])];
+	evidence.push("Task Run resumed from suspended state; reopening the same Pi session and Run Workspace");
+	const limitations = (existing.limitations ?? []).filter(
+		(entry) => !String(entry).startsWith("Task Run is suspended"),
+	);
+	runtime.record.card = makeCard({
+		taskId: existing.taskId,
+		runId: existing.runId,
+		status: "running",
+		role: existing.role,
+		model: existing.model ?? model,
+		workspace: { ...workspace, strategy: workspace.strategy ?? "read-only", cwd },
+		output: existing.result?.output ?? "",
+		validation: {
+			validator: existing.validation?.validator ?? "minimal-read-only-v1",
+			passed: false,
+			evidence,
+		},
+		limitations,
+		nextActions: ["Use status or await to observe this Task Run"],
+		sourceSession: existing.sourceSession,
+		createdAt: existing.createdAt,
+	});
+	persistRecord(runtime);
+	const resumeInput = {
+		...input,
+		role: input.role ?? existing.role,
+		task: input.task ?? "",
+		cwd,
+		model,
+		thinkingLevel: input.thinkingLevel,
+	};
+	startRunLoop(runtime, resumeInput, RESUME_PROMPT);
+	return cardView(runtime);
+}
+
+async function handleCancel(params) {
+	const scope = makeScope(params.cwd);
+	const runtime = findRuntime(scope, params);
+	const sourceSession = normalizeSession(params.sourceSession);
+	if (!runtime) return notFoundCard(scope, params, "cancel");
+	auditAction(runtime, "cancel", sourceSession);
+	const status = runtime.record.card.status;
+	if (TERMINAL_STATUSES.has(status)) {
+		return cardView(runtime, { reason: `Cannot cancel ${status} Task Run; it is already terminal` });
+	}
+	const runPromise = runtime.runPromise;
+	if (status === "running" && runPromise) {
+		requestRuntimeControl(runtime, "cancel");
+		await runPromise;
+		return cardView(runtime);
+	}
+	return finalizeTerminated(runtime, runtime.executor, runtime.record.input ?? {}, {
+		kind: "cancelled",
+		previousStatus: status,
+	});
 }
 
 async function handleRun(params) {
@@ -941,6 +1574,12 @@ async function handleRequest(request) {
 			return await handleAwait(request.params ?? {});
 		case "list":
 			return handleList(request.params ?? {});
+		case "pause":
+			return await handlePause(request.params ?? {});
+		case "resume":
+			return await handleResume(request.params ?? {});
+		case "cancel":
+			return await handleCancel(request.params ?? {});
 		case "shutdown":
 			setImmediate(() => shutdown());
 			return { ok: true };

@@ -6,7 +6,9 @@
  * persistent Pi session, and Supervisor-owned Task/Task Run state scoped by
  * Pi agent directory + workspace identity. Ticket 02 adds start/status/await/
  * list, cross-parent-session persistence, source-session audit, non-cancelling
- * await timeouts, and non-context UI completion notifications.
+ * await timeouts, and non-context UI completion notifications. Ticket 04 adds
+ * pause/resume/cancel/timeout lifecycle controls with suspended state,
+ * process-group cancellation, and terminal-state guards.
  */
 
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -54,9 +56,9 @@ interface ListResult {
 }
 
 const SubagentParams = Type.Object({
-	action: StringEnum(["run", "start", "status", "await", "list"] as const, {
+	action: StringEnum(["run", "start", "status", "await", "list", "pause", "resume", "cancel"] as const, {
 		description:
-			'Subagent action: "run" creates and waits, "start" creates a background Task Run and returns its Task/Run ID immediately, "status"/"await" inspect one Task Run, and "list" lists Task Runs in the current Task Scope.',
+			'Subagent action: "run" creates and waits, "start" creates a background Task Run and returns its Task/Run ID immediately, "status"/"await" inspect one Task Run, "list" lists Task Runs in the current Task Scope, "pause" suspends a running Task Run after confirming the Pi session is saved, "resume" reopens the same Pi session and Run Workspace for a suspended Task Run, and "cancel" terminates the Executor process group and enters the terminal cancelled state.',
 	}),
 	role: Type.Optional(
 		Type.String({ description: 'Read-only Role Profile name. Default: "scout".' }),
@@ -65,7 +67,10 @@ const SubagentParams = Type.Object({
 	taskId: Type.Optional(Type.String({ description: "Stable Task ID returned by start/run." })),
 	runId: Type.Optional(Type.String({ description: "Stable Task Run ID returned by start/run." })),
 	timeoutMs: Type.Optional(
-		Type.Number({ description: "await timeout in milliseconds; timeout returns current state without cancelling." }),
+		Type.Number({
+			description:
+				"For await: timeout returns current state without cancelling. For run/start: Task Run execution timeout in milliseconds (timed-out is terminal and not retried).",
+		}),
 	),
 	timeout: Type.Optional(Type.Number({ description: "Alias for timeoutMs." })),
 });
@@ -213,7 +218,10 @@ export default function (pi: ExtensionAPI) {
 			"Delegate bounded Task Runs to an independent Pi-native subagent.",
 			'Use action "run" to create and await a read-only Role Profile, "start" to create a background Task Run and return stable Task/Run IDs immediately,',
 			'"status" and "await" to inspect a Task Run across parent sessions (await timeout returns current status without cancelling),',
-			'and "list" to list Task Runs in the current Task Scope.',
+			'"list" to list Task Runs in the current Task Scope,',
+			'"pause" to abort the current turn, confirm the Pi session is saved, and suspend the Task Run without occupying an Executor,',
+			'"resume" to reopen the same Pi session and Run Workspace for a suspended Task Run, and "cancel" to terminate the Executor process group into terminal cancelled.',
+			"Failed, timed-out, blocked, completed, and cancelled Task Runs cannot be resumed or retried automatically; redo with a new Task Run.",
 			"Results are concise Result Cards (status, role, workspace/session reference, validation evidence, limitations, next actions).",
 		].join(" "),
 		parameters: SubagentParams,
@@ -321,7 +329,7 @@ export default function (pi: ExtensionAPI) {
 			const statusColor =
 				card.status === "completed" || card.status === "complete-with-limitations"
 					? "success"
-					: card.status === "blocked" || card.status === "awaiting-approval"
+					: card.status === "blocked" || card.status === "awaiting-approval" || card.status === "suspended"
 						? "warning"
 						: card.status === "running" || card.status === "queued"
 							? "accent"
