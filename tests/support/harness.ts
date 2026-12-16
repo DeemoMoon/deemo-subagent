@@ -117,15 +117,22 @@ export function writePiSearchFixtures(agentDir: string): void {
 export function writeModelsConfig(agentDir: string, baseUrl: string) {
 	writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: {
 		testfixture: { api: "openai-completions", baseUrl, apiKey: "fixture-key", models: [MODEL] },
+		otherfixture: { api: "openai-completions", baseUrl, apiKey: "fixture-key", models: [{ ...MODEL, id: "other-model", name: "Other Fixture" }] },
 	} }));
 }
 
 export function sessionContext(cwd: string, baseUrl: string): any {
+	const primary = { ...MODEL, provider: "testfixture", api: "openai-completions", baseUrl };
+	const secondary = { ...MODEL, id: "other-model", name: "Other Fixture", provider: "otherfixture", api: "openai-completions", baseUrl };
+	const models = [primary, secondary];
 	return {
 		cwd,
-		model: { ...MODEL, provider: "testfixture", api: "openai-completions", baseUrl },
+		model: primary,
 		thinkingLevel: "off",
-		modelRegistry: { getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "fixture-key" }) },
+		modelRegistry: {
+			find: (provider: string, modelId: string) => models.find((model) => model.provider === provider && model.id === modelId),
+			getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "fixture-key" }),
+		},
 	};
 }
 

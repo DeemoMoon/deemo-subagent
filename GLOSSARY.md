@@ -8,7 +8,7 @@
 父 Pi 交给一个指定 **Role Profile** 的前台请求，生命周期不由其他会话接管。
 
 **Role Profile**:
-定义 **Delegated Task** 的职责、文件工具和工作区权限的命名角色。
+定义 **Delegated Task** 的职责、文件工具和工作区权限的命名角色。角色集由扩展固定；用户只能为其指定模型和思考档，不能新增角色或改工具。
 _Avoid_: Model Provider
 
 **Run Workspace**:

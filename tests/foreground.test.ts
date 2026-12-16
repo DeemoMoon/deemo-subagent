@@ -252,6 +252,80 @@ test("真实父 Pi 加载扩展并通过公开 schema 调用子 Pi", { timeout: 
 	assert.equal(existsSync(join(agentDir, "subagent-supervisor")), false);
 });
 
+test("配置的角色模型覆盖父 Pi 模型，未配置的角色继续继承", { timeout: 20_000 }, async (t) => {
+	const { agentDir, context, model } = await fixture(t, (_body, { writeText }) => writeText("configured-model-ok"));
+	writeFile(join(agentDir, "subagent.json"), JSON.stringify({ roles: { reviewer: { model: "otherfixture/other-model" } } }));
+	const tool = loadExtension().tools.get("subagent")!;
+
+	const reviewer = await tool.execute("cfg-reviewer", { role: "reviewer", task: "Review the change" }, undefined, undefined, context());
+	assert.equal(reviewer.details.status, "completed", reviewer.details.reason);
+	assert.equal(reviewer.details.model, "otherfixture/other-model");
+	assert.equal(model.requests.length, 1);
+	assert.equal(model.requests[0].model, "other-model");
+
+	const scout = await tool.execute("cfg-scout", { role: "scout", task: "Read the workspace" }, undefined, undefined, context());
+	assert.equal(scout.details.status, "completed", scout.details.reason);
+	assert.equal(scout.details.model, "testfixture/tracer-model");
+	assert.equal(model.requests.length, 2);
+	assert.equal(model.requests[1].model, "tracer-model");
+});
+
+test("配置错误时直接失败，不启动子 Pi", { timeout: 15_000 }, async (t) => {
+	const { agentDir, context, model } = await fixture(t, (_body, { writeText }) => writeText("must not run"));
+	const tool = loadExtension().tools.get("subagent")!;
+	const cases: Array<[string, string]> = [
+		["bad JSON", "{ roles: "],
+		["unknown role", JSON.stringify({ roles: { nobody: { model: "otherfixture/other-model" } } })],
+		["unknown top key", JSON.stringify({ role: {} })],
+		["unknown entry key", JSON.stringify({ roles: { scout: { models: "otherfixture/other-model" } } })],
+		["missing provider", JSON.stringify({ roles: { scout: { model: "tracer-model" } } })],
+		["bad thinking level", JSON.stringify({ roles: { scout: { thinkingLevel: "extreme" } } })],
+		["empty selection", JSON.stringify({ roles: { scout: {} } })],
+	];
+	for (const [label, text] of cases) {
+		writeFile(join(agentDir, "subagent.json"), text);
+		const result = await tool.execute(`bad-${label}`, { task: "Read the workspace" }, undefined, undefined, context());
+		assert.equal(result.details.status, "failed", label);
+		assert.match(result.details.reason ?? "", /subagent\.json/, label);
+	}
+	assert.equal(model.requests.length, 0);
+});
+
+test("配置了不存在的模型或缺少凭据时明确报错", { timeout: 15_000 }, async (t) => {
+	const { agentDir, context, model } = await fixture(t, (_body, { writeText }) => writeText("must not run"));
+	const tool = loadExtension().tools.get("subagent")!;
+
+	writeFile(join(agentDir, "subagent.json"), JSON.stringify({ roles: { reviewer: { model: "otherfixture/missing-model" } } }));
+	const unknown = await tool.execute("unknown-model", { role: "reviewer", task: "Review" }, undefined, undefined, context());
+	assert.equal(unknown.details.status, "failed");
+	assert.match(unknown.details.reason ?? "", /roles\.reviewer\.model.*not an available model/);
+
+	writeFile(join(agentDir, "subagent.json"), JSON.stringify({ roles: { reviewer: { model: "otherfixture/other-model" } } }));
+	const unauth = context();
+	unauth.modelRegistry.getApiKeyAndHeaders = async () => ({ ok: false, error: 'No API key found for "otherfixture"' });
+	const missingAuth = await tool.execute("missing-auth", { role: "reviewer", task: "Review" }, undefined, undefined, unauth);
+	assert.equal(missingAuth.details.status, "failed");
+	assert.match(missingAuth.details.reason ?? "", /roles\.reviewer\.model/);
+	assert.match(missingAuth.details.reason ?? "", /No API key found/);
+	assert.equal(model.requests.length, 0);
+});
+
+test("真实父 Pi 按角色配置把子 Pi 切到指定模型", { timeout: 15_000 }, async (t) => {
+	const { agentDir, cwd, model } = await fixture(t, (body, { callTool, writeText }) => {
+		if (!toolNames(body).includes("subagent")) return writeText("answer from the configured child");
+		const childResult = body.messages.find((message: any) => message.role === "tool");
+		if (childResult) writeText(`parent saw ${JSON.stringify(childResult.content)}`);
+		else callTool("subagent", { role: "reviewer", task: "Review the change" });
+	});
+	writeFile(join(agentDir, "subagent.json"), JSON.stringify({ roles: { reviewer: { model: "otherfixture/other-model" } } }));
+	const { finished } = launchParent(t, agentDir, cwd);
+	const { code, stdout, stderr } = await finished;
+	assert.equal(code, 0, stderr);
+	assert.equal(model.requests.length, 3);
+	assert.equal(model.requests[1].model, "other-model");
+	assert.match(stdout, /parent saw.*answer from the configured child/);
+});
+
 test("父 Pi 被终止后，进行中的子 Pi 模型连接会关闭", { timeout: 15_000 }, async (t) => {
 	const started = deferred();
 	const closed = deferred();

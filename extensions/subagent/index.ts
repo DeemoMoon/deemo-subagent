@@ -5,6 +5,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { runPi, type Outcome } from "./runner.ts";
 import { createCandidate, createWorktree, type Candidate, type Worktree } from "./worktree.ts";
+import { ConfigError, loadSubagentConfig, resolveChoice, splitModelRef, type SubagentConfig } from "./config.ts";
 
 const ROLES = {
 	scout: "Read the workspace, locate relevant code, and report concise findings with file references.",
@@ -20,7 +21,12 @@ const Parameters = Type.Object({
 	task: Type.String({ minLength: 1, maxLength: 16_000, description: "Task to execute." }),
 }, { additionalProperties: false });
 
-type Result = Outcome & { role: string; worktree?: string; candidate?: Candidate };
+type Result = Outcome & { role: string; model?: string; worktree?: string; candidate?: Candidate };
+
+/** 用户模型配置的位置：agent 目录根，不在扩展代码目录里，升级部署不会覆盖它。 */
+function configPath(): string {
+	return join(getAgentDir(), "subagent.json");
+}
 const DEFAULT_TIMEOUT_MS = 90_000;
 
 function timeoutMs(): number {
@@ -39,8 +45,8 @@ function waitForAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 const toPlainLine = (value: string) => value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ");
 const toDisplayText = (value: string) => value.split(/\r\n|\r|\n/).map(toPlainLine).join("\n");
 
-function result(role: string, outcome: Outcome, worktree?: Worktree, candidate?: Candidate) {
-	const details: Result = { role, ...outcome, ...(worktree ? { worktree: worktree.path } : {}), ...(candidate ? { candidate } : {}) };
+function result(role: string, outcome: Outcome, worktree?: Worktree, candidate?: Candidate, model?: string) {
+	const details: Result = { role, ...outcome, ...(model ? { model } : {}), ...(worktree ? { worktree: worktree.path } : {}), ...(candidate ? { candidate } : {}) };
 	const text = [outcome.status, candidate && `Candidate ${candidate.commit} (base ${candidate.base})`,
 		worktree && `Worktree: ${worktree.path}`, outcome.reason, outcome.output].filter(Boolean).join(" — ");
 	return { content: [{ type: "text" as const, text: toPlainLine(text) }], details };
@@ -69,8 +75,25 @@ export default function subagent(pi: ExtensionAPI) {
 			if (!task?.trim() || task.length > 16_000 || task.includes("\0")) {
 				return result(role, { status: "failed", reason: "Provide a nonempty task of at most 16000 characters without NUL bytes." });
 			}
-			if (!ctx.model) return result(role, { status: "failed", reason: "Select a model in the parent Pi first." });
-			if (signal?.aborted) return result(role, { status: "cancelled", reason: "Cancelled before starting Pi." });
+			let config: SubagentConfig;
+			try {
+				config = loadSubagentConfig(configPath(), Object.keys(ROLES));
+			} catch (error) {
+				if (error instanceof ConfigError) return result(role, { status: "failed", reason: error.message });
+				throw error;
+			}
+			const choice = resolveChoice(config.roles[role], ctx.thinkingLevel);
+			let model = ctx.model;
+			if (choice.modelRef) {
+				const { provider, modelId } = splitModelRef(choice.modelRef);
+				model = ctx.modelRegistry.find(provider, modelId);
+				if (!model) {
+					return result(role, { status: "failed", reason: `${configPath()}: roles.${role}.model ${JSON.stringify(choice.modelRef)} is not an available model.` });
+				}
+			}
+			if (!model) return result(role, { status: "failed", reason: "Select a model in the parent Pi, or configure one in subagent.json." });
+			const resolvedModel = `${model.provider}/${model.id}`;
+			if (signal?.aborted) return result(role, { status: "cancelled", reason: "Cancelled before starting Pi.", }, undefined, undefined, resolvedModel);
 			const controller = new AbortController();
 			let timedOut = false;
 			const timeout = setTimeout(() => { timedOut = true; controller.abort(new Error("Subagent task timed out.")); }, timeoutMs());
@@ -79,13 +102,16 @@ export default function subagent(pi: ExtensionAPI) {
 			let worktree: Worktree | undefined;
 			let outcome: Outcome | undefined;
 			try {
-				const auth = await waitForAbort(ctx.modelRegistry.getApiKeyAndHeaders(ctx.model), combined);
-				if (combined.aborted) return result(role, { status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled before starting Pi." });
-				if (!auth.ok) return result(role, { status: "failed", reason: auth.error });
+				const auth = await waitForAbort(ctx.modelRegistry.getApiKeyAndHeaders(model), combined);
+				if (combined.aborted) return result(role, { status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled before starting Pi." }, undefined, undefined, resolvedModel);
+				if (!auth.ok) {
+					const prefix = choice.modelRef ? `${configPath()}: roles.${role}.model ${JSON.stringify(choice.modelRef)}: ` : "";
+					return result(role, { status: "failed", reason: `${prefix}${auth.error}` }, undefined, undefined, resolvedModel);
+				}
 				const agentDir = getAgentDir();
 				if (role === "implementer") worktree = await createWorktree(ctx.cwd, agentDir, combined);
 				outcome = await runPi({
-					cwd: worktree?.path ?? ctx.cwd, toolBinDir: join(agentDir, "bin"), model: ctx.model, auth, thinkingLevel: ctx.thinkingLevel,
+					cwd: worktree?.path ?? ctx.cwd, toolBinDir: join(agentDir, "bin"), model, auth, thinkingLevel: choice.thinkingLevel,
 					instruction: ROLES[role as Role], task, writable: !!worktree, signal: combined,
 				});
 				if (combined.aborted) {
@@ -96,10 +122,10 @@ export default function subagent(pi: ExtensionAPI) {
 					return result(role, { status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled while creating a candidate commit." }, worktree, candidate);
 				}
 				if (worktree && outcome.status === "completed" && !candidate) outcome.reason = "No committable changes in the candidate worktree.";
-				return result(role, outcome, worktree, candidate);
+				return result(role, outcome, worktree, candidate, resolvedModel);
 			} catch (error) {
-				if (combined.aborted) return result(role, { status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled by the parent Pi session." }, worktree);
-				return result(role, { status: "failed", output: outcome?.output, reason: error instanceof Error ? error.message : String(error) }, worktree);
+				if (combined.aborted) return result(role, { status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled by the parent Pi session." }, worktree, undefined, resolvedModel);
+				return result(role, { status: "failed", output: outcome?.output, reason: error instanceof Error ? error.message : String(error) }, worktree, undefined, resolvedModel);
 			} finally {
 				clearTimeout(timeout);
 				active.delete(controller);
@@ -113,7 +139,8 @@ export default function subagent(pi: ExtensionAPI) {
 			const body = expanded ? toDisplayText(text) : toPlainLine(text).slice(0, 240);
 			const candidate = card.candidate ? `\nCandidate: ${toPlainLine(card.candidate.commit)}` : "";
 			const worktree = card.worktree ? `\nWorktree: ${toPlainLine(card.worktree)}` : "";
-			return new Text(`${status} ${card.role}${candidate}${worktree}${body ? `\n${body}` : ""}`, 0, 0);
+			const model = expanded && card.model ? `\nModel: ${toPlainLine(card.model)}` : "";
+			return new Text(`${status} ${card.role}${candidate}${worktree}${model}${body ? `\n${body}` : ""}`, 0, 0);
 		},
 	});
 }
