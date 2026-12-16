@@ -12,12 +12,12 @@ import {
 const MAX_MATCHES = 1_000;
 const MAX_OUTPUT = 256 * 1024;
 const FindParams = Type.Object({
-	pattern: Type.String({ description: "Glob pattern relative to the workspace." }),
+	pattern: Type.String({ description: "Glob pattern relative to the search directory." }),
 	path: Type.Optional(Type.String()),
 	limit: Type.Optional(Type.Number({ minimum: 1, maximum: MAX_MATCHES })),
 }, { additionalProperties: false });
 const GrepParams = Type.Object({
-	pattern: Type.String({ description: "Regular expression to search for." }),
+	pattern: Type.String({ description: "Search pattern (regex by default; literal when literal is true)." }),
 	path: Type.Optional(Type.String()),
 	glob: Type.Optional(Type.String()),
 	ignoreCase: Type.Optional(Type.Boolean()),

@@ -248,6 +248,17 @@ test("真实父 Pi 加载扩展并通过公开 schema 调用子 Pi", { timeout: 
 	const { code, stdout, stderr } = await finished;
 	assert.equal(code, 0, stderr);
 	assert.equal(model.requests.length, 3);
+	const schema = model.requests[0].tools.find((entry: any) => entry.function?.name === "subagent").function.parameters;
+	assert.match(schema.properties.role.description, /default: scout.*scout locates code.*planner plans changes.*reviewer reviews.*researcher synthesizes.*implementer edits a separate worktree/);
+	assert.deepEqual(schema.properties.role.enum, ["scout", "planner", "reviewer", "researcher", "implementer"]);
+	assert.deepEqual(schema.required, ["task"]);
+	assert.match(schema.properties.task.description, /self-contained/i);
+	const childTools = model.requests[1].tools.map((entry: any) => entry.function);
+	const find = childTools.find((tool: any) => tool.name === "find");
+	const grep = childTools.find((tool: any) => tool.name === "grep");
+	assert.match(find.parameters.properties.pattern.description, /relative to the search directory/);
+	assert.match(grep.parameters.properties.pattern.description, /regex.*literal/);
+	assert.match(JSON.stringify(model.requests[1].messages), /Locate relevant code and report concise findings with file references\./);
 	assert.match(stdout, /parent saw.*answer from the foreground child/);
 	assert.equal(existsSync(join(agentDir, "subagent-supervisor")), false);
 });

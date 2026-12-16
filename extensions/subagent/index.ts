@@ -8,17 +8,19 @@ import { createCandidate, createWorktree, type Candidate, type Worktree } from "
 import { ConfigError, loadSubagentConfig, resolveChoice, splitModelRef, type SubagentConfig } from "./config.ts";
 
 const ROLES = {
-	scout: "Read the workspace, locate relevant code, and report concise findings with file references.",
-	planner: "Inspect the workspace and produce a concrete implementation plan. Do not change files.",
-	reviewer: "Review the requested code. Report findings with file references and distinguish facts from risks.",
+	scout: "Locate relevant code and report concise findings with file references.",
+	planner: "Produce a concrete, ordered implementation plan. Do not change files.",
+	reviewer: "Review the requested code. Cite file locations and distinguish confirmed issues from possible risks.",
 	researcher: "Inspect local material and summarize the evidence and limitations.",
-	implementer: "Make the requested changes in your assigned worktree. Report the changes and tests you could not run. The parent will create the candidate commit; you cannot apply it to another worktree.",
+	implementer: "Make the requested changes only in the assigned worktree. Report what changed and what remains unverified. Leave the candidate commit to the parent.",
 } as const;
 
 type Role = keyof typeof ROLES;
 const Parameters = Type.Object({
-	role: Type.Optional(StringEnum(Object.keys(ROLES) as Role[], { description: "Role, defaults to scout." })),
-	task: Type.String({ minLength: 1, maxLength: 16_000, description: "Task to execute." }),
+	role: Type.Optional(StringEnum(Object.keys(ROLES) as Role[], {
+		description: "Role (default: scout): scout locates code; planner plans changes; reviewer reviews code or diffs; researcher synthesizes local sources; implementer edits a separate worktree.",
+	})),
+	task: Type.String({ minLength: 1, maxLength: 16_000, description: "Self-contained task." }),
 }, { additionalProperties: false });
 
 type Result = Outcome & { role: string; model?: string; worktree?: string; candidate?: Candidate };
@@ -66,7 +68,7 @@ export default function subagent(pi: ExtensionAPI) {
 	pi.registerTool<typeof Parameters, Result>({
 		name: "subagent",
 		label: "Subagent",
-		description: "Run a foreground Pi subagent in an independent context. Give it a role and a self-contained task. The implementer edits a separate worktree and returns a candidate commit, never applying it to your branch.",
+		description: "Delegate to a foreground Pi with its own context. The implementer returns a candidate commit without applying it.",
 		parameters: Parameters,
 		async execute(_id, { role = "scout", task }, signal, _onUpdate, ctx) {
 			if (typeof role !== "string" || !Object.hasOwn(ROLES, role)) {
