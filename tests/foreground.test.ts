@@ -260,7 +260,9 @@ test("真实父 Pi 加载扩展并通过公开 schema 调用子 Pi", { timeout: 
 	const { code, stdout, stderr } = await finished;
 	assert.equal(code, 0, stderr);
 	assert.equal(model.requests.length, 3);
-	const schema = model.requests[0].tools.find((entry: any) => entry.function?.name === "subagent").function.parameters;
+	const subagentTool = model.requests[0].tools.find((entry: any) => entry.function?.name === "subagent").function;
+	assert.match(subagentTool.description, /multiple subagent calls in one turn for independent tasks/i);
+	const schema = subagentTool.parameters;
 	assert.match(schema.properties.role.description, /default: scout.*scout locates code.*planner plans changes.*reviewer reviews.*researcher synthesizes.*implementer edits a separate worktree/);
 	assert.deepEqual(schema.properties.role.enum, ["scout", "planner", "reviewer", "researcher", "implementer"]);
 	assert.deepEqual(schema.required, ["task"]);
@@ -335,6 +337,89 @@ test("真实父 Pi 发布当前搜索和最近动作，最终结果不包含进�
 	assert.match(render(updates[2].partialResult, options, theme, ctx).render(100).join("\n"), /scout · Calling grep src/);
 	assert.match(render(updates[3].partialResult, options, theme, ctx).render(100).join("\n"), /Waiting for child Pi · Last: grep src \(completed\)/);
 	assert.deepEqual(render(done.result, { ...options, isPartial: false }, theme, ctx).render(100).map((line) => line.trimEnd()), ["completed scout", "Child report"]);
+});
+
+test("按配置限制未结束任务并排队，每个调用仍独立返回结果", { timeout: 15_000 }, async (t) => {
+	const ids = ["task-1", "task-2", "task-3", "task-4"];
+	const pending = new Map<string, { writeText: (text: string) => void }>();
+	const started = new Set<string>();
+	const waiters = new Map<string, () => void>();
+	const waitForStart = (id: string) => new Promise<void>((resolve) => {
+		if (started.has(id)) resolve();
+		else waiters.set(id, resolve);
+	});
+	const { agentDir, context, model } = await fixture(t, (body, controls) => {
+		const id = ids.find((value) => JSON.stringify(body.messages).includes(value));
+		assert.ok(id, "the child request contains its task id");
+		pending.set(id, controls);
+		started.add(id);
+		waiters.get(id)?.();
+		waiters.delete(id);
+	});
+	writeFile(join(agentDir, "subagent.json"), JSON.stringify({ limits: { maxTasks: 3, maxConcurrency: 2 } }));
+	const tool = loadExtension().tools.get("subagent")!;
+	const phases = new Map<string, string[]>();
+	const statuses = new Map<string, string[]>();
+	const calls = ids.map((task) => tool.execute(task, { task }, undefined, ({ details }: any) => {
+		const seen = phases.get(task) ?? [];
+		seen.push(details.phase);
+		phases.set(task, seen);
+		const seenStatus = statuses.get(task) ?? [];
+		seenStatus.push(details.status);
+		statuses.set(task, seenStatus);
+	}, context()));
+	await bounded(waitForStart("task-1"));
+	await bounded(waitForStart("task-2"));
+	const rejected = await calls[3];
+	assert.equal(rejected.details.status, "failed");
+	assert.match(rejected.details.reason, /Too many unfinished subagent tasks \(limit 3\)/);
+	assert.equal(phases.get("task-3")?.includes("queued"), true);
+	assert.equal(statuses.get("task-3")?.includes("queued"), true);
+	assert.equal(pending.has("task-3"), false);
+	assert.equal(model.requests.length, 2);
+	pending.get("task-1")!.writeText("first result");
+	await bounded(waitForStart("task-3"));
+	assert.equal(pending.has("task-3"), true);
+	pending.get("task-2")!.writeText("second result");
+	pending.get("task-3")!.writeText("third result");
+	const [first, second, third] = await Promise.all(calls.slice(0, 3));
+	assert.equal(first.details.status, "completed");
+	assert.equal(second.details.status, "completed");
+	assert.equal(third.details.status, "completed");
+	assert.match(first.details.output, /first result/);
+	assert.match(second.details.output, /second result/);
+	assert.match(third.details.output, /third result/);
+});
+
+test("排队中的调用被取消后不再启动", { timeout: 10_000 }, async (t) => {
+	const pending = new Map<string, { writeText: (text: string) => void }>();
+	const started = new Set<string>();
+	const waiters = new Map<string, () => void>();
+	const waitForStart = (id: string) => new Promise<void>((resolve) => {
+		if (started.has(id)) resolve();
+		else waiters.set(id, resolve);
+	});
+	const { agentDir, context, model } = await fixture(t, (body, controls) => {
+		const id = ["held", "queued"].find((value) => JSON.stringify(body.messages).includes(value));
+		assert.ok(id);
+		pending.set(id, controls);
+		started.add(id);
+		waiters.get(id)?.();
+		waiters.delete(id);
+	});
+	writeFile(join(agentDir, "subagent.json"), JSON.stringify({ limits: { maxTasks: 2, maxConcurrency: 1 } }));
+	const tool = loadExtension().tools.get("subagent")!;
+	const held = tool.execute("held", { task: "held" }, undefined, undefined, context());
+	await bounded(waitForStart("held"));
+	const abort = new AbortController();
+	const queued = tool.execute("queued", { task: "queued" }, abort.signal, undefined, context());
+	abort.abort();
+	const cancelled = await queued;
+	assert.equal(cancelled.details.status, "cancelled");
+	assert.equal(pending.has("queued"), false);
+	pending.get("held")!.writeText("held done");
+	assert.equal((await held).details.status, "completed");
+	assert.equal(model.requests.length, 1);
 });
 
 test("配置的角色模型覆盖父 Pi 模型，未配置的角色继续继承", { timeout: 20_000 }, async (t) => {

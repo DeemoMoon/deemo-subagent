@@ -25,12 +25,14 @@ const Parameters = Type.Object({
 }, { additionalProperties: false });
 
 type Result = Outcome & { role: string; model?: string; worktree?: string; candidate?: Candidate };
-type Phase = "preparing" | "creating-worktree" | "child" | "creating-candidate";
-type Progress = ChildActivity & { role: Role; status: "running"; phase: Phase };
+type Phase = "queued" | "preparing" | "creating-worktree" | "child" | "creating-candidate";
+type Progress = ChildActivity & { role: Role; status: "queued" | "running"; phase: Phase };
 type Details = Progress | Result;
+const isProgress = (details: Details): details is Progress => details.status === "queued" || details.status === "running";
 
 function progressText(progress: Progress): string {
 	const { phase, current, recent } = progress;
+	if (phase === "queued") return "Queued";
 	if (phase === "preparing") return "Preparing child Pi";
 	if (phase === "creating-worktree") return "Creating worktree";
 	if (phase === "creating-candidate") return "Creating candidate commit";
@@ -72,6 +74,35 @@ function result(role: string, outcome: Outcome, worktree?: Worktree, candidate?:
 
 export default function subagent(pi: ExtensionAPI) {
 	const active = new Set<AbortController>();
+	let outstanding = 0;
+	let running = 0;
+	const queue: Array<() => void> = [];
+	const releaseSlot = () => {
+		running--;
+		const next = queue.shift();
+		if (next) {
+			running++;
+			next();
+		}
+	};
+	const waitForSlot = (signal: AbortSignal) => new Promise<boolean>((resolve) => {
+		const waiter = () => {
+			signal.removeEventListener("abort", abort);
+			resolve(true);
+		};
+		const abort = () => {
+			const index = queue.indexOf(waiter);
+			if (index >= 0) queue.splice(index, 1);
+			signal.removeEventListener("abort", abort);
+			resolve(false);
+		};
+		queue.push(waiter);
+		if (signal.aborted) {
+			abort();
+			return;
+		}
+		signal.addEventListener("abort", abort, { once: true });
+	});
 	pi.on("session_shutdown", () => {
 		for (const controller of active) controller.abort();
 	});
@@ -84,7 +115,7 @@ export default function subagent(pi: ExtensionAPI) {
 	pi.registerTool<typeof Parameters, Details>({
 		name: "subagent",
 		label: "Subagent",
-		description: "Delegate to a foreground Pi with its own context. The implementer returns a candidate commit without applying it.",
+		description: "Delegate to a foreground Pi with its own context. Use multiple subagent calls in one turn for independent tasks; keep dependent steps sequential. The implementer returns a candidate commit without applying it.",
 		parameters: Parameters,
 		async execute(_id, { role = "scout", task }, signal, onUpdate, ctx) {
 			if (!isRole(role)) {
@@ -112,19 +143,34 @@ export default function subagent(pi: ExtensionAPI) {
 			if (!model) return result(role, { status: "failed", reason: "Select a model in the parent Pi, or configure one in subagent.json." });
 			const resolvedModel = `${model.provider}/${model.id}`;
 			if (signal?.aborted) return result(role, { status: "cancelled", reason: "Cancelled before starting Pi.", }, undefined, undefined, resolvedModel);
+			if (outstanding >= config.limits.maxTasks) {
+				return result(role, { status: "failed", reason: `Too many unfinished subagent tasks (limit ${config.limits.maxTasks}); wait for one to finish.` }, undefined, undefined, resolvedModel);
+			}
+			outstanding++;
 			const controller = new AbortController();
-			let timedOut = false;
-			const timeout = setTimeout(() => { timedOut = true; controller.abort(new Error("Subagent task timed out.")); }, timeoutMs());
 			const combined = AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]);
 			active.add(controller);
+			let timedOut = false;
+			let timeout: ReturnType<typeof setTimeout> | undefined;
+			let slotHeld = false;
 			let worktree: Worktree | undefined;
 			let outcome: Outcome | undefined;
 			const publish = (phase: Phase, activity?: ChildActivity) => {
 				if (!onUpdate || combined.aborted) return;
-				const details: Progress = { role, status: "running", phase, ...activity };
+				const details: Progress = { role, status: phase === "queued" ? "queued" : "running", phase, ...activity };
 				onUpdate({ content: [{ type: "text", text: `${role} · ${progressText(details)}` }], details });
 			};
 			try {
+				if (running < config.limits.maxConcurrency) {
+					running++;
+					slotHeld = true;
+				} else {
+					publish("queued");
+					slotHeld = await waitForSlot(combined);
+					if (!slotHeld) return result(role, { status: "cancelled", reason: "Cancelled while waiting for a concurrency slot." }, undefined, undefined, resolvedModel);
+				}
+				if (combined.aborted) return result(role, { status: "cancelled", reason: "Cancelled before starting Pi." }, undefined, undefined, resolvedModel);
+				timeout = setTimeout(() => { timedOut = true; controller.abort(new Error("Subagent task timed out.")); }, timeoutMs());
 				publish("preparing");
 				const auth = await waitForAbort(ctx.modelRegistry.getApiKeyAndHeaders(model), combined);
 				if (combined.aborted) return result(role, { status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled before starting Pi." }, undefined, undefined, resolvedModel);
@@ -160,21 +206,24 @@ export default function subagent(pi: ExtensionAPI) {
 				if (combined.aborted) return result(role, { status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled by the parent Pi session." }, worktree, undefined, resolvedModel);
 				return result(role, { status: "failed", output: outcome?.output, reason: error instanceof Error ? error.message : String(error) }, worktree, undefined, resolvedModel);
 			} finally {
-				clearTimeout(timeout);
+				if (timeout) clearTimeout(timeout);
 				active.delete(controller);
+				if (slotHeld) releaseSlot();
+				outstanding--;
 			}
 		},
 		renderResult(result, { expanded }, theme) {
 			const card = result.details;
 			if (!card?.status) return new Text(toDisplayText(result.content.find((c) => c.type === "text")?.text ?? ""), 0, 0);
-			if (card.status === "running") return new Text(theme.fg("muted", `${card.role} · ${progressText(card)}`), 0, 0);
-			const status = theme.fg(card.status === "completed" ? "success" : "error", card.status);
-			const text = expanded ? [card.reason, card.output].filter(Boolean).join("\n") : (card.reason ?? card.output ?? "");
+			if (isProgress(card)) return new Text(theme.fg("muted", `${card.role} · ${progressText(card)}`), 0, 0);
+			const final = card as Result;
+			const status = theme.fg(final.status === "completed" ? "success" : "error", final.status);
+			const text = expanded ? [final.reason, final.output].filter(Boolean).join("\n") : (final.reason ?? final.output ?? "");
 			const body = expanded ? toDisplayText(text) : toPlainLine(text).slice(0, 240);
-			const candidate = card.candidate ? `\nCandidate: ${toPlainLine(card.candidate.commit)}` : "";
-			const worktree = card.worktree ? `\nWorktree: ${toPlainLine(card.worktree)}` : "";
-			const model = expanded && card.model ? `\nModel: ${toPlainLine(card.model)}` : "";
-			return new Text(`${status} ${card.role}${candidate}${worktree}${model}${body ? `\n${body}` : ""}`, 0, 0);
+			const candidate = final.candidate ? `\nCandidate: ${toPlainLine(final.candidate.commit)}` : "";
+			const worktree = final.worktree ? `\nWorktree: ${toPlainLine(final.worktree)}` : "";
+			const model = expanded && final.model ? `\nModel: ${toPlainLine(final.model)}` : "";
+			return new Text(`${status} ${final.role}${candidate}${worktree}${model}${body ? `\n${body}` : ""}`, 0, 0);
 		},
 	});
 }

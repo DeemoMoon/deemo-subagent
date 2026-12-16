@@ -6,6 +6,8 @@
 - 每个角色可通过 `~/.pi/agent/subagent.json` 配置 `model`（`provider/model-id`）和 `thinkingLevel`；未配置时继承主 Pi，配置严格校验、出错即失败。
 - 子 Pi 只开放受限文件工具，`grep`/`find` 使用 Pi 管理的 `rg`/`fd` 并排除 `.git` 和符号链接；没有 shell。
 - 运行时通过 Pi 原生工具更新发布阶段、当前文件工具调用和最近一次调用结果；最终结果格式不变，不保存逐步轨迹。
+- 工具说明明确提示独立任务可在同一轮并行调用；默认最多保留 6 个未结束任务、并发运行 3 个，超出排队，第 7 个直接失败；排队进度使用 `status: "queued"`。
+- `~/.pi/agent/subagent.json` 支持 `limits.maxTasks` 和 `limits.maxConcurrency`，严格校验；并行调用仍各自返回结果，父 Pi 负责综合。
 - 编码任务从已提交的 `HEAD` 创建独立 worktree，返回任务报告及候选 commit（如有）；不自动应用。
 - 移除 Supervisor 和 `subagent_apply`，不提供后台队列、跨会话恢复、依赖编排或办公交付；不迁移、删除历史任务数据。
 

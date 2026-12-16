@@ -10,6 +10,9 @@
 **Task Progress**:
 **Delegated Task** 执行期间的可观察状态，区分任务所处阶段与观察到的子 Pi 工具调用，不是完成百分比或模型推理记录。
 
+**Task Queue**:
+已接受但尚未开始运行的 **Delegated Task** 集合；排队中的任务不启动子 Pi，可被取消。
+
 **Task Result**:
 **Delegated Task** 结束时的最终状态与产出；编码任务的产出可包含 **Candidate Commit**。
 

@@ -2,12 +2,12 @@
 
 本目录是扩展真源，`~/.pi/agent/extensions/subagent/` 是部署产物。只适配仓库 `.pi-version` 固定的 Pi 版本。通过校验和准备的 `subagent` 调用运行一个一次性 `pi --mode json -p --no-session` 子进程；没有 Supervisor、持久任务协议或自动交付。
 
-用户配置不放在本目录：模型和思考档写在 `~/.pi/agent/subagent.json`（跟随 `PI_CODING_AGENT_DIR`）。这份文件是数据，不是产物，同步脚本不碰它；`config.ts` 是唯一读取它的地方。
+用户配置不放在本目录：角色模型/思考档和任务并发限制写在 `~/.pi/agent/subagent.json`（跟随 `PI_CODING_AGENT_DIR`）。这份文件是数据，不是产物，同步脚本不碰它；`config.ts` 是唯一读取它的地方。
 
 | 文件 | 职责 |
 |---|---|
-| `index.ts` | 唯一公开工具 `subagent`；角色、模型选择、进度与结果、父会话取消 |
-| `config.ts` | 读取并严格校验 `~/.pi/agent/subagent.json`：只允许给内置角色指定模型和思考档 |
+| `index.ts` | 唯一公开工具 `subagent`；角色、模型选择、任务队列与并发限制、进度与结果、父会话取消 |
+| `config.ts` | 读取并严格校验 `~/.pi/agent/subagent.json`：内置角色模型/思考档与任务总数/并发限制 |
 | `runner.ts` | 生成临时模型配置、链接 Pi 管理的 `rg`/`fd`、派发子 Pi、从 JSON 事件提取动作和结果、终止进程组 |
 | `child-tools.ts` | 仅显式加载到子 Pi；注册受路径约束的文件工具，以 Pi 管理的 `rg`/`fd` 绝对路径搜索并排除 `.git`，用专用管道感知父进程退出 |
 | `worktree.ts` | 从已提交的父 `HEAD` 创建隔离工作区并保留候选 commit，不应用候选 |
@@ -29,9 +29,13 @@
 }
 ```
 
-- `phase`：`preparing`（准备与认证）、`creating-worktree`、`child`（子 Pi 启动或运行）、`creating-candidate`。
+排队中的快照为 `{ "role": "scout", "status": "queued", "phase": "queued" }`；取得槽位后状态变为 `running`。
+
+- `status`：进度快照为 `queued` 或 `running`；最终结果为 `completed`、`failed`、`cancelled` 或 `timed-out`。
+- `phase`：`queued`（等待并发槽位）、`preparing`（准备与认证）、`creating-worktree`、`child`（子 Pi 启动或运行）、`creating-candidate`。
 - `current?`：当前尚未结束的文件工具调用（`{ tool, target? }`）；并发时取最近开始且仍未结束的一项。Pi 在工具预检查前发出开始事件，因此该字段不表示操作已经通过校验。
 - `recent?`：最近结束的一次文件工具调用（同样字段，另有 `status: "completed" | "failed"`）。单个工具调用的状态不代表任务结果。`current` 和 `recent` 只出现在 `child` 阶段，`target` 是经过筛选的相对路径提示，不表示该路径已通过文件工具校验。更新不转发原始工具参数、子工具结果或消息流。
+- 每个调用独立返回自己的结果，扩展不汇总并行调用；父 Pi 在同轮结果到齐后综合。
 - 结束时用 `tool_execution_end.result` 替换进度。扩展返回的最终 `details` 含 `role`、终态 `status`（`completed`、`failed`、`cancelled`、`timed-out`）和可选的 `output`、`reason`、`model`、`worktree`、`candidate: { commit, base, worktree }`。若调用在执行前被 Pi 拒绝，结束事件可没有扩展的 `details`。扩展不附带进度轨迹；父模型接收的是最终结果的 `content`。
 
 ## 升级与同步

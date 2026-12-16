@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 
 /**
- * 角色配置只接受模型和思考档。
+ * 用户配置包含角色模型/思考档和任务并发限制。
  *
  * 角色集合是代码里固定的，配置文件不能新增角色、不能改工具、不能改提示词。
  * 配置放 `$PI_CODING_AGENT_DIR/subagent.json`（默认 `~/.pi/agent/subagent.json`），
@@ -12,10 +12,14 @@ export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhig
 export type SubagentThinkingLevel = (typeof THINKING_LEVELS)[number];
 
 export type RoleSelection = { model?: string; thinkingLevel?: SubagentThinkingLevel };
-export type SubagentConfig = { roles: Record<string, RoleSelection> };
+export type Limits = { maxTasks: number; maxConcurrency: number };
+export type SubagentConfig = { roles: Record<string, RoleSelection>; limits: Limits };
 
-const TOP_KEYS = new Set(["roles"]);
+export const DEFAULT_LIMITS: Limits = { maxTasks: 6, maxConcurrency: 3 };
+
+const TOP_KEYS = new Set(["roles", "limits"]);
 const ENTRY_KEYS = new Set(["model", "thinkingLevel"]);
+const LIMIT_KEYS = new Set(["maxTasks", "maxConcurrency"]);
 
 /** 配置错误：消息里总带文件路径和具体位置，调用方原样展示即可。 */
 export class ConfigError extends Error {}
@@ -30,7 +34,7 @@ function fail(source: string, where: string, detail: string): never {
 
 /** 解析并严格校验配置文本。任何不认识的键、角色或格式都直接失败，不静默忽略。 */
 export function parseSubagentConfig(text: string, knownRoles: readonly string[], source: string): SubagentConfig {
-	if (text.trim() === "") return { roles: {} };
+	if (text.trim() === "") return { roles: {}, limits: { ...DEFAULT_LIMITS } };
 	let raw: unknown;
 	try {
 		raw = JSON.parse(text);
@@ -43,7 +47,26 @@ export function parseSubagentConfig(text: string, knownRoles: readonly string[],
 	}
 	const rolesRaw = raw.roles;
 	const roles: Record<string, RoleSelection> = {};
-	if (rolesRaw === undefined) return { roles };
+	const limits: Limits = { ...DEFAULT_LIMITS };
+	const limitsRaw = raw.limits;
+	if (limitsRaw !== undefined) {
+		if (!isRecord(limitsRaw)) fail(source, "limits", "expected an object");
+		for (const key of Object.keys(limitsRaw)) {
+			if (!LIMIT_KEYS.has(key)) fail(source, `limits.${key}`, `unknown key (allowed: ${[...LIMIT_KEYS].join(", ")})`);
+		}
+		for (const key of ["maxTasks", "maxConcurrency"] as const) {
+			const value = limitsRaw[key];
+			if (value === undefined) continue;
+			if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+				fail(source, `limits.${key}`, "expected a positive integer");
+			}
+			limits[key] = value;
+		}
+		if (limits.maxConcurrency > limits.maxTasks) {
+			fail(source, "limits.maxConcurrency", "must not exceed limits.maxTasks");
+		}
+	}
+	if (rolesRaw === undefined) return { roles, limits };
 	if (!isRecord(rolesRaw)) fail(source, "roles", "expected an object");
 	for (const [role, entry] of Object.entries(rolesRaw)) {
 		const where = `roles.${role}`;
@@ -73,16 +96,16 @@ export function parseSubagentConfig(text: string, knownRoles: readonly string[],
 		}
 		roles[role] = selection;
 	}
-	return { roles };
+	return { roles, limits };
 }
 
-/** 读取配置文件；文件不存在等价于"全部继承主 Pi"，不是错误。 */
+/** 读取配置文件；文件不存在等价于"全部继承主 Pi"和默认并发限制，不是错误。 */
 export function loadSubagentConfig(path: string, knownRoles: readonly string[]): SubagentConfig {
 	let text: string;
 	try {
 		text = readFileSync(path, "utf8");
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { roles: {} };
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { roles: {}, limits: { ...DEFAULT_LIMITS } };
 		fail(path, "", `cannot read (${error instanceof Error ? error.message : String(error)})`);
 	}
 	return parseSubagentConfig(text, knownRoles, path);

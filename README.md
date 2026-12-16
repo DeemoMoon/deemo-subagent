@@ -28,21 +28,31 @@ pi --no-extensions -e "$PWD/extensions/subagent/index.ts"
 
 `implementer` 从提交创建 worktree，**不复制父工作区里的未提交或未跟踪文件**。生成候选后，结果给出候选 commit、基准 commit 和 worktree 路径。可在父 Pi 中用 Git 查看候选 diff 后交给 `reviewer`，或从候选 worktree 启动另一个 Pi 阅读该版本。扩展不 cherry-pick、不改目标分支，也不替用户交付。没有可提交变更时只返回任务报告，不伪造 commit。
 
+## 并行与排队
+
+父模型可以在同一轮发出多个 `subagent` 调用；独立任务适合并行，依赖前一步结果的任务保持串行。每个调用仍只运行一个角色和一个任务，并分别返回自己的进度和结果，父 Pi 负责综合。
+
+每个父 Pi 会话默认最多同时保留 6 个未结束任务（运行中加排队中），其中最多 3 个同时运行，其余按到达顺序排队，进度显示为 `queued`。超过 6 个时，新调用直接失败并提示等待已有任务完成。排队中的调用可以取消，不会启动子 Pi。
+
 ## 运行进度与结果
 
 未被其他扩展接管时，Pi 用默认调用头显示工具名和传入参数；本扩展只自定义结果区。运行中显示当前阶段和子 Pi 的文件工具调用；等待子 Pi 且没有调用正在进行时，显示最近结束的一次调用（如果有）。单次工具调用失败不等于整个任务失败。结束时，最终结果替换进度；展开结果可看多行报告和模型（如果有）。
 
 进度不包含搜索表达式、子工具输出或模型推理，扩展也不保存逐步轨迹。接管渲染的扩展可读取 Pi 原生工具事件，见 [进度数据接口](extensions/subagent/SOURCE.md#进度数据接口)。
 
-## 模型配置
+## 配置
 
-角色集合固定在扩展代码里，角色配置项只有模型和思考档。配置文件是 `~/.pi/agent/subagent.json`（跟随 `PI_CODING_AGENT_DIR`），**不在扩展目录内**，所以部署升级不会覆盖它。示例中的 `provider/model-id` 代表主 Pi 模型 Registry 中可用的模型标识。
+角色集合固定在扩展代码里；配置文件是 `~/.pi/agent/subagent.json`（跟随 `PI_CODING_AGENT_DIR`），**不在扩展目录内**，所以部署升级不会覆盖它。示例中的 `provider/model-id` 代表主 Pi 模型 Registry 中可用的模型标识。
 
 ```json
 {
   "roles": {
     "reviewer": { "model": "provider/model-id", "thinkingLevel": "high" },
     "scout":    { "thinkingLevel": "low" }
+  },
+  "limits": {
+    "maxTasks": 6,
+    "maxConcurrency": 3
   }
 }
 ```
@@ -51,6 +61,7 @@ pi --no-extensions -e "$PWD/extensions/subagent/index.ts"
 - `model` 必须是 `provider/model-id`，通过主 Pi 的模型 Registry 解析；找不到模型或没有凭据就在启动子进程前失败。
 - 配置了模型但没写 `thinkingLevel` 时，不传父级档位，由子 Pi 按所选模型使用默认档位。
 - 只写 `thinkingLevel` 而不写 `model` 时，模型仍继承主 Pi，只改档位。
+- `limits.maxTasks` 是未结束任务总数上限，`limits.maxConcurrency` 是同时运行数上限；默认分别为 6 和 3，必须为正整数且并发数不能超过总数。
 - 未知键、未知角色、格式错误会让这次调用明确失败，不会被静默忽略；配置在每次调用时读取，改完下一次调用即生效，不需要 `/reload`。
 
 ## 执行与收尾
@@ -67,10 +78,11 @@ bash scripts/check-pi-version.sh
 bash tests/run.sh
 ```
 
-测试使用真实 Pi 父子进程、本地确定性模型与 Pi 搜索工具 fixture、临时 Git 仓库，不访问在线模型。覆盖只读派发、工具隔离、搜索排除 Git 元数据、角色模型配置、实时进度与结果替换、超时、取消、父进程退出和候选 commit。`bash scripts/sync-to-live.sh` 只报告差异；指定 `--apply` 且有差异时才同步，并在存在已部署的 `index.ts` 时先备份。从旧 Supervisor 版切换前，先结束旧版后台任务；前台版不会接管或清理它们。
+测试使用真实 Pi 父子进程、本地确定性模型与 Pi 搜索工具 fixture、临时 Git 仓库，不访问在线模型。覆盖只读派发、工具隔离、搜索排除 Git 元数据、角色模型配置、并发排队与取消、实时进度与结果替换、超时、父进程退出和候选 commit。`bash scripts/sync-to-live.sh` 只报告差异；指定 `--apply` 且有差异时才同步，并在存在已部署的 `index.ts` 时先备份。从旧 Supervisor 版切换前，先结束旧版后台任务；前台版不会接管或清理它们。
 
 - [架构决策：前台子任务](docs/adr/0004-foreground-subagents.md)
 - [架构决策：角色模型配置](docs/adr/0005-role-model-config.md)
+- [架构决策：有界并行与逐调用结果](docs/adr/0006-bounded-parallel-subagents.md)
 - [维护与文件布局](extensions/subagent/SOURCE.md)
 - [术语](GLOSSARY.md) · [变更记录](CHANGELOG.md)
 - 历史：Supervisor 版的实现、规格和已关闭工单保存在 Git 提交 `0e8f854`；原规格可用 `git show 0e8f854:.scratch/pi-native-subagent-orchestration/spec.md` 查看。
