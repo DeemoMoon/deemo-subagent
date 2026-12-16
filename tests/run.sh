@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # 跑 subagent 的完整测试（真实父子 Pi、前台生命周期、Git worktree）。
 #
-# 扩展在 <agent-dir>/extensions 下，那里没有 node_modules，而 index.ts 会 import
-# pi-agent-core / pi-ai 等。这里在临时目录搭一个 node_modules，把 extensions/ 与
-# tests/ 拷进去再跑 node --test。测试使用本地确定性模型 fixture，不访问外部网络。
+# 在临时目录装配已安装 Pi 的包及其依赖，并复制 extensions/ 和 tests/，
+# 再用 node --test 运行。测试使用本地确定性模型 fixture，不访问外部网络。
 #
 #   bash tests/run.sh
 

@@ -3,6 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createTempTracker, loadExtension, sessionContext, startModelFixture, writeFile, writeModelsConfig, writePiSearchFixtures, type ModelResponder } from "./support/harness.ts";
@@ -112,7 +113,8 @@ test("父工具取消会关闭正在等待模型的真实子 Pi 请求", { timeo
 	});
 	const abort = new AbortController();
 	const tool = loadExtension().tools.get("subagent")!;
-	const running = tool.execute("cancel", { task: "wait for the model" }, abort.signal, undefined, context());
+	const phases: string[] = [];
+	const running = tool.execute("cancel", { task: "wait for the model" }, abort.signal, ({ details }) => phases.push(details.phase), context());
 	try {
 		await bounded(requestSeen.promise);
 	} finally {
@@ -120,6 +122,7 @@ test("父工具取消会关闭正在等待模型的真实子 Pi 请求", { timeo
 	}
 	const result = await running;
 	assert.equal(result.details.status, "cancelled", result.details.reason);
+	assert.deepEqual(phases, ["preparing", "child"]);
 	await bounded(connectionClosed.promise);
 });
 
@@ -199,8 +202,17 @@ test("implementer 仅在独立 worktree 写入并产出候选 commit", { timeout
 	const parentStatus = git(cwd, "status", "--porcelain");
 
 	const tool = loadExtension().tools.get("subagent")!;
-	const result = await tool.execute("code", { role: "implementer", task: "Make the candidate code change" }, undefined, undefined, context());
+	const updates: any[] = [];
+	const result = await tool.execute("code", { role: "implementer", task: "Make the candidate code change" }, undefined, (update) => updates.push(update), context());
 	assert.equal(result.details.status, "completed", result.details.reason);
+	assert.deepEqual([...new Set(updates.map(({ details }) => details.phase))], ["preparing", "creating-worktree", "child", "creating-candidate"]);
+	const attempts = updates.map(({ details }) => details.current).filter(Boolean);
+	assert.deepEqual(attempts, [{ tool: "write" }, { tool: "write", target: "outside-link.txt" }, { tool: "write", target: "fixture.txt" }]);
+	const recent = updates.map(({ details }) => details.recent).filter(Boolean);
+	assert.ok(recent.some((entry) => entry.tool === "write" && entry.target === undefined && entry.status === "failed"));
+	assert.ok(recent.some((entry) => entry.target === "fixture.txt" && entry.status === "completed"));
+	assert.ok(!JSON.stringify(updates).includes(outsidePath));
+	assert.doesNotMatch(JSON.stringify(updates), /must not be written|candidate contents/);
 	const candidate = result.details.candidate;
 	assert.ok(candidate?.commit && candidate.worktree, "a real candidate commit and its retained worktree must be returned");
 	assert.equal(candidate.base, base);
@@ -261,6 +273,68 @@ test("真实父 Pi 加载扩展并通过公开 schema 调用子 Pi", { timeout: 
 	assert.match(JSON.stringify(model.requests[1].messages), /Locate relevant code and report concise findings with file references\./);
 	assert.match(stdout, /parent saw.*answer from the foreground child/);
 	assert.equal(existsSync(join(agentDir, "subagent-supervisor")), false);
+});
+
+test("真实父 Pi 发布当前搜索和最近动作，最终结果不包含进度", { timeout: 15_000 }, async (t) => {
+	const pattern = "DO_NOT_FORWARD_SEARCH_PATTERN";
+	const match = "DO_NOT_FORWARD_MATCHED_CONTENT";
+	const releaseAnswer = deferred();
+	const sawRecent = deferred();
+	const { agentDir, cwd, model } = await fixture(t, (body, { callTool, writeText }) => {
+		const result = body.messages.find((message: any) => message.role === "tool");
+		if (toolNames(body).includes("subagent")) {
+			if (result) writeText("parent received the report");
+			else callTool("subagent", { task: "Search the project" });
+		} else if (result) void releaseAnswer.promise.then(() => writeText("Child report"));
+		else callTool("grep", { path: "src", pattern });
+	});
+	writeFile(join(cwd, "src", "fixture.txt"), `${pattern} ${match}\n`);
+
+	const { child, finished } = launchParent(t, agentDir, cwd);
+	const lines = createInterface({ input: child.stdout });
+	lines.on("line", (line) => {
+		if (!line.startsWith("{")) return;
+		const event = JSON.parse(line);
+		if (event.type === "tool_execution_update" && event.toolName === "subagent" && event.partialResult.details.recent?.tool === "grep") sawRecent.resolve();
+	});
+	try {
+		await bounded(sawRecent.promise);
+	} finally {
+		lines.close();
+		releaseAnswer.resolve();
+	}
+	const { code, stdout, stderr } = await finished;
+	assert.equal(code, 0, stderr);
+	const events = stdout.trim().split("\n").map((line) => JSON.parse(line));
+	const doneIndex = events.findIndex((event) => event.type === "tool_execution_end" && event.toolName === "subagent");
+	assert.notEqual(doneIndex, -1);
+	const done = events[doneIndex];
+	const updates = events.filter((event) => event.type === "tool_execution_update" && event.toolName === "subagent");
+	assert.ok(updates.length > 0, "the parent emits partial results");
+	assert.ok(updates.every((event) => event.toolCallId === done.toolCallId && events.indexOf(event) < doneIndex));
+	assert.deepEqual(updates.map((event) => event.partialResult.details), [
+		{ role: "scout", status: "running", phase: "preparing" },
+		{ role: "scout", status: "running", phase: "child" },
+		{ role: "scout", status: "running", phase: "child", current: { tool: "grep", target: "src" } },
+		{ role: "scout", status: "running", phase: "child", recent: { tool: "grep", target: "src", status: "completed" } },
+	]);
+	assert.ok(!JSON.stringify(updates).includes(pattern));
+	assert.ok(!JSON.stringify(updates).includes(match));
+	assert.deepEqual(done.result.details, { role: "scout", status: "completed", model: "testfixture/tracer-model", output: "Child report" });
+	assert.match(stdout, /parent received the report/);
+	const parentRequests = model.requests.filter((request) => toolNames(request).includes("subagent"));
+	assert.equal(parentRequests.length, 2);
+	const parentToolResult = parentRequests[1].messages.find((message: any) => message.role === "tool");
+	assert.match(JSON.stringify(parentToolResult.content), /Child report/);
+	assert.doesNotMatch(JSON.stringify(parentToolResult.content), /Calling|Last:/);
+
+	const render = loadExtension().tools.get("subagent")!.renderResult!;
+	const theme = { fg: (_color: string, text: string) => text } as Parameters<typeof render>[2];
+	const ctx = {} as Parameters<typeof render>[3];
+	const options = { expanded: false, isPartial: true };
+	assert.match(render(updates[2].partialResult, options, theme, ctx).render(100).join("\n"), /scout · Calling grep src/);
+	assert.match(render(updates[3].partialResult, options, theme, ctx).render(100).join("\n"), /Waiting for child Pi · Last: grep src \(completed\)/);
+	assert.deepEqual(render(done.result, { ...options, isPartial: false }, theme, ctx).render(100).map((line) => line.trimEnd()), ["completed scout", "Child report"]);
 });
 
 test("配置的角色模型覆盖父 Pi 模型，未配置的角色继续继承", { timeout: 20_000 }, async (t) => {

@@ -1,15 +1,39 @@
 # 前台 Pi 子任务：维护说明
 
-本目录是扩展真源，`~/.pi/agent/extensions/subagent/` 是部署产物。只适配仓库 `.pi-version` 固定的 Pi 版本。一次父工具调用运行一个一次性 `pi --mode json -p --no-session` 子进程；没有 Supervisor、持久任务协议或自动交付。
+本目录是扩展真源，`~/.pi/agent/extensions/subagent/` 是部署产物。只适配仓库 `.pi-version` 固定的 Pi 版本。通过校验和准备的 `subagent` 调用运行一个一次性 `pi --mode json -p --no-session` 子进程；没有 Supervisor、持久任务协议或自动交付。
 
 用户配置不放在本目录：模型和思考档写在 `~/.pi/agent/subagent.json`（跟随 `PI_CODING_AGENT_DIR`）。这份文件是数据，不是产物，同步脚本不碰它；`config.ts` 是唯一读取它的地方。
 
 | 文件 | 职责 |
 |---|---|
-| `index.ts` | 唯一公开工具 `subagent`；角色、模型选择、结果与父会话取消 |
+| `index.ts` | 唯一公开工具 `subagent`；角色、模型选择、进度与结果、父会话取消 |
 | `config.ts` | 读取并严格校验 `~/.pi/agent/subagent.json`：只允许给内置角色指定模型和思考档 |
-| `runner.ts` | 生成临时模型配置、链接 Pi 管理的 `rg`/`fd`、直接派发子 Pi、汇总 JSON 事件、终止进程组 |
+| `runner.ts` | 生成临时模型配置、链接 Pi 管理的 `rg`/`fd`、派发子 Pi、从 JSON 事件提取动作和结果、终止进程组 |
 | `child-tools.ts` | 仅显式加载到子 Pi；注册受路径约束的文件工具，以 Pi 管理的 `rg`/`fd` 绝对路径搜索并排除 `.git`，用专用管道感知父进程退出 |
 | `worktree.ts` | 从已提交的父 `HEAD` 创建隔离工作区并保留候选 commit，不应用候选 |
+
+## 默认界面
+
+扩展不定义 `renderCall` 或 `renderShell`，使用 Pi 默认调用头和外框。`renderResult` 读取 `details`：`status: "running"` 时显示当前进度；终态时显示状态、角色和候选信息（如果有）。折叠正文最多 240 字符，展开正文保留换行并附模型（如果有）。没有结构化状态时回退到文本 `content`。这只影响渲染，不改变事件或父模型收到的结果。
+
+## 进度数据接口
+
+筛选 Pi 的 `tool_execution_update` 与 `tool_execution_end` 事件（`toolName === "subagent"`），按父工具的 `toolCallId` 区分调用。每次更新都用 `partialResult.details` 替换整个进度快照，不需要累积：
+
+```json
+{
+  "role": "scout",
+  "status": "running",
+  "phase": "child",
+  "recent": { "tool": "grep", "target": "src", "status": "completed" }
+}
+```
+
+- `phase`：`preparing`（准备与认证）、`creating-worktree`、`child`（子 Pi 启动或运行）、`creating-candidate`。
+- `current?`：当前尚未结束的文件工具调用（`{ tool, target? }`）；并发时取最近开始且仍未结束的一项。Pi 在工具预检查前发出开始事件，因此该字段不表示操作已经通过校验。
+- `recent?`：最近结束的一次文件工具调用（同样字段，另有 `status: "completed" | "failed"`）。单个工具调用的状态不代表任务结果。`current` 和 `recent` 只出现在 `child` 阶段，`target` 是经过筛选的相对路径提示，不表示该路径已通过文件工具校验。更新不转发原始工具参数、子工具结果或消息流。
+- 结束时用 `tool_execution_end.result` 替换进度。扩展返回的最终 `details` 含 `role`、终态 `status`（`completed`、`failed`、`cancelled`、`timed-out`）和可选的 `output`、`reason`、`model`、`worktree`、`candidate: { commit, base, worktree }`。若调用在执行前被 Pi 拒绝，结束事件可没有扩展的 `details`。扩展不附带进度轨迹；父模型接收的是最终结果的 `content`。
+
+## 升级与同步
 
 升级 Pi 时先核对 CLI 选项、模型配置与认证解析、JSON 事件以及工具钩子，再运行 `bash tests/run.sh` 的真实父子进程验收。部署检查和同步脚本共同读取 `scripts/runtime-files.sh` 中的运行文件清单；不会迁移或清理 Supervisor 版数据。子 Pi 的工作目录必须保持临时目录，避免 Pi CLI 启动迁移作用于父项目。

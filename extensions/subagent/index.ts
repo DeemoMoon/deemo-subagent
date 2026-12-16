@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { runPi, type Outcome } from "./runner.ts";
+import { runPi, type ChildActivity, type Outcome } from "./runner.ts";
 import { createCandidate, createWorktree, type Candidate, type Worktree } from "./worktree.ts";
 import { ConfigError, loadSubagentConfig, resolveChoice, splitModelRef, type SubagentConfig } from "./config.ts";
 
@@ -16,6 +16,7 @@ const ROLES = {
 } as const;
 
 type Role = keyof typeof ROLES;
+const isRole = (role: unknown): role is Role => typeof role === "string" && Object.hasOwn(ROLES, role);
 const Parameters = Type.Object({
 	role: Type.Optional(StringEnum(Object.keys(ROLES) as Role[], {
 		description: "Role (default: scout): scout locates code; planner plans changes; reviewer reviews code or diffs; researcher synthesizes local sources; implementer edits a separate worktree.",
@@ -24,6 +25,21 @@ const Parameters = Type.Object({
 }, { additionalProperties: false });
 
 type Result = Outcome & { role: string; model?: string; worktree?: string; candidate?: Candidate };
+type Phase = "preparing" | "creating-worktree" | "child" | "creating-candidate";
+type Progress = ChildActivity & { role: Role; status: "running"; phase: Phase };
+type Details = Progress | Result;
+
+function progressText(progress: Progress): string {
+	const { phase, current, recent } = progress;
+	if (phase === "preparing") return "Preparing child Pi";
+	if (phase === "creating-worktree") return "Creating worktree";
+	if (phase === "creating-candidate") return "Creating candidate commit";
+	const action = (activity: NonNullable<ChildActivity["current"]>) =>
+		activity.target ? `${activity.tool} ${activity.target}` : activity.tool;
+	if (current) return `Calling ${action(current)}`;
+	const last = recent ? ` · Last: ${action(recent)} (${recent.status})` : "";
+	return `Waiting for child Pi${last}`;
+}
 
 /** 用户模型配置的位置：agent 目录根，不在扩展代码目录里，升级部署不会覆盖它。 */
 function configPath(): string {
@@ -65,13 +81,13 @@ export default function subagent(pi: ExtensionAPI) {
 		if (details && details.status !== "completed") return { isError: true };
 	});
 
-	pi.registerTool<typeof Parameters, Result>({
+	pi.registerTool<typeof Parameters, Details>({
 		name: "subagent",
 		label: "Subagent",
 		description: "Delegate to a foreground Pi with its own context. The implementer returns a candidate commit without applying it.",
 		parameters: Parameters,
-		async execute(_id, { role = "scout", task }, signal, _onUpdate, ctx) {
-			if (typeof role !== "string" || !Object.hasOwn(ROLES, role)) {
+		async execute(_id, { role = "scout", task }, signal, onUpdate, ctx) {
+			if (!isRole(role)) {
 				return result("unknown", { status: "failed", reason: "Unknown subagent role." });
 			}
 			if (!task?.trim() || task.length > 16_000 || task.includes("\0")) {
@@ -103,7 +119,13 @@ export default function subagent(pi: ExtensionAPI) {
 			active.add(controller);
 			let worktree: Worktree | undefined;
 			let outcome: Outcome | undefined;
+			const publish = (phase: Phase, activity?: ChildActivity) => {
+				if (!onUpdate || combined.aborted) return;
+				const details: Progress = { role, status: "running", phase, ...activity };
+				onUpdate({ content: [{ type: "text", text: `${role} · ${progressText(details)}` }], details });
+			};
 			try {
+				publish("preparing");
 				const auth = await waitForAbort(ctx.modelRegistry.getApiKeyAndHeaders(model), combined);
 				if (combined.aborted) return result(role, { status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled before starting Pi." }, undefined, undefined, resolvedModel);
 				if (!auth.ok) {
@@ -111,15 +133,24 @@ export default function subagent(pi: ExtensionAPI) {
 					return result(role, { status: "failed", reason: `${prefix}${auth.error}` }, undefined, undefined, resolvedModel);
 				}
 				const agentDir = getAgentDir();
-				if (role === "implementer") worktree = await createWorktree(ctx.cwd, agentDir, combined);
+				if (role === "implementer") {
+					publish("creating-worktree");
+					worktree = await createWorktree(ctx.cwd, agentDir, combined);
+				}
+				publish("child");
 				outcome = await runPi({
 					cwd: worktree?.path ?? ctx.cwd, toolBinDir: join(agentDir, "bin"), model, auth, thinkingLevel: choice.thinkingLevel,
-					instruction: ROLES[role as Role], task, writable: !!worktree, signal: combined,
+					instruction: ROLES[role], task, writable: !!worktree, signal: combined,
+					onActivity: onUpdate ? (activity) => publish("child", activity) : undefined,
 				});
 				if (combined.aborted) {
 					return result(role, { status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled before creating a candidate commit." }, worktree);
 				}
-				const candidate = worktree && outcome.status === "completed" ? await createCandidate(worktree, combined) : undefined;
+				let candidate: Candidate | undefined;
+				if (worktree && outcome.status === "completed") {
+					publish("creating-candidate");
+					candidate = await createCandidate(worktree, combined);
+				}
 				if (combined.aborted) {
 					return result(role, { status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled while creating a candidate commit." }, worktree, candidate);
 				}
@@ -136,6 +167,7 @@ export default function subagent(pi: ExtensionAPI) {
 		renderResult(result, { expanded }, theme) {
 			const card = result.details;
 			if (!card?.status) return new Text(toDisplayText(result.content.find((c) => c.type === "text")?.text ?? ""), 0, 0);
+			if (card.status === "running") return new Text(theme.fg("muted", `${card.role} · ${progressText(card)}`), 0, 0);
 			const status = theme.fg(card.status === "completed" ? "success" : "error", card.status);
 			const text = expanded ? [card.reason, card.output].filter(Boolean).join("\n") : (card.reason ?? card.output ?? "");
 			const body = expanded ? toDisplayText(text) : toPlainLine(text).slice(0, 240);

@@ -7,6 +7,12 @@
 **Delegated Task**:
 父 Pi 交给一个指定 **Role Profile** 的前台请求，生命周期不由其他会话接管。
 
+**Task Progress**:
+**Delegated Task** 执行期间的可观察状态，区分任务所处阶段与观察到的子 Pi 工具调用，不是完成百分比或模型推理记录。
+
+**Task Result**:
+**Delegated Task** 结束时的最终状态与产出；编码任务的产出可包含 **Candidate Commit**。
+
 **Role Profile**:
 定义 **Delegated Task** 的职责、文件工具和工作区权限的命名角色。角色集由扩展固定；用户只能为其指定模型和思考档，不能新增角色或改工具。
 _Avoid_: Model Provider
@@ -19,5 +25,5 @@ _Avoid_: 主工作区
 创建 **Run Workspace** 时选中的已提交版本，不含父工作区的未提交变更。
 
 **Candidate Commit**:
-保留在 **Run Workspace** 中、待用户检查和自行应用的代码结果，不是已交付或已审查的变更。
+保留在 **Run Workspace** 中的代码结果；生成候选不等于完成审查或应用。
 _Avoid_: Reviewed Commit, Integration

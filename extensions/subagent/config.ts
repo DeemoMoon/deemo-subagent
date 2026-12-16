@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 
 /**
- * 用户可配置的唯一内容：每个内置角色用哪个模型、哪个思考档。
+ * 角色配置只接受模型和思考档。
  *
  * 角色集合是代码里固定的，配置文件不能新增角色、不能改工具、不能改提示词。
  * 配置放 `$PI_CODING_AGENT_DIR/subagent.json`（默认 `~/.pi/agent/subagent.json`），
@@ -97,7 +97,7 @@ export function splitModelRef(ref: string): { provider: string; modelId: string 
  * 决定这次调用用什么模型、什么思考档。
  *
  * - 没配置：完全继承主 Pi（模型 + 档位）。
- * - 配置了模型：用配置的模型；没写档位就不继承父档位，交给该模型自己的默认档，
+ * - 配置了模型：没写档位就不传父档位，由子 Pi 按所选模型决定默认值，
  *   避免把上一个模型的 `high` 强行传给不支持的模型。
  * - 只配了档位：模型仍继承主 Pi，只改档位。
  */

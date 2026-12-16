@@ -12,6 +12,11 @@ export type Outcome = {
 	reason?: string;
 };
 
+const READ_TOOLS = ["read", "grep", "find", "ls"] as const;
+const WRITE_TOOLS = ["edit", "write"] as const;
+type Activity = { tool: typeof READ_TOOLS[number] | typeof WRITE_TOOLS[number]; target?: string };
+export type ChildActivity = { current?: Activity; recent?: Activity & { status: "completed" | "failed" } };
+
 type Request = {
 	cwd: string;
 	toolBinDir: string;
@@ -22,6 +27,7 @@ type Request = {
 	task: string;
 	writable: boolean;
 	signal?: AbortSignal;
+	onActivity?: (activity: ChildActivity) => void;
 };
 
 const DEFAULT_TIMEOUT_MS = 90_000;
@@ -78,6 +84,15 @@ function invocation(args: string[]): [string, string[]] {
 	return [process.execPath, args];
 }
 
+// The only child argument shown in progress is a filtered path hint.
+// It does not tell consumers whether the child validated or used that path.
+function displayTarget(value: unknown): string | undefined {
+	if (typeof value !== "string" || !value.trim() || value.length > 160) return;
+	if (/^[~@/]|[:\\\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value)) return;
+	if (value.split("/").some((part) => part === ".." || part.toLowerCase() === ".git")) return;
+	return value;
+}
+
 export async function runPi(request: Request): Promise<Outcome> {
 	if (request.signal?.aborted) return { status: "cancelled", reason: "Cancelled before starting Pi." };
 	const dir = mkdtempSync(join(tmpdir(), "pi-subagent-"));
@@ -102,14 +117,21 @@ export async function runPi(request: Request): Promise<Outcome> {
 			PI_SUBAGENT_CHILD_ROOT: request.cwd,
 			PI_SUBAGENT_CHILD_WRITABLE: request.writable ? "1" : "0",
 		};
-		return await collect(command, args, dir, env, request.signal);
+		return await collect(command, args, dir, env, request);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 }
 
-function collect(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, signal?: AbortSignal): Promise<Outcome> {
+function collect(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, { signal, onActivity, writable }: Pick<Request, "signal" | "onActivity" | "writable">): Promise<Outcome> {
 	return new Promise((resolve) => {
+		const allowedTools = new Set<string>([...READ_TOOLS, ...(writable ? WRITE_TOOLS : [])]);
+		const activeTools = new Map<string, Activity>();
+		let recent: ChildActivity["recent"];
+		const publishActivity = () => {
+			const current = [...activeTools.values()].at(-1);
+			onActivity?.({ ...(current ? { current } : {}), ...(recent ? { recent } : {}) });
+		};
 		const child = spawn(command, args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe", "pipe"] });
 		// Node's stdio overloads do not specialize stdout/stderr with an extra fd.
 		const stdout = child.stdout!;
@@ -149,6 +171,21 @@ function collect(command: string, args: string[], cwd: string, env: NodeJS.Proce
 			if (stop) return;
 			let event;
 			try { event = JSON.parse(line); } catch { return; }
+			if (onActivity && typeof event?.toolCallId === "string") {
+				const id = event.toolCallId;
+				if (event.type === "tool_execution_start" && allowedTools.has(event.toolName)) {
+					const target = displayTarget(event.args?.path);
+					activeTools.set(id, { tool: event.toolName, ...(target ? { target } : {}) });
+					publishActivity();
+				} else if (event.type === "tool_execution_end") {
+					const ended = activeTools.get(id);
+					if (ended) {
+						activeTools.delete(id);
+						recent = { ...ended, status: event.isError ? "failed" : "completed" };
+						publishActivity();
+					}
+				}
+			}
 			if (event?.type === "agent_end") finished = true;
 			if (event?.type !== "message_end" || event.message?.role !== "assistant") return;
 			const { content, stopReason, errorMessage } = event.message;

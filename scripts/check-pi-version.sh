@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 # 检查当前安装的 Pi 是否与仓库固定的 `.pi-version` 一致。
 #
-# 本扩展直接适配当前 Pi 版本，不做旧版本兼容。Pi 升级时必须同步检查扩展
-# 对 Pi CLI、模型和工具接口的使用、更新真实父子 Pi 集成测试，再更新
-# `.pi-version` 与 CI。这个脚本让版本漂移在 CI 或本机立刻显性失败。
+# 比较 CLI 版本及可定位的包版本；CI 也从 `.pi-version` 读取安装版本。
 #
 #   bash scripts/check-pi-version.sh
 
@@ -84,7 +82,7 @@ if [ "$installed" != "$expected" ] || { [ -n "$package_version" ] && [ "$package
 	echo "  2. 检查并更新 extensions/subagent/（index.ts、runner.ts、config.ts、child-tools.ts、worktree.ts、SOURCE.md）。" >&2
 	echo "  3. 检查并更新真实父子 Pi 集成测试 tests/foreground.test.ts 与 tests/support/harness.ts。" >&2
 	echo "  4. 运行 bash tests/run.sh 与 shell 检查。" >&2
-	echo "  5. 更新 .pi-version 与 CI 固定版本，再提交。" >&2
+	echo "  5. 更新 .pi-version；CI 从此文件读取安装版本。" >&2
 	exit 1
 fi
 

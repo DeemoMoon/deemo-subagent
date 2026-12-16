@@ -1,18 +1,17 @@
 # Changelog
 
-## [Unreleased]
-
-### 前台子任务
+## 前台版
 
 - `subagent` 直接启动一次性 Pi 子进程，公开参数仅 `role` 和 `task`；`role` 描述列出五个内置角色的用途，默认 `scout`。角色提示词固定在扩展代码里，不支持自定义角色。
 - 每个角色可通过 `~/.pi/agent/subagent.json` 配置 `model`（`provider/model-id`）和 `thinkingLevel`；未配置时继承主 Pi，配置严格校验、出错即失败。
 - 子 Pi 只开放受限文件工具，`grep`/`find` 使用 Pi 管理的 `rg`/`fd` 并排除 `.git` 和符号链接；没有 shell。
-- 编码任务从已提交的 `HEAD` 创建独立 worktree，只返回候选 commit；不自动应用。
+- 运行时通过 Pi 原生工具更新发布阶段、当前文件工具调用和最近一次调用结果；最终结果格式不变，不保存逐步轨迹。
+- 编码任务从已提交的 `HEAD` 创建独立 worktree，返回任务报告及候选 commit（如有）；不自动应用。
 - 移除 Supervisor 和 `subagent_apply`，不提供后台队列、跨会话恢复、依赖编排或办公交付；不迁移、删除历史任务数据。
 
 ## 历史：已移除的 Pi-native orchestration v1（tickets 01-13）
 
-以下记录已被前台版取代，仅保留 v1 变更历史，不代表当前工具接口或行为；实现见 Git `0e8f854`。
+以下记录已被前台版取代，仅保留 v1 变更历史，不代表当前工具接口或行为；当时的实现、规格和已关闭工单见 Git `0e8f854`。
 
 #### 架构与控制面
 - 按 Pi agent directory 运行本地 Subagent Supervisor（OS-local IPC、按需启动、空闲退出），
@@ -84,11 +83,10 @@
 
 把 `~/.pi/agent/extensions/subagent/`（当时唯一的副本，没有版本控制）收编进仓库。
 
-基线是 pi **1.5.2** 自带示例的副本，来源与"本地改了什么"记在
-`extensions/subagent/SOURCE.md`。
+基线是 Pi **1.5.2** 自带示例的副本，来源说明见历史文件 `5a9b356:extensions/subagent/SOURCE.md`。
 
 ### 本地改动（相对上游）
-- 四个 agent（scout/planner/reviewer/worker/examiner）的 `model:` 去掉：
+- 四个 agent（`scout`、`planner`、`reviewer`、`worker`）的 `model:` 去掉：
   本机未配置 Anthropic，省略后子 agent 继承派发会话的模型与 thinking level。
   这些文件在 `~/.pi/agent/agents/`，**不在本仓库**。
 - 源码顶部加「真源在这里 / 部署副本不要直接改」注释（同步时一起下发）。

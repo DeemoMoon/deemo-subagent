@@ -7,13 +7,11 @@
 # 用法：
 #   bash scripts/sync-to-live.sh                  # 默认 dry-run，只报告差异
 #   bash scripts/sync-to-live.sh --apply          # 真正同步（先备份线上）
-#   bash scripts/sync-to-live.sh --apply --force  # 线上无改动也强制覆盖
+#   bash scripts/sync-to-live.sh --apply --force  # 文件一致时也重新同步
 #
-# 安全措施：
-#   1. 默认 dry-run：不写文件，退出码 0=一致 / 2=有差异
-#   2. 线上与仓库不一致时先打包到 backups/
-#   3. 同步后逐文件 cmp 校验
-#   4. 写 .deployed-from（commit + 时间 + md5）
+# 默认 dry-run 不写文件：0=无需同步，2=发现差异或指定了 --force。
+# 实际同步时，若部署目录已有 index.ts，先打包到 backups/；
+# 同步后逐文件 cmp 校验，并写 .deployed-from（commit + 时间 + md5）。
 
 set -euo pipefail
 
@@ -29,12 +27,12 @@ for arg in "$@"; do
 		--apply) apply=1 ;;
 		--force) force=1 ;;
 		--dry-run) apply=0 ;;
-		-h|--help) sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+		-h|--help) awk 'NR == 1 { next } !/^#/ { exit } { sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"; exit 0 ;;
 		*) echo "未知参数：$arg（可用：--apply / --force / --dry-run）" >&2; exit 64 ;;
 	esac
 done
 
-# 运行时文件（SOURCE.md 也一起下发：它就放在代码旁边，改的人会看到）
+# 与 check-drift.sh 共用部署文件清单。
 source "$(dirname "${BASH_SOURCE[0]}")/runtime-files.sh"
 
 commit="$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)"
@@ -91,7 +89,7 @@ if [ -f "$target/index.ts" ]; then
 fi
 
 mkdir -p "$target"
-# 先清掉线上独有的文件（保留 .deployed-from，稍后覆盖）
+# 清空部署目录顶层的普通文件，保留 .deployed-from 直到校验通过。
 find "$target" -maxdepth 1 -type f ! -name '.deployed-from' -delete
 for rel in "${files[@]}"; do
 	cp "$repo/extensions/subagent/$rel" "$target/$rel"
