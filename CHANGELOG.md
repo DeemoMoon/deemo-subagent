@@ -2,7 +2,13 @@
 
 ## [Unreleased]
 
-### Pi-native orchestration v1（tickets 01-13）
+### 前台子任务
+
+- `subagent` 直接启动一次性 Pi 子进程，公开参数仅 `role` 和 `task`。使用明确的文件工具、父会话取消和超时。
+- 编码任务从已提交的 `HEAD` 创建独立 worktree，只返回候选 commit；不自动应用。
+- 移除 Supervisor 和 `subagent_apply`，不提供后台队列、跨会话恢复、依赖编排或办公交付；不迁移、删除历史任务数据。
+
+## 历史：Pi-native orchestration v1（tickets 01-13）
 
 #### 架构与控制面
 - 按 Pi agent directory 运行本地 Subagent Supervisor（OS-local IPC、按需启动、空闲退出），

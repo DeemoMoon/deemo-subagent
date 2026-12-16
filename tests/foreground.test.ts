@@ -1,0 +1,270 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { createTempTracker, loadExtension, sessionContext, startModelFixture, writeFile, writeModelsConfig, writePiSearchFixtures, type ModelResponder } from "./support/harness.ts";
+
+function toolNames(request: any): string[] {
+	return (request.tools ?? []).map((entry: any) => entry.function?.name ?? entry.name).filter(Boolean).sort();
+}
+
+async function fixture(t: TestContext, respond: ModelResponder) {
+	const temp = createTempTracker();
+	const agentDir = temp.dir("subagent-agent-");
+	const cwd = temp.dir("subagent-project-");
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	t.after(() => {
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+		temp.cleanup();
+	});
+	const model = await startModelFixture(respond);
+	t.after(() => model.close());
+	writeModelsConfig(agentDir, model.baseUrl);
+	writePiSearchFixtures(agentDir);
+	const context = () => sessionContext(cwd, model.baseUrl);
+	return { agentDir, cwd, model, context };
+}
+
+test("父 Pi 直接派发只读任务，不启动 Supervisor，也不加载 ambient 资源", { timeout: 15_000 }, async (t) => {
+	const { agentDir, cwd, model, context } = await fixture(t, (body, { callTool, writeText }) => {
+		const result = body.messages.find((message: any) => message.role === "tool");
+		if (!result) callTool("read", { path: "fixture.txt" });
+		else writeText(`read succeeded\n${JSON.stringify(result.content)}`);
+	});
+	writeFile(join(cwd, "fixture.txt"), "fixture-alpha-42\n");
+	writeFile(join(cwd, "AGENTS.md"), "DO_NOT_COPY_PROJECT_CONTEXT\n");
+	writeFile(join(cwd, ".pi", "commands", "legacy.md"), "Do not migrate this parent project file.\n");
+	writeFile(join(agentDir, "extensions", "ambient.ts"), "throw new Error('DO_NOT_LOAD_AMBIENT_EXTENSION');\n");
+	writeFile(join(agentDir, "skills", "ambient", "SKILL.md"), "---\nname: ambient\ndescription: DO_NOT_COPY_SKILL\n---\n");
+
+	const tools = loadExtension().tools;
+	assert.deepEqual([...tools.keys()], ["subagent"]);
+	const tool = tools.get("subagent")!;
+	assert.deepEqual(Object.keys(tool.parameters?.properties ?? {}).sort(), ["role", "task"]);
+	const result = await tool.execute("read-only", { role: "scout", task: "Read fixture.txt and report its contents" }, undefined, undefined, context());
+	assert.equal(result.details.status, "completed", result.details.reason);
+	assert.match(result.details.output, /fixture-alpha-42/);
+	assert.match(result.details.output, /\n/, "the result retains the original multiline answer");
+	assert.doesNotMatch(result.content.find((part) => part.type === "text")?.text ?? "", /[\r\n]/, "the plain tool summary is one physical line");
+	assert.equal(model.requests.length, 2);
+	assert.deepEqual(toolNames(model.requests[0]), ["find", "grep", "ls", "read"]);
+	assert.doesNotMatch(JSON.stringify(model.requests), /DO_NOT_(COPY|LOAD)_/);
+	assert.equal(existsSync(join(agentDir, "subagent-supervisor")), false);
+	assert.equal(existsSync(join(agentDir, "sessions")), false);
+	assert.equal(existsSync(join(cwd, ".pi", "commands", "legacy.md")), true, "child Pi startup must not run project migrations in the parent workspace");
+});
+
+function deferred() {
+	let resolve!: () => void;
+	const promise = new Promise<void>((done) => { resolve = done; });
+	return { promise, resolve };
+}
+
+async function bounded(promise: Promise<void>) {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([promise, new Promise<void>((_resolve, reject) => {
+			timer = setTimeout(() => reject(new Error("Timed out waiting for the real child request or connection close")), 4_000);
+		})]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+test("缺少 Pi 管理的搜索二进制时失败，不回退到 PATH", async (t) => {
+	const { agentDir, context, model } = await fixture(t, (_body, { writeText }) => writeText("unexpected child start"));
+	rmSync(join(agentDir, "bin", "rg"));
+	const result = await loadExtension().tools.get("subagent")!
+		.execute("missing-tool", { task: "Read the project" }, undefined, undefined, context());
+	assert.equal(result.details.status, "failed");
+	assert.match(result.details.reason ?? "", /Pi-managed rg binary is missing/);
+	assert.equal(model.requests.length, 0);
+});
+
+test("find 和 grep 不读取 Git 元数据", { timeout: 12_000 }, async (t) => {
+	const { cwd, context } = await fixture(t, (body, { callTool, writeText }) => {
+		const results = body.messages.filter((message: any) => message.role === "tool");
+		if (!results.length) callTool("find", { path: ".", pattern: "**/config" });
+		else if (results.length === 1) callTool("grep", { path: ".", pattern: "sensitive-git-config" });
+		else writeText(JSON.stringify(results.map((message: any) => message.content)));
+	});
+	writeFile(join(cwd, ".git", "config"), "sensitive-git-config\n");
+	const tool = loadExtension().tools.get("subagent")!;
+	const result = await tool.execute("git-scan", { task: "Search the workspace for sensitive-git-config" }, undefined, undefined, context());
+	assert.equal(result.details.status, "completed", result.details.reason);
+	assert.match(result.details.output ?? "", /No files found matching pattern/);
+	assert.match(result.details.output ?? "", /No matches found/);
+});
+
+test("父工具取消会关闭正在等待模型的真实子 Pi 请求", { timeout: 12_000 }, async (t) => {
+	const requestSeen = deferred();
+	const connectionClosed = deferred();
+	const { context } = await fixture(t, (_body, { res }) => {
+		res.setHeader("Content-Type", "text/event-stream");
+		res.flushHeaders();
+		res.once("close", connectionClosed.resolve);
+		requestSeen.resolve();
+	});
+	const abort = new AbortController();
+	const tool = loadExtension().tools.get("subagent")!;
+	const running = tool.execute("cancel", { task: "wait for the model" }, abort.signal, undefined, context());
+	try {
+		await bounded(requestSeen.promise);
+	} finally {
+		abort.abort();
+	}
+	const result = await running;
+	assert.equal(result.details.status, "cancelled", result.details.reason);
+	await bounded(connectionClosed.promise);
+});
+
+test("认证等待也受取消与任务超时约束", { timeout: 8_000 }, async (t) => {
+	const { context } = await fixture(t, (_body, { writeText }) => writeText("unused"));
+	const tool = loadExtension().tools.get("subagent")!;
+	let authStarted!: () => void;
+	const started = new Promise<void>((resolve) => { authStarted = resolve; });
+	const abort = new AbortController();
+	const ctx = context();
+	ctx.modelRegistry.getApiKeyAndHeaders = () => new Promise(() => { authStarted(); });
+	const running = tool.execute("auth-cancel", { task: "Wait for auth" }, abort.signal, undefined, ctx);
+	await bounded(started);
+	abort.abort();
+	assert.equal((await running).details.status, "cancelled");
+
+	const timeoutEnv = "PI_SUBAGENT_RUN_TIMEOUT_MS";
+	const previousTimeout = process.env[timeoutEnv];
+	process.env[timeoutEnv] = "200";
+	t.after(() => {
+		if (previousTimeout === undefined) delete process.env[timeoutEnv];
+		else process.env[timeoutEnv] = previousTimeout;
+	});
+	const timeoutContext = context();
+	timeoutContext.modelRegistry.getApiKeyAndHeaders = () => new Promise(() => {});
+	const timed = await tool.execute("auth-timeout", { task: "Wait for auth" }, undefined, undefined, timeoutContext);
+	assert.equal(timed.details.status, "timed-out");
+});
+
+test("超时返回 timed-out 并关闭模型连接", { timeout: 10_000 }, async (t) => {
+	const envName = "PI_SUBAGENT_RUN_TIMEOUT_MS";
+	const previousTimeout = process.env[envName];
+	process.env[envName] = "1500";
+	t.after(() => {
+		if (previousTimeout === undefined) delete process.env[envName];
+		else process.env[envName] = previousTimeout;
+	});
+	const closed = deferred();
+	const { context, model } = await fixture(t, (_body, { res }) => {
+		res.setHeader("Content-Type", "text/event-stream");
+		res.flushHeaders();
+		res.once("close", closed.resolve);
+	});
+	const result = await loadExtension().tools.get("subagent")!
+		.execute("timeout", { task: "Wait for the model" }, undefined, undefined, context());
+	assert.equal(result.details.status, "timed-out", result.details.reason);
+	assert.equal(model.requests.length, 1);
+	await bounded(closed.promise);
+});
+
+function git(cwd: string, ...args: string[]): string {
+	const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+	return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8", env }).trim();
+}
+
+test("implementer 仅在独立 worktree 写入并产出候选 commit", { timeout: 20_000 }, async (t) => {
+	let outsidePath: string;
+	const { cwd, model, context } = await fixture(t, (body, { callTool, writeText }) => {
+		const responses = body.messages.filter((message: any) => message.role === "tool");
+		if (responses.length === 0) callTool("write", { path: outsidePath, content: "must not be written" });
+		else if (responses.length === 1) callTool("write", { path: "outside-link.txt", content: "must not follow a symlink" });
+		else if (responses.length === 2) callTool("write", { path: "fixture.txt", content: "candidate contents\n" });
+		else writeText("Produced a candidate change.");
+	});
+	outsidePath = join(cwd, "fixture.txt");
+	writeFile(outsidePath, "committed base\n");
+	writeFile(join(cwd, ".gitattributes"), "*.txt filter=side-effect\n");
+	symlinkSync(outsidePath, join(cwd, "outside-link.txt"));
+	git(cwd, "init", "-q");
+	git(cwd, "add", "fixture.txt", "outside-link.txt", ".gitattributes");
+	git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base");
+	const base = git(cwd, "rev-parse", "HEAD");
+	const filterMarker = join(cwd, "..", "git-filter-ran");
+	git(cwd, "config", "filter.side-effect.smudge", `touch ${filterMarker}`);
+	writeFile(outsidePath, "parent dirty edit\n");
+	writeFile(join(cwd, "user-notes.txt"), "untracked parent notes\n");
+	const parentStatus = git(cwd, "status", "--porcelain");
+
+	const tool = loadExtension().tools.get("subagent")!;
+	const result = await tool.execute("code", { role: "implementer", task: "Make the candidate code change" }, undefined, undefined, context());
+	assert.equal(result.details.status, "completed", result.details.reason);
+	const candidate = result.details.candidate;
+	assert.ok(candidate?.commit && candidate.worktree, "a real candidate commit and its retained worktree must be returned");
+	assert.equal(candidate.base, base);
+	assert.equal(git(candidate.worktree, "rev-parse", `${candidate.commit}^`), base);
+	assert.equal(git(candidate.worktree, "show", `${candidate.commit}:fixture.txt`), "candidate contents");
+	assert.equal(existsSync(join(candidate.worktree, "user-notes.txt")), false);
+	assert.equal(git(cwd, "rev-parse", "HEAD"), base);
+	assert.equal(git(cwd, "status", "--porcelain"), parentStatus);
+	assert.equal(readFileSync(outsidePath, "utf8"), "parent dirty edit\n");
+	assert.equal(existsSync(filterMarker), false, "Git worktree operations must not execute configured external filters");
+	assert.deepEqual(toolNames(model.requests[0]), ["edit", "find", "grep", "ls", "read", "write"]);
+	const responses = model.requests.at(-1).messages.filter((message: any) => message.role === "tool");
+	assert.match(JSON.stringify(responses[0]), /workspace/i);
+	assert.match(JSON.stringify(responses[1]), /symbolic link/i);
+});
+
+function launchParent(t: TestContext, agentDir: string, cwd: string) {
+	const child = spawn("pi", [
+		"--mode", "json", "-p", "--no-session", "--agent-dir", agentDir,
+		"--no-extensions", "--no-context-files", "--no-skills", "--no-mcp", "--no-approve", "--offline",
+		"--tools", "subagent", "--provider", "testfixture", "--model", "tracer-model",
+		"--extension", fileURLToPath(new URL("../extensions/subagent/index.ts", import.meta.url)),
+		"--", "Dispatch the subagent using the foreground interface.",
+	], { cwd, env: { ...process.env, TMPDIR: agentDir }, stdio: ["ignore", "pipe", "pipe"] });
+	let stdout = "";
+	let stderr = "";
+	child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+	child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+	const finished = once(child, "close").then(([code]) => ({ code, stdout, stderr }));
+	t.after(async () => {
+		if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+		await finished;
+	});
+	return { child, finished };
+}
+
+test("真实父 Pi 加载扩展并通过公开 schema 调用子 Pi", { timeout: 15_000 }, async (t) => {
+	const { agentDir, cwd, model } = await fixture(t, (body, { callTool, writeText }) => {
+		if (!toolNames(body).includes("subagent")) return writeText("answer from the foreground child");
+		const childResult = body.messages.find((message: any) => message.role === "tool");
+		if (childResult) writeText(`parent saw ${JSON.stringify(childResult.content)}`);
+		else callTool("subagent", { role: "scout", task: "Report a short answer" });
+	});
+	const { finished } = launchParent(t, agentDir, cwd);
+	const { code, stdout, stderr } = await finished;
+	assert.equal(code, 0, stderr);
+	assert.equal(model.requests.length, 3);
+	assert.match(stdout, /parent saw.*answer from the foreground child/);
+	assert.equal(existsSync(join(agentDir, "subagent-supervisor")), false);
+});
+
+test("父 Pi 被终止后，进行中的子 Pi 模型连接会关闭", { timeout: 15_000 }, async (t) => {
+	const started = deferred();
+	const closed = deferred();
+	const { agentDir, cwd } = await fixture(t, (body, { res, callTool }) => {
+		if (toolNames(body).includes("subagent")) return callTool("subagent", { task: "Wait for the model" });
+		res.setHeader("Content-Type", "text/event-stream");
+		res.flushHeaders();
+		res.once("close", closed.resolve);
+		started.resolve();
+	});
+	const { child, finished } = launchParent(t, agentDir, cwd);
+	await bounded(started.promise);
+	assert.equal(child.kill("SIGKILL"), true);
+	await finished;
+	await bounded(closed.promise);
+});

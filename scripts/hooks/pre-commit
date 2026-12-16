@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# 提交前门禁：shell 语法检查 + 完整真实进程测试（真实 Supervisor/Pi RPC；不访问外部网络，约 90 秒）。
-# 保留完整真实进程测试作为 v1 提交门禁是有意的：它覆盖公开 Pi 工具、本地 IPC、
-# Pi RPC、session、worktree 与审批边界，mock/单测无法替代；急用可 --no-verify，CI 仍运行完整套件。
+# 提交前门禁：shell 语法检查 + 真实父子 Pi、取消和 worktree 验收（使用本地模型 fixture）。
 #
 # 启用：git config core.hooksPath scripts/hooks
 # 临时跳过：git commit --no-verify
@@ -9,5 +7,7 @@ set -euo pipefail
 
 repo="$(git rev-parse --show-toplevel)"
 echo "[pre-commit] shell 语法检查与完整测试…"
-bash -n "$repo"/scripts/*.sh "$repo"/scripts/hooks/* "$repo"/tests/run.sh
+for script in "$repo"/scripts/*.sh "$repo"/scripts/hooks/* "$repo"/tests/run.sh; do
+	bash -n "$script"
+done
 bash "$repo/tests/run.sh"

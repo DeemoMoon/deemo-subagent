@@ -35,7 +35,7 @@ for arg in "$@"; do
 done
 
 # 运行时文件（SOURCE.md 也一起下发：它就放在代码旁边，改的人会看到）
-files=(index.ts client.ts line.ts line.mjs config.mjs capabilities.mjs identity.mjs recovery.mjs supervisor.mjs status.mjs SOURCE.md)
+source "$(dirname "${BASH_SOURCE[0]}")/runtime-files.sh"
 
 commit="$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 dirty=""
@@ -86,7 +86,7 @@ mkdir -p "$backup_dir"
 stamp="$(date +%Y%m%d-%H%M%S)"
 backup="$backup_dir/subagent.live-$stamp.tgz"
 if [ -f "$target/index.ts" ]; then
-	tar -czf "$backup" -C "$agent/extensions" subagent 2>/dev/null || true
+	tar -czf "$backup" -C "$agent/extensions" subagent
 	echo "已备份线上 → $backup"
 fi
 
@@ -121,4 +121,4 @@ fi
 echo "✅ 已同步 ${#files[@]} 个文件并校验通过；标记写入 $target/.deployed-from"
 echo "   在 pi 里执行 /reload 生效。"
 echo
-echo "提示：agent 角色定义在 $agent/agents/*.md（不在本仓库，也不参与同步）。"
+echo "提示：新版不会接管或清理旧 Supervisor 的任务数据。部署前应先结束仍在运行的旧任务。"

@@ -2,7 +2,7 @@
 # 检查当前安装的 Pi 是否与仓库固定的 `.pi-version` 一致。
 #
 # 本扩展直接适配当前 Pi 版本，不做旧版本兼容。Pi 升级时必须同步检查扩展
-# 对 Pi API/RPC/session/tool policy 的使用、更新真实 Pi RPC 集成测试，再更新
+# 对 Pi CLI、模型和工具接口的使用、更新真实父子 Pi 集成测试，再更新
 # `.pi-version` 与 CI。这个脚本让版本漂移在 CI 或本机立刻显性失败。
 #
 #   bash scripts/check-pi-version.sh
@@ -80,9 +80,9 @@ if [ "$installed" != "$expected" ] || { [ -n "$package_version" ] && [ "$package
 	fi
 	echo >&2
 	echo "Pi 升级同步清单：" >&2
-	echo "  1. 阅读新版本 Pi 的 CLI/RPC/tool/session/extension API 变更。" >&2
-	echo "  2. 检查并更新 extensions/subagent/（index.ts、client.ts、supervisor.mjs、capabilities.mjs、config.mjs）。" >&2
-	echo "  3. 检查并更新真实 RPC 集成测试（尤其 tests/pi-rpc-tracer.test.ts、tests/v1-acceptance.test.ts）。" >&2
+	echo "  1. 阅读新版本 Pi 的 CLI、认证、模型配置、JSON 事件和工具接口变更。" >&2
+	echo "  2. 检查并更新 extensions/subagent/（index.ts、runner.ts、child-tools.ts）。" >&2
+	echo "  3. 检查并更新真实父子 Pi 集成测试 tests/foreground.test.ts。" >&2
 	echo "  4. 运行 bash tests/run.sh 与 shell 检查。" >&2
 	echo "  5. 更新 .pi-version 与 CI 固定版本，再提交。" >&2
 	exit 1

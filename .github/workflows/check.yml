@@ -22,8 +22,8 @@ jobs:
           npm install --global "@earendil-works/pi-coding-agent@${version}"
       - name: Validate shell scripts
         run: |
-          bash -n scripts/*.sh scripts/hooks/* tests/run.sh
+          for script in scripts/*.sh scripts/hooks/* tests/run.sh; do bash -n "$script"; done
       - name: Check pinned Pi version and upgrade checklist
         run: bash scripts/check-pi-version.sh
-      - name: Run tests on current pinned Pi (real Supervisor + Pi RPC)
+      - name: Run tests on current pinned Pi (real foreground parent and child)
         run: bash tests/run.sh

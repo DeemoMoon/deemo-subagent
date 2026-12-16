@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 跑 subagent 的完整测试（含真实 Supervisor / Pi RPC / 持久 session / Git worktree）。
+# 跑 subagent 的完整测试（真实父子 Pi、前台生命周期、Git worktree）。
 #
 # 扩展在 <agent-dir>/extensions 下，那里没有 node_modules，而 index.ts 会 import
 # pi-agent-core / pi-ai 等。这里在临时目录搭一个 node_modules，把 extensions/ 与
@@ -104,7 +104,7 @@ cp -r "$root/extensions" "$tmp/extensions"
 cp -r "$root/tests" "$tmp/tests"
 
 echo "pi 包目录: $pkg"
-# 测试文件各自启动真实 Supervisor/Pi RPC；串行执行避免多个 fixture 争抢导致时间敏感用例抖动。
+# 串行运行真实 Pi 进程用例，避免多个本地 fixture 争抢。
 # Optional arguments run specific copied test files, e.g. bash tests/run.sh tests/extension.test.ts
 if [ "$#" -gt 0 ]; then
 	args=()
