@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
@@ -229,9 +229,9 @@ test("implementer 仅在独立 worktree 写入并产出候选 commit", { timeout
 	assert.match(JSON.stringify(responses[1]), /symbolic link/i);
 });
 
-function launchParent(t: TestContext, agentDir: string, cwd: string) {
+function launchParent(t: TestContext, agentDir: string, cwd: string, { session = false } = {}) {
 	const child = spawn("pi", [
-		"--mode", "json", "-p", "--no-session", "--agent-dir", agentDir,
+		"--mode", "json", "-p", ...(session ? [] : ["--no-session"]), "--agent-dir", agentDir,
 		"--no-extensions", "--no-context-files", "--no-skills", "--no-mcp", "--no-approve", "--offline",
 		"--tools", "subagent", "--provider", "testfixture", "--model", "tracer-model",
 		"--extension", fileURLToPath(new URL("../extensions/subagent/index.ts", import.meta.url)),
@@ -314,15 +314,27 @@ test("真实父 Pi 发布当前搜索和最近动作，最终结果不包含进�
 	const updates = events.filter((event) => event.type === "tool_execution_update" && event.toolName === "subagent");
 	assert.ok(updates.length > 0, "the parent emits partial results");
 	assert.ok(updates.every((event) => event.toolCallId === done.toolCallId && events.indexOf(event) < doneIndex));
-	assert.deepEqual(updates.map((event) => event.partialResult.details), [
-		{ role: "scout", status: "running", phase: "preparing" },
-		{ role: "scout", status: "running", phase: "child" },
-		{ role: "scout", status: "running", phase: "child", current: { tool: "grep", target: "src" } },
-		{ role: "scout", status: "running", phase: "child", recent: { tool: "grep", target: "src", status: "completed" } },
-	]);
+	const details = updates.map((event) => event.partialResult.details);
+	assert.equal(details[0].phase, "preparing");
+	assert.equal(details[0].model, "testfixture/tracer-model");
+	assert.equal(details[0].thinkingLevel, "off");
+	const current = details.find((entry) => entry.current?.tool === "grep");
+	assert.equal(current?.current.target, "src");
+	const recent = details.find((entry) => entry.recent?.tool === "grep");
+	assert.equal(recent?.recent.target, "src");
+	assert.equal(recent?.recent.status, "completed");
+	assert.ok(details.some((entry) => entry.usage?.input === 20 && entry.usage?.output === 10));
+	assert.ok(details.some((entry) => entry.usage?.input === 40 && entry.usage?.output === 20));
 	assert.ok(!JSON.stringify(updates).includes(pattern));
 	assert.ok(!JSON.stringify(updates).includes(match));
-	assert.deepEqual(done.result.details, { role: "scout", status: "completed", model: "testfixture/tracer-model", output: "Child report" });
+	assert.equal(done.result.details.role, "scout");
+	assert.equal(done.result.details.status, "completed");
+	assert.equal(done.result.details.model, "testfixture/tracer-model");
+	assert.equal(done.result.details.thinkingLevel, "off");
+	assert.equal(done.result.details.output, "Child report");
+	assert.equal(done.result.details.usage.input, 40);
+	assert.equal(done.result.details.usage.output, 20);
+	assert.equal(done.result.details.usage.cacheHitRate, 0);
 	assert.match(stdout, /parent received the report/);
 	const parentRequests = model.requests.filter((request) => toolNames(request).includes("subagent"));
 	assert.equal(parentRequests.length, 2);
@@ -334,9 +346,91 @@ test("真实父 Pi 发布当前搜索和最近动作，最终结果不包含进�
 	const theme = { fg: (_color: string, text: string) => text } as Parameters<typeof render>[2];
 	const ctx = {} as Parameters<typeof render>[3];
 	const options = { expanded: false, isPartial: true };
-	assert.match(render(updates[2].partialResult, options, theme, ctx).render(100).join("\n"), /scout · Calling grep src/);
-	assert.match(render(updates[3].partialResult, options, theme, ctx).render(100).join("\n"), /Waiting for child Pi · Last: grep src \(completed\)/);
-	assert.deepEqual(render(done.result, { ...options, isPartial: false }, theme, ctx).render(100).map((line) => line.trimEnd()), ["completed scout", "Child report"]);
+	assert.match(render({ content: [], details: current }, options, theme, ctx).render(100).join("\n"), /scout · Calling grep src/);
+	assert.match(render({ content: [], details: recent }, options, theme, ctx).render(100).join("\n"), /Waiting for child Pi · Last: grep src \(completed\)/);
+	assert.deepEqual(render(done.result, { ...options, isPartial: false }, theme, ctx).render(100).map((line) => line.trimEnd()), [
+		"completed scout",
+		"Usage: in 40 · out 20 · cache 0%",
+		"Child report",
+	]);
+});
+
+test("对外返回 token、缓存命中率和模型信息，并计入父会话", { timeout: 15_000 }, async (t) => {
+	const { context } = await fixture(t, (_body, { writeText }) => {
+		writeText("usage answer", {
+			prompt_tokens: 30,
+			completion_tokens: 10,
+			total_tokens: 40,
+			prompt_tokens_details: { cached_tokens: 12 },
+		});
+	});
+	const extension = loadExtension();
+	const updates: any[] = [];
+	const result = await extension.tools.get("subagent")!.execute(
+		"usage",
+		{ role: "scout", task: "Report usage" },
+		undefined,
+		(update) => updates.push(update.details),
+		context(),
+	);
+	assert.equal(result.details.status, "completed");
+	assert.equal(result.details.model, "testfixture/tracer-model");
+	assert.equal(result.details.thinkingLevel, "off");
+	assert.equal(result.details.usage.input, 18);
+	assert.equal(result.details.usage.output, 10);
+	assert.equal(result.details.usage.cacheRead, 12);
+	assert.equal(result.details.usage.cacheWrite, 0);
+	assert.equal(result.details.usage.totalTokens, 40);
+	assert.equal(result.details.usage.cacheHitRate, 0.4);
+	assert.ok(updates.some((details) => details.usage?.input === 18
+		&& details.usage.output === 10
+		&& details.usage.cacheHitRate === 0.4
+		&& details.model === "testfixture/tracer-model"
+		&& details.thinkingLevel === "off"));
+	assert.equal(extension.usageRecords.length, 1);
+	const record = extension.usageRecords[0];
+	assert.equal(record.kind, "subagent");
+	assert.equal(record.provider, "testfixture");
+	assert.equal(record.model, "tracer-model");
+	assert.equal(record.note, "scout");
+	assert.equal(record.usage.input, 18);
+	assert.equal(record.usage.output, 10);
+	assert.equal(record.usage.cacheRead, 12);
+	assert.equal(record.usage.cacheHitRate, undefined);
+});
+
+function sessionFiles(dir: string): string[] {
+	const files: string[] = [];
+	if (!existsSync(dir)) return files;
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const path = join(dir, entry.name);
+		if (entry.isDirectory()) files.push(...sessionFiles(path));
+		else if (entry.name.endsWith(".jsonl")) files.push(path);
+	}
+	return files;
+}
+
+test("真实父 Pi 会话记录子任务 usage", { timeout: 15_000 }, async (t) => {
+	const { agentDir, cwd } = await fixture(t, (body, { callTool, writeText }) => {
+		if (!toolNames(body).includes("subagent")) return writeText("child answer");
+		const result = body.messages.find((message: any) => message.role === "tool");
+		if (result) writeText("parent saw child");
+		else callTool("subagent", { role: "scout", task: "Report usage" });
+	});
+	const { finished } = launchParent(t, agentDir, cwd, { session: true });
+	const { code, stderr } = await finished;
+	assert.equal(code, 0, stderr);
+	const files = sessionFiles(join(agentDir, "sessions"));
+	assert.ok(files.length > 0, "the parent session file exists");
+	const entries = files.flatMap((file) => readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)));
+	const usageEntry = entries.find((entry: any) => entry.type === "usage" && entry.kind === "subagent");
+	assert.ok(usageEntry, "the parent session records the subagent usage entry");
+	assert.equal(usageEntry.provider, "testfixture");
+	assert.equal(usageEntry.model, "tracer-model");
+	assert.equal(usageEntry.note, "scout");
+	assert.equal(usageEntry.usage.input, 20);
+	assert.equal(usageEntry.usage.output, 10);
+	assert.equal(usageEntry.usage.cacheHitRate, undefined);
 });
 
 test("按配置限制未结束任务并排队，每个调用仍独立返回结果", { timeout: 15_000 }, async (t) => {
@@ -430,6 +524,7 @@ test("配置的角色模型覆盖父 Pi 模型，未配置的角色继续继承"
 	const reviewer = await tool.execute("cfg-reviewer", { role: "reviewer", task: "Review the change" }, undefined, undefined, context());
 	assert.equal(reviewer.details.status, "completed", reviewer.details.reason);
 	assert.equal(reviewer.details.model, "otherfixture/other-model");
+	assert.equal(reviewer.details.thinkingLevel, "off");
 	assert.equal(model.requests.length, 1);
 	assert.equal(model.requests[0].model, "other-model");
 

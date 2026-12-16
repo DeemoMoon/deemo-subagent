@@ -24,19 +24,28 @@ export function writeFile(path: string, content: string): void {
 	writeFileSync(path, content);
 }
 
-function chunk(delta: object, finishReason: string | null): string {
+export type FixtureUsage = {
+	prompt_tokens?: number;
+	completion_tokens?: number;
+	total_tokens?: number;
+	prompt_tokens_details?: { cached_tokens?: number };
+};
+
+const DEFAULT_FIXTURE_USAGE: FixtureUsage = { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 };
+
+function chunk(delta: object, finishReason: string | null, usage: FixtureUsage = DEFAULT_FIXTURE_USAGE): string {
 	return `data: ${JSON.stringify({
 		id: "chatcmpl-fixture",
 		object: "chat.completion.chunk",
 		created: 1700000000,
 		model: "tracer-model",
 		choices: [{ index: 0, delta, finish_reason: finishReason }],
-		...(finishReason ? { usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 } } : {}),
+		...(finishReason ? { usage } : {}),
 	})}\n\n`;
 }
 
 export type ModelResponder = (body: any, controls: {
-	writeText(text: string): void;
+	writeText(text: string, usage?: FixtureUsage): void;
 	callTool(name: string, args: object): void;
 	res: ServerResponse;
 }) => void;
@@ -55,15 +64,15 @@ export async function startModelFixture(respond: ModelResponder) {
 			try { body = JSON.parse(raw); } catch { res.writeHead(400).end("Invalid fixture request"); return; }
 			requests.push(body);
 			res.setHeader("content-type", "text/event-stream");
-			const finish = (delta: object, reason: string) => {
+			const finish = (delta: object, reason: string, usage?: FixtureUsage) => {
 				res.write(chunk(delta, null));
-				res.write(chunk({}, reason));
+				res.write(chunk({}, reason, usage));
 				res.end("data: [DONE]\n\n");
 			};
 			respond(body, {
 				res,
-				writeText(text) {
-					finish({ role: "assistant", content: text }, "stop");
+				writeText(text, usage) {
+					finish({ role: "assistant", content: text }, "stop", usage);
 				},
 				callTool(name, args) {
 					finish({ role: "assistant", tool_calls: [{
@@ -138,6 +147,11 @@ export function sessionContext(cwd: string, baseUrl: string): any {
 
 export function loadExtension() {
 	const tools = new Map<string, ToolDefinition<any, any>>();
-	subagent({ registerTool: (tool: ToolDefinition<any, any>) => tools.set(tool.name, tool), on: () => () => {} } as unknown as ExtensionAPI);
-	return { tools };
+	const usageRecords: any[] = [];
+	subagent({
+		registerTool: (tool: ToolDefinition<any, any>) => tools.set(tool.name, tool),
+		on: () => () => {},
+		appendUsage: (record: any) => usageRecords.push(record),
+	} as unknown as ExtensionAPI);
+	return { tools, usageRecords };
 }

@@ -10,6 +10,9 @@
 **Task Progress**:
 **Delegated Task** 执行期间的可观察状态，区分任务所处阶段与观察到的子 Pi 工具调用，不是完成百分比或模型推理记录。
 
+**Task Usage**:
+**Delegated Task** 在其独立子会话中消耗的模型 token 与费用汇总，包含输入、输出、缓存读写和派生的缓存命中率。
+
 **Task Queue**:
 已接受但尚未开始运行的 **Delegated Task** 集合；排队中的任务不启动子 Pi，可被取消。
 

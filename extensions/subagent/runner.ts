@@ -1,21 +1,23 @@
 import { spawn } from "node:child_process";
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, Model, Usage } from "@earendil-works/pi-ai";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
+export type UsageSummary = Usage & { cacheHitRate?: number };
 export type Outcome = {
 	status: "completed" | "failed" | "cancelled" | "timed-out";
 	output?: string;
 	reason?: string;
+	usage?: UsageSummary;
 };
 
 const READ_TOOLS = ["read", "grep", "find", "ls"] as const;
 const WRITE_TOOLS = ["edit", "write"] as const;
 type Activity = { tool: typeof READ_TOOLS[number] | typeof WRITE_TOOLS[number]; target?: string };
-export type ChildActivity = { current?: Activity; recent?: Activity & { status: "completed" | "failed" } };
+export type ChildActivity = { current?: Activity; recent?: Activity & { status: "completed" | "failed" }; usage?: UsageSummary };
 
 type Request = {
 	cwd: string;
@@ -123,14 +125,84 @@ export async function runPi(request: Request): Promise<Outcome> {
 	}
 }
 
+function addUsage(total: Usage | undefined, next: Usage): Usage {
+	if (!total) return { ...next, cost: { ...next.cost } };
+	return {
+		input: total.input + next.input,
+		output: total.output + next.output,
+		cacheRead: total.cacheRead + next.cacheRead,
+		cacheWrite: total.cacheWrite + next.cacheWrite,
+		...(total.cacheWrite1h !== undefined || next.cacheWrite1h !== undefined ? { cacheWrite1h: (total.cacheWrite1h ?? 0) + (next.cacheWrite1h ?? 0) } : {}),
+		...(total.reasoning !== undefined || next.reasoning !== undefined ? { reasoning: (total.reasoning ?? 0) + (next.reasoning ?? 0) } : {}),
+		...(total.imageOutput !== undefined || next.imageOutput !== undefined ? { imageOutput: (total.imageOutput ?? 0) + (next.imageOutput ?? 0) } : {}),
+		totalTokens: total.totalTokens + next.totalTokens,
+		cost: {
+			input: total.cost.input + next.cost.input,
+			output: total.cost.output + next.cost.output,
+			cacheRead: total.cost.cacheRead + next.cost.cacheRead,
+			cacheWrite: total.cost.cacheWrite + next.cost.cacheWrite,
+			total: total.cost.total + next.cost.total,
+			...(total.cost.totalFromProvider !== undefined || next.cost.totalFromProvider !== undefined
+				? { totalFromProvider: total.cost.totalFromProvider === true && next.cost.totalFromProvider === true }
+				: {}),
+		},
+	};
+}
+
+function summarizeUsage(usage: Usage): UsageSummary {
+	const prompt = usage.input + usage.cacheRead + usage.cacheWrite;
+	return { ...usage, ...(prompt > 0 ? { cacheHitRate: usage.cacheRead / prompt } : {}) };
+}
+
+function hasUsage(usage: Usage | undefined): usage is Usage {
+	return !!usage && (usage.input > 0 || usage.output > 0 || usage.cacheRead > 0 || usage.cacheWrite > 0 || usage.totalTokens > 0);
+}
+
+function createUsageTracker() {
+	let completedUsage: Usage | undefined;
+	let currentUsage: Usage | undefined;
+	let sawUsage = false;
+	return {
+		resetCurrent() {
+			currentUsage = undefined;
+		},
+		applyUpdate(value: unknown): boolean {
+			if (!hasUsage(value as Usage | undefined)) return false;
+			currentUsage = value as Usage;
+			sawUsage = true;
+			return true;
+		},
+		complete(value: unknown): boolean {
+			currentUsage = undefined;
+			if (!hasUsage(value as Usage | undefined)) return false;
+			completedUsage = addUsage(completedUsage, value as Usage);
+			sawUsage = true;
+			return true;
+		},
+		total(): UsageSummary | undefined {
+			let total = completedUsage;
+			if (currentUsage) total = addUsage(total, currentUsage);
+			return sawUsage && total ? summarizeUsage(total) : undefined;
+		},
+	};
+}
+
 function collect(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, { signal, onActivity, writable }: Pick<Request, "signal" | "onActivity" | "writable">): Promise<Outcome> {
 	return new Promise((resolve) => {
 		const allowedTools = new Set<string>([...READ_TOOLS, ...(writable ? WRITE_TOOLS : [])]);
 		const activeTools = new Map<string, Activity>();
 		let recent: ChildActivity["recent"];
+		const usageTracker = createUsageTracker();
+		let lastActivity = "";
+		const totalUsage = () => usageTracker.total();
 		const publishActivity = () => {
 			const current = [...activeTools.values()].at(-1);
-			onActivity?.({ ...(current ? { current } : {}), ...(recent ? { recent } : {}) });
+			const usage = totalUsage();
+			const activity: ChildActivity = { ...(current ? { current } : {}), ...(recent ? { recent } : {}), ...(usage ? { usage } : {}) };
+			const key = JSON.stringify(activity);
+			if (key === lastActivity) return;
+			lastActivity = key;
+			onActivity?.(activity);
 		};
 		const child = spawn(command, args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe", "pipe"] });
 		// Node's stdio overloads do not specialize stdout/stderr with an extra fd.
@@ -186,9 +258,12 @@ function collect(command: string, args: string[], cwd: string, env: NodeJS.Proce
 					}
 				}
 			}
+			if (event?.type === "message_start" && event.message?.role === "assistant") usageTracker.resetCurrent();
+			if (event?.type === "message_update" && usageTracker.applyUpdate(event.usage)) publishActivity();
 			if (event?.type === "agent_end") finished = true;
 			if (event?.type !== "message_end" || event.message?.role !== "assistant") return;
-			const { content, stopReason, errorMessage } = event.message;
+			const { content, stopReason, errorMessage, usage } = event.message;
+			if (usage && usageTracker.complete(usage)) publishActivity();
 			const text = (Array.isArray(content) ? content : [])
 				.filter((part) => part?.type === "text" && typeof part.text === "string")
 				.map((part) => part.text).join("\n").trim().slice(0, MAX_RESULT_CHARS);
@@ -201,13 +276,15 @@ function collect(command: string, args: string[], cwd: string, env: NodeJS.Proce
 			if (killTimer) clearTimeout(killTimer);
 			signal?.removeEventListener("abort", cancel);
 			lines.close();
-			if (stop) return resolve(stop);
+			const usage = totalUsage();
+			const withUsage = (outcome: Outcome): Outcome => usage ? { ...outcome, usage } : outcome;
+			if (stop) return resolve(withUsage(stop));
 			const output = lastAssistant?.text || undefined;
 			const complete = finished && code === 0 && lastAssistant?.stopReason === "stop" && output;
-			if (complete) return resolve({ status: "completed", output });
+			if (complete) return resolve(withUsage({ status: "completed", output }));
 			const reason = spawnError?.message || lastAssistant?.errorMessage || stderr.trim() ||
 				(lastAssistant?.stopReason ? `Child Pi stopped with ${lastAssistant.stopReason}.` : `Child Pi exited without a completed answer (${code ?? "signal"}).`);
-			resolve({ status: "failed", output, reason: reason.slice(0, ERROR_LIMIT) });
+			resolve(withUsage({ status: "failed", output, reason: reason.slice(0, ERROR_LIMIT) }));
 		});
 		signal?.addEventListener("abort", cancel, { once: true });
 		if (signal?.aborted) cancel();
