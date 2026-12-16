@@ -371,6 +371,7 @@ describe("Ticket 05：Approval Policy、Approval Token 与受控副作用", () =
 
 	after(async () => {
 		stopSupervisorForCleanup(agentDir);
+		await waitForSupervisorStop(agentDir);
 		await modelFixture.close();
 		if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
@@ -733,6 +734,44 @@ describe("Ticket 05：Approval Policy、Approval Token 与受控副作用", () =
 			assert.match(replay.reason ?? "", /already|complete|cannot/i);
 			assert.equal(requestCountForMarker(modelFixture.requests, "EXTERNAL_ACTION_TASK"), requestsAfterComplete);
 			assert.equal(readFileSync(externalSentinel, "utf-8").trim().split("\n").length, 1);
+		},
+	);
+
+	test(
+		"hasUI 下 awaiting-approval 不会留下清理后重新启动 Supervisor 的后台 watcher",
+		{ timeout: 15000 },
+		async () => {
+			const originalBackgroundWait = process.env.PI_SUBAGENT_BACKGROUND_WAIT_MS;
+			process.env.PI_SUBAGENT_BACKGROUND_WAIT_MS = "120";
+			try {
+				const extension = loadExtension();
+				const pending = await callTool(
+					extension,
+					"subagent",
+					{
+						action: "start",
+						role: "author",
+						provider: "fixture-external-action",
+						task: "EXTERNAL_REJECT_TASK watcher teardown regression",
+					},
+					sessionContext("session-approval-watcher-regression", projectDir, { hasUI: true }),
+				);
+				assert.equal(pending.status, "awaiting-approval");
+				const pidPath = join(agentDir, "subagent-supervisor", "supervisor.pid");
+				assert.equal(existsSync(pidPath), true);
+
+				stopSupervisorForCleanup(agentDir);
+				await waitForSupervisorStop(agentDir);
+				await new Promise((resolve) => setTimeout(resolve, 500));
+				assert.equal(
+					existsSync(pidPath),
+					false,
+					"清理后不得由等待审批任务的后台 watcher 重新启动 Supervisor",
+				);
+			} finally {
+				if (originalBackgroundWait === undefined) delete process.env.PI_SUBAGENT_BACKGROUND_WAIT_MS;
+				else process.env.PI_SUBAGENT_BACKGROUND_WAIT_MS = originalBackgroundWait;
+			}
 		},
 	);
 });

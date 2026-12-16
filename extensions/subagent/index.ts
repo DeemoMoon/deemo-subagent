@@ -428,6 +428,10 @@ function watchBackgroundTask(
 					notifyCompletionOnce(ctx, result, notifiedTasks);
 					break;
 				}
+				// awaiting-approval and suspended Task Runs do not execute on their
+				// own; keeping a watcher alive would pin the Supervisor (or respawn
+				// it after an intentional shutdown) without a completion event.
+				if (result.status !== "queued" && result.status !== "running") break;
 				if (!ctx?.hasUI) break;
 			}
 		} finally {
@@ -712,7 +716,12 @@ export default function (pi: ExtensionAPI) {
 						})) as ResultCard;
 					}
 				}
-				if (action === "start" && !isTerminal(card.status) && ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
+				if (
+					action === "start" &&
+					(card.status === "queued" || card.status === "running") &&
+					ctx?.hasUI &&
+					typeof ctx?.ui?.notify === "function"
+				) {
 					watchBackgroundTask(agentDir, card, ctx, notifiedTasks, watchingTasks);
 				}
 				if (action !== "run" && !isListResult(card)) {
