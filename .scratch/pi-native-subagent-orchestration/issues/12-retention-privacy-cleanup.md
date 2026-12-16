@@ -4,10 +4,14 @@
 
 **Blocked by:** 05: Approval Policy、Approval Token 与受控副作用; 06: 日常办公 Staged Artifact、Promotion 与 Result Validator; 07: 代码 Run Workspace、候选 commit 与独立审查
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Task Scope 存储由 Supervisor 管理且仅当前 OS 用户可访问
-- [ ] 14 天保留策略、pin、cleanup、summary-only 行为可验证
-- [ ] 清理会删除任务日志/session/Run Workspace，但不删除已 Promotion/Integration 的目标文件
-- [ ] cleanup 受 Approval Policy 保护，未确认时不执行
-- [ ] 测试覆盖权限、保留期、pin、摘要模式和清理边界
+- [x] Task Scope 存储由 Supervisor 管理且仅当前 OS 用户可访问
+- [x] 14 天保留策略、pin、cleanup、summary-only 行为可验证
+- [x] 清理会删除任务日志/session/Run Workspace，但不删除已 Promotion/Integration 的目标文件
+- [x] cleanup 受 Approval Policy 保护，未确认时不执行
+- [x] 测试覆盖权限、保留期、pin、摘要模式和清理边界
+
+## Comments
+
+- Resolved on integration branch `feat/pi-native-subagent-orchestration` at `47b1d47b34bfda0a3532cf6c967c5e253258f022`; code-review findings fixed before closure.

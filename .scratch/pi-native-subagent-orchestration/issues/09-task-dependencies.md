@@ -4,10 +4,14 @@
 
 **Blocked by:** 03: 显式 Capability Bundle、Provider Registry 与选择
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Task Run 可声明 dependsOn，Supervisor 在依赖未满足时保持下游不启动或 blocked
-- [ ] 下游获得结构化 Result Card 与稳定的产物/commit 引用，不获得完整日志或隐藏历史
-- [ ] 上游失败、取消、阻塞或验证不成立时下游不执行
-- [ ] 下游显式引用上游 artifact/commit，引用可跨父 Pi 会话读取
-- [ ] 端到端测试覆盖成功链、依赖失败阻断与重做
+- [x] Task Run 可声明 dependsOn，Supervisor 在依赖未满足时保持下游不启动或 blocked
+- [x] 下游获得结构化 Result Card 与稳定的产物/commit 引用，不获得完整日志或隐藏历史
+- [x] 上游失败、取消、阻塞或验证不成立时下游不执行
+- [x] 下游显式引用上游 artifact/commit，引用可跨父 Pi 会话读取
+- [x] 端到端测试覆盖成功链、依赖失败阻断与重做
+
+## Comments
+
+- Resolved on integration branch `feat/pi-native-subagent-orchestration` at `47b1d47b34bfda0a3532cf6c967c5e253258f022`; code-review findings fixed before closure.

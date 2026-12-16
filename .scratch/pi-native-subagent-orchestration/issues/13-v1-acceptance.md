@@ -11,3 +11,7 @@
 - [x] 测试不依赖网络或 live 模型；CI、shell 检查和 Pi 版本更新检查可用
 - [x] README、spec、ADR、GLOSSARY 与最终行为一致，旧一次性 API 文档不再作为契约
 - [x] 所有前序 ticket 的验收标准在组合场景中通过，无新增产品行为
+
+## Comments
+
+- Resolved on integration branch `feat/pi-native-subagent-orchestration` at `47b1d47b34bfda0a3532cf6c967c5e253258f022`; code-review findings fixed before closure.

@@ -4,10 +4,14 @@
 
 **Blocked by:** 03: 显式 Capability Bundle、Provider Registry 与选择
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 每个代码 Task Run 获得独立 Git worktree 与分支，并记录 Base State
-- [ ] implementer 能产生候选 commit，但不能生成或声明 Reviewed Commit
-- [ ] reviewer 是独立 Task Run/Executor，不能与 implementer 自审合并
-- [ ] Reviewed Commit 严格绑定 commit identity、审查范围和验证证据
-- [ ] 失败、取消或未审查候选不会进入 Reviewed Commit；端到端测试覆盖 worktree 与独立 review
+- [x] 每个代码 Task Run 获得独立 Git worktree 与分支，并记录 Base State
+- [x] implementer 能产生候选 commit，但不能生成或声明 Reviewed Commit
+- [x] reviewer 是独立 Task Run/Executor，不能与 implementer 自审合并
+- [x] Reviewed Commit 严格绑定 commit identity、审查范围和验证证据
+- [x] 失败、取消或未审查候选不会进入 Reviewed Commit；端到端测试覆盖 worktree 与独立 review
+
+## Comments
+
+- Resolved on integration branch `feat/pi-native-subagent-orchestration` at `47b1d47b34bfda0a3532cf6c967c5e253258f022`; code-review findings fixed before closure.

@@ -4,10 +4,14 @@
 
 **Blocked by:** 04: 暂停、恢复、取消与超时生命周期
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Recovery Evidence 持久化并在 Supervisor 重启时可核验
-- [ ] 可验证的 Run 继续观察；无法验证的 Run 进入 orphaned 且不自动重跑
-- [ ] orphaned Run 只能显式 cancel 或创建新的 Task Run 处理
-- [ ] 协议/构建不匹配时旧 Supervisor 不再接受新任务；活动任务不被静默终止
-- [ ] 测试覆盖重启恢复、orphaned、版本不匹配和活动任务保护
+- [x] Recovery Evidence 持久化并在 Supervisor 重启时可核验
+- [x] 可验证的 Run 继续观察；无法验证的 Run 进入 orphaned 且不自动重跑
+- [x] orphaned Run 只能显式 cancel 或创建新的 Task Run 处理
+- [x] 协议/构建不匹配时旧 Supervisor 不再接受新任务；活动任务不被静默终止
+- [x] 测试覆盖重启恢复、orphaned、版本不匹配和活动任务保护
+
+## Comments
+
+- Resolved on integration branch `feat/pi-native-subagent-orchestration` at `47b1d47b34bfda0a3532cf6c967c5e253258f022`; code-review findings fixed before closure.

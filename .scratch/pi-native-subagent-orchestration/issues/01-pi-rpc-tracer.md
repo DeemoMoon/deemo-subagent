@@ -4,10 +4,14 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] 公开 Pi 工具边界可执行一个只读任务并获得 Result Card
-- [ ] Supervisor 按 Pi agent directory 按需启动并通过本地 IPC 管理 Task Run
-- [ ] Executor 是持久 Pi session 的 RPC child process
-- [ ] child 工具由显式只读 Bundle 和 allowlist 决定，未声明资源不可用
-- [ ] 测试通过公开工具 seam 验证真实 Supervisor、Pi RPC、session 与结果
+- [x] 公开 Pi 工具边界可执行一个只读任务并获得 Result Card
+- [x] Supervisor 按 Pi agent directory 按需启动并通过本地 IPC 管理 Task Run
+- [x] Executor 是持久 Pi session 的 RPC child process
+- [x] child 工具由显式只读 Bundle 和 allowlist 决定，未声明资源不可用
+- [x] 测试通过公开工具 seam 验证真实 Supervisor、Pi RPC、session 与结果
+
+## Comments
+
+- Resolved on integration branch `feat/pi-native-subagent-orchestration` at `47b1d47b34bfda0a3532cf6c967c5e253258f022`; code-review findings fixed before closure.

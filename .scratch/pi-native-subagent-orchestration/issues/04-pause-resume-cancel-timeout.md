@@ -4,11 +4,15 @@
 
 **Blocked by:** 02: 后台任务控制与 Task Scope
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] pause 只有在 session 保存可确认时进入 suspended；否则不伪造暂停状态
-- [ ] suspended Run 不占用 Executor 并发名额
-- [ ] resume 保持同一 Task Run、Pi session 和 Run Workspace，不创建新 Run
-- [ ] cancel 终止整个进程组并进入终态 cancelled；部分输出和证据保留
-- [ ] timeout、failed、blocked、cancelled 不可 resume；重做必须创建新 Task Run
-- [ ] 测试覆盖 pause/resume、取消进程组、终态拒绝恢复和默认无自动重试
+- [x] pause 只有在 session 保存可确认时进入 suspended；否则不伪造暂停状态
+- [x] suspended Run 不占用 Executor 并发名额
+- [x] resume 保持同一 Task Run、Pi session 和 Run Workspace，不创建新 Run
+- [x] cancel 终止整个进程组并进入终态 cancelled；部分输出和证据保留
+- [x] timeout、failed、blocked、cancelled 不可 resume；重做必须创建新 Task Run
+- [x] 测试覆盖 pause/resume、取消进程组、终态拒绝恢复和默认无自动重试
+
+## Comments
+
+- Resolved on integration branch `feat/pi-native-subagent-orchestration` at `47b1d47b34bfda0a3532cf6c967c5e253258f022`; code-review findings fixed before closure.

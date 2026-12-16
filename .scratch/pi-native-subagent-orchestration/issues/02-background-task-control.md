@@ -4,10 +4,14 @@
 
 **Blocked by:** 01: Pi RPC 最小端到端链路
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] start 创建后台 Run 并返回稳定 Task ID 和 Run ID
-- [ ] status、await、list 在父 Pi 会话关闭并重新打开后仍能读取同一任务
-- [ ] 跨 Task Scope 的任务不可见、不可控制
-- [ ] 同一 scope 多会话控制动作记录来源 session，且不会重复执行任务
-- [ ] await 超时返回当前状态且不取消任务；后台完成结果不自动进入父模型上下文
+- [x] start 创建后台 Run 并返回稳定 Task ID 和 Run ID
+- [x] status、await、list 在父 Pi 会话关闭并重新打开后仍能读取同一任务
+- [x] 跨 Task Scope 的任务不可见、不可控制
+- [x] 同一 scope 多会话控制动作记录来源 session，且不会重复执行任务
+- [x] await 超时返回当前状态且不取消任务；后台完成结果不自动进入父模型上下文
+
+## Comments
+
+- Resolved on integration branch `feat/pi-native-subagent-orchestration` at `47b1d47b34bfda0a3532cf6c967c5e253258f022`; code-review findings fixed before closure.
