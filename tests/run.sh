@@ -105,7 +105,7 @@ cp -r "$root/tests" "$tmp/tests"
 
 echo "pi 包目录: $pkg"
 # 串行运行真实 Pi 进程用例，避免多个本地 fixture 争抢。
-# Optional arguments run specific copied test files, e.g. bash tests/run.sh tests/extension.test.ts
+# Optional arguments run specific copied test files, e.g. bash tests/run.sh tests/foreground.test.ts
 if [ "$#" -gt 0 ]; then
 	args=()
 	for arg in "$@"; do

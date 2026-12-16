@@ -121,4 +121,4 @@ fi
 echo "✅ 已同步 ${#files[@]} 个文件并校验通过；标记写入 $target/.deployed-from"
 echo "   在 pi 里执行 /reload 生效。"
 echo
-echo "提示：新版不会接管或清理旧 Supervisor 的任务数据。部署前应先结束仍在运行的旧任务。"
+echo "提示：前台版不会接管或清理旧 Supervisor 的任务数据。若从旧版升级，部署前应先结束仍在运行的旧任务。"

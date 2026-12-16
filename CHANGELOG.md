@@ -4,11 +4,15 @@
 
 ### 前台子任务
 
-- `subagent` 直接启动一次性 Pi 子进程，公开参数仅 `role` 和 `task`。使用明确的文件工具、父会话取消和超时。
+- `subagent` 直接启动一次性 Pi 子进程，公开参数仅 `role` 和 `task`；`role` 描述列出五个内置角色的用途，默认 `scout`。角色提示词固定在扩展代码里，不支持自定义角色。
+- 每个角色可通过 `~/.pi/agent/subagent.json` 配置 `model`（`provider/model-id`）和 `thinkingLevel`；未配置时继承主 Pi，配置严格校验、出错即失败。
+- 子 Pi 只开放受限文件工具，`grep`/`find` 使用 Pi 管理的 `rg`/`fd` 并排除 `.git` 和符号链接；没有 shell。
 - 编码任务从已提交的 `HEAD` 创建独立 worktree，只返回候选 commit；不自动应用。
 - 移除 Supervisor 和 `subagent_apply`，不提供后台队列、跨会话恢复、依赖编排或办公交付；不迁移、删除历史任务数据。
 
-## 历史：Pi-native orchestration v1（tickets 01-13）
+## 历史：已移除的 Pi-native orchestration v1（tickets 01-13）
+
+以下记录已被前台版取代，仅保留 v1 变更历史，不代表当前工具接口或行为；实现见 Git `0e8f854`。
 
 #### 架构与控制面
 - 按 Pi agent directory 运行本地 Subagent Supervisor（OS-local IPC、按需启动、空闲退出），

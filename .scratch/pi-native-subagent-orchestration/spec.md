@@ -1,6 +1,8 @@
-Status: implemented (v1; verified by ticket 13)
+Status: historical v1 (superseded by the foreground subagent)
 
 # Pi-native Subagent Orchestration
+
+> Historical v1 design record. This describes the removed Supervisor orchestration system, not the current API or behavior. Current behavior is documented in `README.md` and `docs/adr/0004-foreground-subagents.md`; the v1 implementation remains in Git history at `0e8f854`.
 
 ## Problem Statement
 

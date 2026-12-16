@@ -81,8 +81,8 @@ if [ "$installed" != "$expected" ] || { [ -n "$package_version" ] && [ "$package
 	echo >&2
 	echo "Pi 升级同步清单：" >&2
 	echo "  1. 阅读新版本 Pi 的 CLI、认证、模型配置、JSON 事件和工具接口变更。" >&2
-	echo "  2. 检查并更新 extensions/subagent/（index.ts、runner.ts、child-tools.ts）。" >&2
-	echo "  3. 检查并更新真实父子 Pi 集成测试 tests/foreground.test.ts。" >&2
+	echo "  2. 检查并更新 extensions/subagent/（index.ts、runner.ts、config.ts、child-tools.ts、worktree.ts、SOURCE.md）。" >&2
+	echo "  3. 检查并更新真实父子 Pi 集成测试 tests/foreground.test.ts 与 tests/support/harness.ts。" >&2
 	echo "  4. 运行 bash tests/run.sh 与 shell 检查。" >&2
 	echo "  5. 更新 .pi-version 与 CI 固定版本，再提交。" >&2
 	exit 1

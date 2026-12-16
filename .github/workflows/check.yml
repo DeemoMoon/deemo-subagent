@@ -23,7 +23,7 @@ jobs:
       - name: Validate shell scripts
         run: |
           for script in scripts/*.sh scripts/hooks/* tests/run.sh; do bash -n "$script"; done
-      - name: Check pinned Pi version and upgrade checklist
+      - name: Check pinned Pi version
         run: bash scripts/check-pi-version.sh
       - name: Run tests on current pinned Pi (real foreground parent and child)
         run: bash tests/run.sh

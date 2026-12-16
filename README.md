@@ -7,10 +7,10 @@
 可先在独立 Pi 窗口试用仓库里的扩展，不修改本机部署：
 
 ```bash
-pi -e "$PWD/extensions/subagent/index.ts"
+pi --no-extensions -e "$PWD/extensions/subagent/index.ts"
 ```
 
-不要在同一个 Pi 中同时加载仓库版本和已部署的同名 `subagent`；试用时可用 `--no-extensions -e ...` 只加载这个扩展。
+不要在同一个 Pi 中同时加载仓库版本和已部署的同名 `subagent`。
 
 工具只有两个参数，`role` 可省略：
 
@@ -45,7 +45,7 @@ pi -e "$PWD/extensions/subagent/index.ts"
 - `model` 必须是 `provider/model-id`，通过主 Pi 的模型 Registry 解析；找不到模型或没有凭据就在启动子进程前失败。
 - 配置了模型但没写 `thinkingLevel` 时，不继承主 Pi 的档位，改用该模型自己的默认档。
 - 只写 `thinkingLevel` 而不写 `model` 时，模型仍继承主 Pi，只改档位。
-- 未知键、未知角色、格式错误会让这次调用明确失败，不会被静默忽略；配置在每次调用时读取，改完下一 次调用即生效，不需要 `/reload`。
+- 未知键、未知角色、格式错误会让这次调用明确失败，不会被静默忽略；配置在每次调用时读取，改完下一次调用即生效，不需要 `/reload`。
 
 ## 执行与收尾
 
@@ -61,7 +61,7 @@ bash scripts/check-pi-version.sh
 bash tests/run.sh
 ```
 
-测试使用真实 Pi 父子进程、本地确定性模型与 Pi 搜索工具 fixture、临时 Git 仓库，不访问在线模型。覆盖只读派发、能力隔离、Git 元数据搜索排除、角色模型覆盖与配置校验、超时、取消、父进程退出和候选 commit。部署是单独操作：`bash scripts/sync-to-live.sh` 仅报告差异，显式 `--apply` 才备份并同步。换版前先结束旧版后台任务；新版不会接管或清理它们。
+测试使用真实 Pi 父子进程、本地确定性模型与 Pi 搜索工具 fixture、临时 Git 仓库，不访问在线模型。覆盖只读派发、能力隔离、Git 元数据搜索排除、角色模型覆盖与配置校验、超时、取消、父进程退出和候选 commit。部署是单独操作：`bash scripts/sync-to-live.sh` 仅报告差异，显式 `--apply` 才备份并同步。从旧 Supervisor 版切换前，先结束旧版后台任务；前台版不会接管或清理它们。
 
 - [架构决策：前台子任务](docs/adr/0004-foreground-subagents.md)
 - [架构决策：角色模型配置](docs/adr/0005-role-model-config.md)
