@@ -67,11 +67,9 @@ describe("subagent 装配", () => {
 			[
 				"action",
 				"bundle",
-				"candidateCommit",
 				"capabilities",
 				"capability",
 				"commit",
-				"delegationDepth",
 				"dependsOn",
 				"depth",
 				"invariants",
@@ -79,27 +77,41 @@ describe("subagent 装配", () => {
 				"parentRunId",
 				"parentTaskId",
 				"pin",
-				"pinned",
 				"provider",
 				"references",
 				"resultContract",
 				"retentionDays",
-				"retentionMode",
 				"retentionMs",
 				"reviewScope",
 				"role",
 				"runId",
 				"summaryOnly",
 				"target",
-				"targetRunId",
-				"targetTaskId",
 				"task",
 				"taskId",
-				"timeout",
 				"timeoutMs",
 			],
 		);
-		for (const oldField of ["agent", "tasks", "chain", "agentScope", "confirmProjectAgents", "cwd"]) {
+		const actionSchema = (tool?.parameters?.properties as any)?.action;
+		const actionValues = actionSchema?.enum ?? actionSchema?.anyOf?.flatMap((item: any) => item?.enum ?? []) ?? [];
+		for (const undocumented of ["summary", "summaryOnly"]) {
+			assert.equal(actionValues.includes(undocumented), false, `未文档化 action alias ${undocumented} 不应暴露`);
+		}
+		for (const oldField of [
+			"agent",
+			"tasks",
+			"chain",
+			"agentScope",
+			"confirmProjectAgents",
+			"cwd",
+			"delegationDepth",
+			"candidateCommit",
+			"targetTaskId",
+			"targetRunId",
+			"pinned",
+			"timeout",
+			"retentionMode",
+		]) {
 			assert.equal(oldField in tool.parameters.properties, false, `旧参数 ${oldField} 不应留在新契约里`);
 		}
 	});

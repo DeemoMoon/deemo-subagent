@@ -32,14 +32,28 @@ import {
 } from "./capabilities.mjs";
 import {
 	HARD_MAX_DELEGATION_DEPTH,
+	KNOWN_RESULT_CONTRACTS,
+	KNOWN_WORKSPACE_STRATEGIES,
 	formatModelRef,
+	getProjectConfigStatus,
 	loadModelRegistry,
 	loadSubagentConfig,
 	modelAllowedByList,
 	normalizeModelRef,
 	publicConfigView,
+	readConfigAudit,
+	recordProjectConfigDecision,
 } from "./config.mjs";
 import { currentIdentity } from "./identity.mjs";
+import { createLineAssembler } from "./line.mjs";
+import {
+	ACTIVE_STATUSES,
+	KEEPALIVE_STATUSES,
+	LIVE_STATUSES,
+	SUCCESS_STATUSES,
+	TERMINAL_STATUSES,
+	isTerminalStatus,
+} from "./status.mjs";
 import {
 	RECOVERY_EVIDENCE_VERSION,
 	atomicWriteJson,
@@ -56,6 +70,7 @@ import {
 const IDENTITY = currentIdentity();
 const PROTOCOL_VERSION = IDENTITY.protocol;
 const BUILD_ID = IDENTITY.buildId;
+const ORIGINAL_PARENT_PID = Number(process.ppid);
 const RECOVERY_HEARTBEAT_MS = 120;
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const RPC_START_TIMEOUT_MS = 15_000;
@@ -63,7 +78,7 @@ const RPC_CONTROL_TIMEOUT_MS = 15_000;
 const RPC_RUN_TIMEOUT_MS = 90_000;
 const SHUTDOWN_GRACE_MS = 5_000;
 const CANCEL_GRACE_MS = 5_000;
-const APPROVAL_TTL_MS = 5 * 60 * 1000;
+const APPROVAL_TOKEN_TTL_MS = 30_000;
 const RESUME_PROMPT = "Continue the paused task from where it stopped.";
 
 function activeTaskSummaries() {
@@ -133,9 +148,14 @@ function defaultRunTimeoutMs() {
 	return Number.isFinite(raw) && raw > 0 ? raw : RPC_RUN_TIMEOUT_MS;
 }
 
-function approvalTtlMs() {
-	const raw = Number(process.env.PI_SUBAGENT_APPROVAL_TTL_MS ?? process.env.PI_SUBAGENT_APPROVAL_TTL);
-	return Number.isFinite(raw) && raw > 0 ? raw : APPROVAL_TTL_MS;
+function approvalTokenTtlMs() {
+	const raw = Number(process.env.PI_SUBAGENT_APPROVAL_TOKEN_TTL_MS);
+	return Number.isFinite(raw) && raw > 0 ? raw : APPROVAL_TOKEN_TTL_MS;
+}
+
+function idleTimeoutMs() {
+	const raw = Number(process.env.PI_SUBAGENT_IDLE_TIMEOUT_MS);
+	return Number.isFinite(raw) && raw > 0 ? raw : IDLE_TIMEOUT_MS;
 }
 
 function canonicalJson(value) {
@@ -148,16 +168,6 @@ function canonicalJson(value) {
 function digestValue(value) {
 	return crypto.createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
-
-const TERMINAL_STATUSES = new Set([
-	"completed",
-	"complete-with-limitations",
-	"blocked",
-	"failed",
-	"cancelled",
-	"timed-out",
-	"orphaned",
-]);
 
 function parseArgs(argv) {
 	let agentDir = process.env.PI_CODING_AGENT_DIR;
@@ -249,36 +259,48 @@ const workspaceOrder = [];
 let lastServedWorkspace;
 
 let idleTimer;
+function hasKeepAliveTasks() {
+	for (const runtime of tasksById.values()) {
+		if (KEEPALIVE_STATUSES.has(runtime.record.card?.status)) return true;
+	}
+	try {
+		if (fs.existsSync(scopesRoot)) {
+			for (const scopeEntry of fs.readdirSync(scopesRoot, { withFileTypes: true })) {
+				if (!scopeEntry.isDirectory()) continue;
+				const tasksDir = path.join(scopesRoot, scopeEntry.name, "tasks");
+				if (!fs.existsSync(tasksDir)) continue;
+				for (const taskEntry of fs.readdirSync(tasksDir, { withFileTypes: true })) {
+					if (!taskEntry.isDirectory()) continue;
+					const file = path.join(tasksDir, taskEntry.name, "task.json");
+					if (!fs.existsSync(file)) continue;
+					try {
+						const parsed = JSON.parse(fs.readFileSync(file, "utf-8"));
+						if (KEEPALIVE_STATUSES.has(parsed?.card?.status)) return true;
+					} catch {
+						/* ignore unreadable persisted task state */
+					}
+				}
+			}
+		}
+	} catch {
+		/* best effort keepalive scan */
+	}
+	return false;
+}
 function touchIdle() {
-	if (idleTimer) clearTimeout(idleTimer);
-	idleTimer = undefined;
-	if (activeTaskIds.size > 0) return;
+	if (idleTimer) {
+		clearTimeout(idleTimer);
+		idleTimer = undefined;
+	}
+	if (hasKeepAliveTasks()) return;
 	idleTimer = setTimeout(() => {
-		if (activeTaskIds.size > 0) {
+		if (hasKeepAliveTasks()) {
 			touchIdle();
 			return;
 		}
 		shutdown();
-	}, IDLE_TIMEOUT_MS);
+	}, idleTimeoutMs());
 	idleTimer.unref();
-}
-
-function createLineAssembler(onLine) {
-	let buffer = "";
-	return {
-		push(data) {
-			const lines = data.split("\n");
-			lines[0] = buffer + lines[0];
-			buffer = lines.pop() ?? "";
-			for (const rawLine of lines) {
-				const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-				onLine(line);
-			}
-		},
-		pending() {
-			return buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
-		},
-	};
 }
 
 function getPiInvocation(args) {
@@ -385,8 +407,11 @@ function resolveRetentionInfo(config, params) {
 		ms = maxRetentionDays * dayMs;
 	}
 	const days = ms / dayMs;
+	const explicit = explicitMs !== undefined || explicitDays !== undefined;
 	return {
 		policy: `${days}-day`,
+		source: explicit ? "task" : "config",
+		explicit,
 		retentionDays: days,
 		days,
 		retentionMs: ms,
@@ -465,7 +490,7 @@ function makeCard({
 	role,
 	model,
 	provider,
-	providerDescriptor,
+	providerView,
 	providerSelection,
 	bundle,
 	capabilities,
@@ -497,12 +522,14 @@ function makeCard({
 	const artifactList = mergeByRef([], artifacts);
 	const commitList = mergeByRef([], commits);
 	const dependencyList = cloneJson(dependencies) ?? [];
-	const referenceList = uniqueRefs([
-		workspace.sessionFile,
-		...(Array.isArray(references) ? references : []),
-		...artifactList.map((item) => item.ref),
-		...commitList.map((item) => item.ref),
-	]);
+	const sessionFile = workspace?.sessionFile;
+	const referenceList = uniqueRefs(
+		[
+			...(Array.isArray(references) ? references : []),
+			...artifactList.map((item) => item.ref),
+			...commitList.map((item) => item.ref),
+		].filter((ref) => ref !== sessionFile && !(typeof ref === "string" && ref.endsWith(".jsonl"))),
+	);
 	const result = {
 		output: output ?? "",
 		references: referenceList,
@@ -519,7 +546,7 @@ function makeCard({
 		role,
 		...(model ? { model } : {}),
 		...(provider ? { provider } : {}),
-		...(providerDescriptor ? { providerDescriptor } : {}),
+		...(providerView ? { providerView } : {}),
 		...(providerSelection ? { providerSelection } : {}),
 		...(bundle ? { bundle } : {}),
 		...(capabilities ? { capabilities } : {}),
@@ -945,17 +972,29 @@ function createCandidateCommit(worktreePath, { taskId, runId, branch, baseCommit
 }
 
 function classifyReviewConclusion(text) {
-	const value = text ?? "";
-	const explicit = value.match(
-		/REVIEW\s*:\s*(APPROVED?|LGTM|PASS(?:ED)?|REJECT(?:ED)?|CHANGES[_\s-]*REQUESTED|REQUEST[_\s-]*CHANGES|FAIL(?:ED)?|BLOCKED)/i,
-	);
-	if (explicit) {
-		return /^(?:APPROVED?|LGTM|PASS(?:ED)?)$/i.test(explicit[1]) ? "approved" : "rejected";
+	const value = typeof text === "string" ? text : "";
+	const tokens = [];
+	const pattern = /REVIEW\s*:\s*([A-Za-z_-]+)/gi;
+	let match;
+	while ((match = pattern.exec(value)) !== null) {
+		tokens.push(match[1].trim().toUpperCase());
 	}
-	const rejection =
-		/(?:\bREJECT(?:ED)?\b|\bCHANGES[_\s-]*REQUESTED\b|\bREQUEST[_\s-]*CHANGES\b|\bNOT\s+APPROVED?\b|不通过|拒绝|需修改)/i;
-	if (rejection.test(value)) return "rejected";
-	return "approved";
+	if (tokens.length === 0) return "missing";
+	const decisions = new Set();
+	for (const token of tokens) {
+		if (/^APPROVED?$/.test(token)) decisions.add("approved");
+		else if (
+			/^(?:REJECT(?:ED)?|CHANGES[_-]*REQUESTED|REQUEST[_-]*CHANGES|FAIL(?:ED)?|BLOCKED)$/.test(token)
+		) {
+			decisions.add("rejected");
+		} else {
+			decisions.add("malformed");
+		}
+	}
+	if (decisions.size > 1) return "ambiguous";
+	const decision = [...decisions][0];
+	if (decision === "approved" || decision === "rejected") return decision;
+	return "malformed";
 }
 
 function buildReviewPrompt(task, reviewContext) {
@@ -1029,6 +1068,9 @@ function makeRuntime(scope, taskId, dir, record) {
 		waiters: new Set(),
 		controlRequested: null,
 		controlWaiters: new Set(),
+		lastControlResult: undefined,
+		pendingControlSource: undefined,
+		activeCredential: undefined,
 		executor: undefined,
 		runPromise: undefined,
 		recoveryAttempted: false,
@@ -1285,7 +1327,7 @@ function markRuntimeOrphaned(runtime, reasons, sourceSession = "supervisor-recov
 		role: existing.role,
 		model: existing.model,
 		provider: existing.provider,
-		providerDescriptor: existing.providerDescriptor,
+		providerView: existing.providerView,
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
@@ -1382,7 +1424,14 @@ function loadRuntime(scope, taskId) {
 			workspaceIdentity: parsed.scope?.workspaceIdentity ?? scope.workspaceIdentity,
 		},
 		input: parsed.input ?? {},
-		card: parsed.card ?? {},
+		card: parsed.card
+			? {
+					...parsed.card,
+					...(parsed.card.providerView || !parsed.card.providerDescriptor
+						? {}
+						: { providerView: parsed.card.providerDescriptor }),
+				}
+			: {},
 		audit: Array.isArray(parsed.audit) ? parsed.audit : [],
 		approvals: Array.isArray(parsed.approvals) ? parsed.approvals : [],
 		generation: Number.isInteger(parsed.generation) ? parsed.generation : 0,
@@ -1456,13 +1505,17 @@ function cardView(runtime, extra = {}) {
 		workspace: { ...(card.workspace ?? {}) },
 		result: {
 			...(card.result ?? {}),
-			references: [...(card.result?.references ?? [])],
+			references: [...(card.result?.references ?? [])].filter(
+				(ref) => ref !== card.workspace?.sessionFile && !String(ref).endsWith(".jsonl"),
+			),
 			artifacts: cloneJson(card.result?.artifacts ?? card.artifacts ?? []) ?? [],
 			commits: cloneJson(card.result?.commits ?? card.commits ?? []) ?? [],
 		},
 		artifacts: cloneJson(card.artifacts ?? card.result?.artifacts ?? []) ?? [],
 		commits: cloneJson(card.commits ?? card.result?.commits ?? []) ?? [],
-		references: [...(card.references ?? card.result?.references ?? [])],
+		references: [...(card.references ?? card.result?.references ?? [])].filter(
+			(ref) => ref !== card.workspace?.sessionFile && !String(ref).endsWith(".jsonl"),
+		),
 		dependencies: cloneJson(card.dependencies ?? []) ?? [],
 		validation: {
 			...(card.validation ?? {}),
@@ -1470,7 +1523,9 @@ function cardView(runtime, extra = {}) {
 		},
 		limitations: [...(card.limitations ?? [])],
 		nextActions: [...(card.nextActions ?? [])],
-		audit: runtime.record.audit.map((entry) => ({ ...entry })),
+		audit: [...runtime.record.audit, ...readReadAudit(runtime)]
+			.map((entry) => ({ ...entry }))
+			.sort((a, b) => String(a.timestamp ?? "").localeCompare(String(b.timestamp ?? ""))),
 		...extra,
 	};
 }
@@ -1487,22 +1542,11 @@ function publicApprovalView(approval) {
 		parametersDigest: approval.parametersDigest,
 		requestedAt: approval.requestedAt,
 		requestedBy: approval.requestedBy,
-		expiresAt: approval.expiresAt,
 	};
-	for (const key of ["decidedAt", "decidedBy", "consumedAt", "consumed", "reason", "decision"]) {
+	for (const key of ["decidedAt", "decidedBy", "consumedAt", "consumed", "consumptionDigest", "reason", "decision"]) {
 		if (approval[key] !== undefined) view[key] = approval[key];
 	}
 	return view;
-}
-
-function expireApproval(approval, nowMs = Date.now()) {
-	if (approval.status !== "pending") return false;
-	const expiresMs = Date.parse(approval.expiresAt ?? "");
-	if (Number.isFinite(expiresMs) && expiresMs > nowMs) return false;
-	approval.status = "expired";
-	approval.decidedAt = nowIso();
-	approval.reason = "Approval request expired before user confirmation";
-	return true;
 }
 
 function invalidatePendingApprovals(runtime, status, reason, sourceSession) {
@@ -1535,8 +1579,6 @@ function createApprovalRequest(
 	runtime.record.approvals = Array.isArray(runtime.record.approvals) ? runtime.record.approvals : [];
 	const generation = runtime.record.generation ?? 0;
 	const digest = digestValue(parameters);
-
-	for (const approval of runtime.record.approvals) expireApproval(approval);
 
 	let approval = [...runtime.record.approvals]
 		.reverse()
@@ -1573,7 +1615,6 @@ function createApprovalRequest(
 			parametersDigest: digest,
 			requestedAt: now,
 			requestedBy: normalizeSession(sourceSession),
-			expiresAt: new Date(Date.now() + approvalTtlMs()).toISOString(),
 			status: "pending",
 			generation,
 			previousStatus: previousStatus ?? (card.status === "awaiting-approval" ? runtime.record.previousStatus : card.status),
@@ -1609,6 +1650,313 @@ function createApprovalRequest(
 	return approval;
 }
 
+const uiGrants = new Map();
+
+function readProcParentPid(pid) {
+	try {
+		const raw = fs.readFileSync(`/proc/${pid}/stat`, "utf-8");
+		const close = raw.lastIndexOf(")");
+		if (close === -1) return undefined;
+		const fields = raw.slice(close + 2).trim().split(/\s+/);
+		const ppid = Number(fields[1]);
+		return Number.isInteger(ppid) && ppid > 0 ? ppid : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function processIsAlive(pid) {
+	if (!Number.isInteger(pid) || pid <= 1) return false;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		return error?.code === "EPERM";
+	}
+}
+
+function isProcessDescendant(pid, ancestorPid) {
+	if (!Number.isInteger(pid) || !Number.isInteger(ancestorPid)) return false;
+	let current = pid;
+	for (let depth = 0; depth < 128 && current > 1; depth++) {
+		if (current === ancestorPid) return true;
+		const parent = readProcParentPid(current);
+		if (!parent || parent === current) break;
+		current = parent;
+	}
+	return false;
+}
+
+function isActiveExecutorProcess(pid) {
+	for (const runtime of tasksById.values()) {
+		const execPid = Number(runtime.executor?.pid ?? runtime.executor?.pid);
+		if (!Number.isInteger(execPid) || execPid <= 1) continue;
+		if (pid === execPid || isProcessDescendant(pid, execPid)) return true;
+	}
+	return false;
+}
+
+function resolvePeerPid(socket) {
+	try {
+		const fd = socket?._handle?.fd;
+		if (!Number.isInteger(fd)) return undefined;
+		const link = fs.readlinkSync(`/proc/self/fd/${fd}`);
+		const matchInode = /^socket:\[(\d+)\]$/.exec(link);
+		if (!matchInode) return undefined;
+		const serverInode = matchInode[1];
+		const output = execFileSync("ss", ["-xap"], { encoding: "utf-8", timeout: 1000 });
+		let peerInode;
+		for (const line of output.split("\n")) {
+			if (!line.includes("ESTAB")) continue;
+			const match = /\s(\d+)\s+\*\s+(\d+)\s+users:/.exec(line);
+			if (match && match[1] === serverInode) {
+				peerInode = match[2];
+				break;
+			}
+		}
+		if (!peerInode) return undefined;
+		const target = `socket:[${peerInode}]`;
+		for (const entry of fs.readdirSync("/proc")) {
+			if (!/^\d+$/.test(entry)) continue;
+			const pid = Number(entry);
+			let fds = [];
+			try {
+				fds = fs.readdirSync(`/proc/${pid}/fd`);
+			} catch {
+				continue;
+			}
+			for (const fdName of fds) {
+				try {
+					if (fs.readlinkSync(`/proc/${pid}/fd/${fdName}`) === target) return pid;
+				} catch {
+					/* process may exit while scanning */
+				}
+			}
+		}
+	} catch {
+		/* peer pid resolution is best-effort; grants still require a secret nonce */
+	}
+	return undefined;
+}
+
+function readProcCmdlineParts(pid) {
+	try {
+		const raw = fs.readFileSync(`/proc/${pid}/cmdline`);
+		return raw
+			.toString("utf-8")
+			.split("\0")
+			.filter(Boolean);
+	} catch {
+		return [];
+	}
+}
+
+function isPiClientProcess(pid) {
+	const parts = readProcCmdlineParts(pid);
+	if (parts.length === 0) return false;
+	const piEntry = process.env.PI_SUBAGENT_PI_ENTRY;
+	if (piEntry && parts.some((part) => part === piEntry || part.includes(piEntry))) return true;
+	return parts.some((part) => {
+		const base = path.basename(String(part)).toLowerCase();
+		return (
+			base === "pi" ||
+			base === "pi.exe" ||
+			base.startsWith("pi-") ||
+			String(part).includes("pi-coding-agent")
+		);
+	});
+}
+
+function authorizeApprovalCaller(pid, socket, { allowUiClient = false } = {}) {
+	if (!Number.isInteger(pid) || pid <= 1 || !processIsAlive(pid)) {
+		return { ok: false, reason: "Caller process identity is not alive or invalid" };
+	}
+	if (pid === process.pid || isProcessDescendant(pid, process.pid) || isActiveExecutorProcess(pid)) {
+		return { ok: false, reason: "Executor/child descendants cannot approve or reject controlled actions" };
+	}
+	const peerPid = resolvePeerPid(socket);
+	if (peerPid && peerPid !== pid) {
+		return { ok: false, reason: "Declared caller PID does not match the IPC peer process" };
+	}
+	if (allowUiClient) {
+		const isOriginalParent = Number.isInteger(ORIGINAL_PARENT_PID) && pid === ORIGINAL_PARENT_PID;
+		if (!isOriginalParent && !isPiClientProcess(pid)) {
+			return { ok: false, reason: "Caller is not an active parent Pi UI process" };
+		}
+	}
+	return { ok: true, peerPid };
+}
+
+function registerUiGrant(params, request, socket) {
+	const nonce = typeof params.uiGrant === "string" ? params.uiGrant : "";
+	if (nonce.length < 32) {
+		throw Object.assign(new Error("UI approval grant requires a high-entropy nonce"), {
+			code: "approval_caller_unauthorized",
+		});
+	}
+	const declaredPid = Number(params.clientPid ?? request?.clientPid);
+	const auth = authorizeApprovalCaller(declaredPid, socket, { allowUiClient: true });
+	if (!auth.ok) {
+		throw Object.assign(new Error(`UI approval grant rejected: ${auth.reason}`), {
+			code: "approval_caller_unauthorized",
+		});
+	}
+	const now = Date.now();
+	for (const [key, grant] of uiGrants) {
+		if (grant.expiresAt <= now || grant.used) uiGrants.delete(key);
+	}
+	const digest = crypto.createHash("sha256").update(nonce).digest("hex");
+	uiGrants.set(digest, {
+		clientPid: declaredPid,
+		sourceSession: normalizeSession(params.sourceSession),
+		expiresAt: now + 60_000,
+		used: false,
+	});
+	return { ok: true, expiresAt: new Date(now + 60_000).toISOString() };
+}
+
+function verifyAndConsumeUiGrant(params, request, socket) {
+	const nonce = typeof params.uiGrant === "string" ? params.uiGrant : "";
+	if (nonce.length < 32) {
+		throw Object.assign(new Error("Approving or rejecting requires an active parent Pi UI session grant"), {
+			code: "approval_caller_unauthorized",
+		});
+	}
+	const digest = crypto.createHash("sha256").update(nonce).digest("hex");
+	const grant = uiGrants.get(digest);
+	if (!grant || grant.used || grant.expiresAt <= Date.now()) {
+		throw Object.assign(new Error("UI approval grant is missing, expired, or already consumed"), {
+			code: "approval_caller_unauthorized",
+		});
+	}
+	const declaredPid = Number(request?.clientPid ?? grant.clientPid);
+	if (declaredPid !== grant.clientPid) {
+		throw Object.assign(new Error("UI approval grant is bound to a different caller process"), {
+			code: "approval_caller_unauthorized",
+		});
+	}
+	const auth = authorizeApprovalCaller(grant.clientPid, socket, { allowUiClient: true });
+	if (!auth.ok) {
+		throw Object.assign(new Error(`UI approval caller rejected: ${auth.reason}`), {
+			code: "approval_caller_unauthorized",
+		});
+	}
+	if (normalizeSession(params.sourceSession) !== grant.sourceSession) {
+		throw Object.assign(new Error("UI approval grant is bound to a different parent session"), {
+			code: "approval_caller_unauthorized",
+		});
+	}
+	grant.used = true;
+	uiGrants.delete(digest);
+	return { ok: true, clientPid: grant.clientPid, sourceSession: grant.sourceSession };
+}
+
+function mintApprovalCredential(runtime, approval) {
+	const secret = crypto.randomBytes(32).toString("hex");
+	const credential = {
+		secret,
+		digest: digestValue(secret),
+		consumed: false,
+		expiresAt: Date.now() + approvalTokenTtlMs(),
+		binding: {
+			taskId: runtime.taskId,
+			runId: approval.runId,
+			generation: approval.generation ?? runtime.record.generation ?? 0,
+			requestId: approval.requestId,
+			action: approval.action,
+			sideEffect: approval.sideEffect,
+			target: approval.target,
+			parametersDigest: approval.parametersDigest,
+		},
+	};
+	runtime.activeCredential = credential;
+	return credential;
+}
+
+function consumeApprovalCredential(runtime, approval, credential, sourceSession, expected = {}) {
+	if (!credential || credential.consumed === true) {
+		return { ok: false, reason: "Single-use approval credential was already consumed or is missing" };
+	}
+	if (Date.now() > credential.expiresAt) {
+		credential.consumed = true;
+		delete credential.secret;
+		if (runtime.activeCredential === credential) runtime.activeCredential = undefined;
+		return { ok: false, reason: "Single-use approval credential expired before execution" };
+	}
+	if (!credential.secret || digestValue(credential.secret) !== credential.digest) {
+		return { ok: false, reason: "Single-use approval credential digest verification failed" };
+	}
+	const card = runtime.record.card ?? {};
+	const binding = credential.binding;
+	const expectedBinding = {
+		taskId: runtime.taskId,
+		runId: approval.runId,
+		generation: approval.generation ?? runtime.record.generation ?? 0,
+		requestId: approval.requestId,
+		action: approval.action,
+		sideEffect: approval.sideEffect,
+		target: approval.target,
+		parametersDigest: approval.parametersDigest,
+	};
+	if (
+		digestValue(binding) !== digestValue(expectedBinding) ||
+		card.runId !== approval.runId ||
+		(approval.generation ?? 0) !== (runtime.record.generation ?? 0) ||
+		approval.sideEffect !== card.sideEffect ||
+		(approval.parameters && digestValue(approval.parameters) !== approval.parametersDigest) ||
+		(expected.action && expected.action !== approval.action) ||
+		(expected.target !== undefined && expected.target !== approval.target) ||
+		(expected.parametersDigest && expected.parametersDigest !== approval.parametersDigest)
+	) {
+		return { ok: false, reason: "Single-use approval credential binding no longer matches Task Run/action/target/parameters" };
+	}
+	credential.consumed = true;
+	const digest = credential.digest;
+	delete credential.secret;
+	if (runtime.activeCredential === credential) runtime.activeCredential = undefined;
+	const now = nowIso();
+	approval.status = "approved";
+	approval.decision = "approved";
+	approval.decidedAt = now;
+	approval.decidedBy = normalizeSession(sourceSession);
+	approval.consumedAt = now;
+	approval.consumed = true;
+	approval.consumptionDigest = digest;
+	runtime.record.card = {
+		...card,
+		approval: publicApprovalView(approval),
+		updatedAt: now,
+	};
+	persistRecord(runtime);
+	auditAction(runtime, "approval-approved", sourceSession);
+	return { ok: true, digest };
+}
+
+function verifyConsumedApprovalCredential(runtime, approval, credential, expected = {}) {
+	const card = runtime.record.card ?? {};
+	if (!credential || credential.consumed !== true || credential.secret !== undefined) {
+		return { ok: false, reason: "Single-use approval credential was not consumed at the side-effect boundary" };
+	}
+	if (!approval.consumed || approval.consumptionDigest !== credential.digest) {
+		return { ok: false, reason: "Approval credential consumption digest does not match this action" };
+	}
+	const binding = credential.binding;
+	const required = {
+		taskId: runtime.taskId,
+		runId: card.runId,
+		generation: runtime.record.generation ?? 0,
+		requestId: approval.requestId,
+		action: expected.action ?? approval.action,
+		sideEffect: expected.sideEffect ?? approval.sideEffect,
+		target: expected.target !== undefined ? expected.target : approval.target,
+		parametersDigest: expected.parametersDigest ?? approval.parametersDigest,
+	};
+	if (digestValue(binding) !== digestValue(required)) {
+		return { ok: false, reason: "Approval credential is bound to different Task Run/action/target/parameters" };
+	}
+	return { ok: true, digest: credential.digest };
+}
+
 function auditAction(runtime, action, sourceSession) {
 	runtime.record.audit.push({
 		action,
@@ -1616,6 +1964,54 @@ function auditAction(runtime, action, sourceSession) {
 		timestamp: nowIso(),
 	});
 	persistRecord(runtime);
+}
+
+function readAuditPath(runtime) {
+	return path.join(runtime.dir, "read-audit.jsonl");
+}
+
+function appendReadAudit(runtime, action, sourceSession) {
+	try {
+		if (!fs.existsSync(runtime.dir)) return;
+		const entry = {
+			action,
+			sessionId: normalizeSession(sourceSession),
+			timestamp: nowIso(),
+			scope: "read",
+		};
+		fs.appendFileSync(readAuditPath(runtime), `${JSON.stringify(entry)}\n`, {
+			encoding: "utf-8",
+			mode: 0o600,
+		});
+	} catch {
+		/* lightweight read audit is best effort and must not mutate task.json */
+	}
+}
+
+function readReadAudit(runtime) {
+	const file = readAuditPath(runtime);
+	if (!fs.existsSync(file)) return [];
+	try {
+		const lines = fs
+			.readFileSync(file, "utf-8")
+			.split("\n")
+			.filter((line) => line.trim());
+		const entries = [];
+		for (const line of lines.slice(-200)) {
+			try {
+				const parsed = JSON.parse(line);
+				if (parsed && typeof parsed === "object") {
+					delete parsed.scope;
+					entries.push(parsed);
+				}
+			} catch {
+				/* ignore malformed audit line */
+			}
+		}
+		return entries;
+	} catch {
+		return [];
+	}
 }
 
 function notifyWaiters(runtime) {
@@ -2366,11 +2762,12 @@ async function terminateProcessGroup(exec, graceMs = cancelGraceMs()) {
 	return { forced, graceMs: Math.max(0, graceMs), pid };
 }
 
-function requestRuntimeControl(runtime, kind) {
+function requestRuntimeControl(runtime, kind, sourceSession) {
 	const priority = { pause: 1, timeout: 2, cancel: 3 };
 	const current = runtime.controlRequested;
 	if (current && priority[current] >= priority[kind]) return;
 	runtime.controlRequested = kind;
+	if (kind === "pause") runtime.pendingControlSource = sourceSession;
 	for (const waiter of [...runtime.controlWaiters]) {
 		try {
 			waiter();
@@ -2508,7 +2905,7 @@ function normalizeTaskDependencies(params) {
 
 function isSuccessfulDependencyCard(card) {
 	if (!card) return false;
-	if (!["completed", "complete-with-limitations"].includes(card.status)) return false;
+	if (!SUCCESS_STATUSES.has(card.status)) return false;
 	return card.validation?.passed === true;
 }
 
@@ -3472,7 +3869,7 @@ function evaluateOfficeArtifactCompletion({
 			artifact: undefined,
 		};
 	}
-	const provider = existing.providerDescriptor ?? input?.selection?.providerView ?? input?.selection?.provider;
+	const provider = existing.providerView ?? input?.selection?.providerView ?? input?.selection?.provider;
 	const root = path.resolve(workspace?.cwd ?? input?.runCwd ?? input?.cwd ?? process.cwd());
 	const baseState = workspace?.baseState ?? input?.officeBaseState ?? {};
 	const target = workspace?.target ?? contract.target ?? input?.officeTarget ?? null;
@@ -3650,7 +4047,7 @@ function finalizeBlocked(runtime, reason, options = {}) {
 		role: existing.role,
 		model: existing.model,
 		provider: existing.provider,
-		providerDescriptor: existing.providerDescriptor,
+		providerView: existing.providerView,
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
@@ -3786,7 +4183,11 @@ function evaluateReviewCompletion({
 		summary:
 			decision === "approved"
 				? "Reviewer approved the exact candidate commit and scope"
-				: "Reviewer rejected the candidate commit",
+				: decision === "rejected"
+					? "Reviewer rejected the candidate commit"
+					: decision === "ambiguous"
+						? "Reviewer conclusion was ambiguous; no Reviewed Commit was formed"
+						: "Reviewer output did not contain an explicit REVIEW: APPROVED conclusion; no Reviewed Commit was formed",
 		commit: { ...targetCandidate },
 		reviewScope: { ...scope },
 		targetTaskId: reviewContext.targetTaskId,
@@ -3801,12 +4202,20 @@ function evaluateReviewCompletion({
 	};
 	if (decision !== "approved") {
 		pushUnique(limitations, "Reviewer did not approve the candidate commit; no Reviewed Commit was formed");
+		const reason =
+			decision === "rejected"
+				? `Reviewer rejected candidate commit ${commitSha}`
+				: decision === "ambiguous"
+					? `Reviewer conclusion is ambiguous or conflicting for candidate commit ${commitSha}; fail-closed without a Reviewed Commit`
+					: `Reviewer output is missing a valid explicit REVIEW: APPROVED conclusion for candidate commit ${commitSha}; fail-closed without a Reviewed Commit`;
 		return {
 			review,
 			status: "blocked",
-			reason: `Reviewer rejected candidate commit ${commitSha}`,
+			reason,
 			nextActions: [
-				"Address the review findings with a new implementer Task Run; rejected candidate is not a Reviewed Commit",
+				decision === "rejected"
+					? "Address the review findings with a new implementer Task Run; rejected candidate is not a Reviewed Commit"
+					: "Request a fresh independent review with an explicit REVIEW: APPROVED or REVIEW: REJECTED conclusion",
 			],
 			validationPassed: false,
 		};
@@ -4046,7 +4455,7 @@ function finalizeNormal(runtime, exec, input, outcome) {
 		role: existing.role,
 		model: exec?.getActualModel?.() ?? input.model,
 		provider: existing.provider,
-		providerDescriptor: existing.providerDescriptor,
+		providerView: existing.providerView,
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
@@ -4097,7 +4506,7 @@ function finalizeFailed(runtime, exec, input, error) {
 		role: existing.role,
 		model: exec?.getActualModel?.() ?? input?.model ?? existing.model,
 		provider: existing.provider,
-		providerDescriptor: existing.providerDescriptor,
+		providerView: existing.providerView,
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
@@ -4144,7 +4553,7 @@ function finalizeSuspended(runtime, exec, input, pauseResult) {
 		role: existing.role,
 		model: exec?.getActualModel?.() ?? input.model ?? existing.model,
 		provider: existing.provider,
-		providerDescriptor: existing.providerDescriptor,
+		providerView: existing.providerView,
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
@@ -4233,7 +4642,7 @@ function finalizeTerminated(runtime, exec, input, terminal) {
 		role: existing.role,
 		model: exec?.getActualModel?.() ?? input?.model ?? existing.model,
 		provider: existing.provider,
-		providerDescriptor: existing.providerDescriptor,
+		providerView: existing.providerView,
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
@@ -4262,7 +4671,36 @@ function finalizeTerminated(runtime, exec, input, terminal) {
 	return cardView(runtime);
 }
 
+function verifySessionCanBeSaved(sessionFile) {
+	if (!sessionFile) return { ok: false, reason: "Pi RPC did not report a session file" };
+	try {
+		const stat = fs.statSync(sessionFile);
+		if (!stat.isFile() || stat.size <= 0) return { ok: false, reason: "session file is missing or empty" };
+		const content = fs.readFileSync(sessionFile, "utf-8");
+		const firstLine = content.split("\n").find((line) => line.trim());
+		if (!firstLine) return { ok: false, reason: "session file is empty" };
+		const header = JSON.parse(firstLine);
+		if (header?.type !== "session") return { ok: false, reason: "session file header is invalid" };
+		fs.accessSync(sessionFile, fs.constants.W_OK);
+		fs.accessSync(path.dirname(sessionFile), fs.constants.W_OK);
+		return { ok: true };
+	} catch (error) {
+		return {
+			ok: false,
+			reason: `session file cannot be written: ${error instanceof Error ? error.message : String(error)}`,
+		};
+	}
+}
+
 async function pauseExecutor(runtime, exec) {
+	const preflightFile = exec.getSessionFile?.() ?? exec.resolveSessionFile?.();
+	const preflight = verifySessionCanBeSaved(preflightFile);
+	if (!preflight.ok) {
+		return {
+			ok: false,
+			reason: `Pause could not confirm that the Pi session can be saved before aborting the turn: ${preflight.reason}`,
+		};
+	}
 	// Preserve any in-flight streamed output before aborting the turn when the
 	// RPC child has already started receiving a response.
 	const partialDeadline = Date.now() + 200;
@@ -4302,6 +4740,28 @@ async function pauseExecutor(runtime, exec) {
 	return { ok: true, sessionFile, bytes: confirmation.bytes };
 }
 
+function notifyControlResult(runtime) {
+	notifyWaiters(runtime);
+}
+
+async function waitForPauseOutcome(runtime, timeoutMs = 30_000) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (runtime.lastControlResult?.kind === "pause") return runtime.lastControlResult;
+		const status = runtime.record.card?.status;
+		if (status !== "running" && status !== "queued") {
+			return {
+				kind: "pause",
+				ok: status === "suspended",
+				status,
+				reason: status === "suspended" ? undefined : `Task Run became ${status} before pause settled`,
+			};
+		}
+		await delay(20);
+	}
+	return { kind: "pause", ok: false, reason: "Pause could not be confirmed within the control timeout; Task Run remains running" };
+}
+
 async function handleControlOutcome(runtime, exec, input, initialControl, timeoutMs) {
 	let control = runtime.controlRequested ?? initialControl;
 	while (true) {
@@ -4310,7 +4770,13 @@ async function handleControlOutcome(runtime, exec, input, initialControl, timeou
 			const paused = await pauseExecutor(runtime, exec);
 			if (paused.ok) {
 				const latest = runtime.controlRequested ?? "pause";
-				if (latest === "pause") return finalizeSuspended(runtime, exec, input, paused);
+				if (latest === "pause") {
+					const result = finalizeSuspended(runtime, exec, input, paused);
+					runtime.controlRequested = null;
+					runtime.lastControlResult = { kind: "pause", ok: true, status: "suspended", at: nowIso() };
+					notifyControlResult(runtime);
+					return result;
+				}
 				control = latest;
 				continue;
 			}
@@ -4318,7 +4784,26 @@ async function handleControlOutcome(runtime, exec, input, initialControl, timeou
 				control = runtime.controlRequested ?? "cancel";
 				continue;
 			}
-			return finalizeFailed(runtime, exec, input, new Error(paused.reason));
+			// A failed pause must not corrupt a healthy running Task Run. Leave
+			// the Executor alive, clear the control request, record a diagnostic
+			// and continue observing the original run so retry/cancel still work.
+			runtime.controlRequested = null;
+			const sourceSession = normalizeSession(runtime.pendingControlSource ?? runtime.record.card?.sourceSession);
+			runtime.pendingControlSource = undefined;
+			const existing = runtime.record.card;
+			const evidence = [...(existing.validation?.evidence ?? [])];
+			pushUnique(evidence, `Pause failed and Task Run remains running: ${paused.reason}`);
+			runtime.record.card = {
+				...existing,
+				status: "running",
+				validation: { ...(existing.validation ?? {}), evidence },
+				updatedAt: nowIso(),
+			};
+			persistRecord(runtime);
+			auditAction(runtime, "pause-failed", sourceSession);
+			runtime.lastControlResult = { kind: "pause", ok: false, reason: paused.reason, at: nowIso() };
+			notifyControlResult(runtime);
+			return { __continue: true };
 		}
 		const terminalKind = current === "timeout" && runtime.controlRequested !== "cancel" ? "timed-out" : "cancelled";
 		const termination = await terminateProcessGroup(exec, cancelGraceMs());
@@ -4460,7 +4945,7 @@ function startRunLoop(runtime, input, prompt, workspaceKey = runtime.scope.key) 
 					role: existing.role,
 					model: existing.model ?? input?.model,
 					provider: existing.provider,
-					providerDescriptor: existing.providerDescriptor,
+					providerView: existing.providerView,
 					providerSelection: existing.providerSelection,
 					bundle: existing.bundle,
 					capabilities: existing.capabilities,
@@ -4556,7 +5041,8 @@ async function runLoop(runtime, input, prompt) {
 		runtime.executor = exec;
 
 		if (runtime.controlRequested) {
-			return await handleControlOutcome(runtime, exec, input, runtime.controlRequested, timeoutMs);
+			const outcome = await handleControlOutcome(runtime, exec, input, runtime.controlRequested, timeoutMs);
+			if (!outcome?.__continue) return outcome;
 		}
 
 		timeoutTimer = setTimeout(
@@ -4601,7 +5087,8 @@ async function runLoop(runtime, input, prompt) {
 		await exec.sendCommand("set_auto_retry", { enabled: false });
 
 		if (runtime.controlRequested) {
-			return await handleControlOutcome(runtime, exec, input, runtime.controlRequested, timeoutMs);
+			const outcome = await handleControlOutcome(runtime, exec, input, runtime.controlRequested, timeoutMs);
+			if (!outcome?.__continue) return outcome;
 		}
 
 		const settledPromise = exec.waitForEvent((event) => event?.type === "agent_settled", undefined);
@@ -4612,7 +5099,8 @@ async function runLoop(runtime, input, prompt) {
 			settledPromise.catch(() => {});
 			settledPromise.cancel?.();
 			if (runtime.controlRequested) {
-				return await handleControlOutcome(runtime, exec, input, runtime.controlRequested, timeoutMs);
+				const outcome = await handleControlOutcome(runtime, exec, input, runtime.controlRequested, timeoutMs);
+				if (!outcome?.__continue) return outcome;
 			}
 			throw error;
 		}
@@ -4636,20 +5124,25 @@ async function runLoop(runtime, input, prompt) {
 			});
 		}
 
-		const race = await waitForSettledOrControl(runtime, settledPromise);
-		if (race.kind === "control" || runtime.controlRequested) {
-			settledPromise.catch(() => {});
-			settledPromise.cancel?.();
-			return await handleControlOutcome(
-				runtime,
-				exec,
-				input,
-				race.control ?? runtime.controlRequested,
-				timeoutMs,
-			);
+		let settled;
+		while (true) {
+			const race = await waitForSettledOrControl(runtime, settledPromise);
+			if (race.kind === "control" || runtime.controlRequested) {
+				const outcome = await handleControlOutcome(
+					runtime,
+					exec,
+					input,
+					race.control ?? runtime.controlRequested,
+					timeoutMs,
+				);
+				if (outcome?.__continue) continue;
+				settledPromise.catch(() => {});
+				settledPromise.cancel?.();
+				return outcome;
+			}
+			settled = race.event;
+			break;
 		}
-
-		const settled = race.event;
 		let failureReason = settled?.aborted ? "Pi RPC run was aborted" : undefined;
 		const last = await exec.sendCommand("get_last_assistant_text");
 		const finalText = typeof last?.text === "string" ? last.text : "";
@@ -4658,7 +5151,8 @@ async function runLoop(runtime, input, prompt) {
 	} catch (error) {
 		if (runtime.controlRequested) {
 			try {
-				return await handleControlOutcome(runtime, exec, input, runtime.controlRequested, timeoutMs);
+				const outcome = await handleControlOutcome(runtime, exec, input, runtime.controlRequested, timeoutMs);
+				if (!outcome?.__continue) return outcome;
 			} catch (controlError) {
 				return finalizeFailed(runtime, exec, input, controlError);
 			}
@@ -4707,7 +5201,7 @@ function attachRecoveredRun(runtime, evidence) {
 		role: existing.role,
 		model: existing.model ?? input.model,
 		provider: existing.provider,
-		providerDescriptor: existing.providerDescriptor,
+		providerView: existing.providerView,
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
@@ -5201,7 +5695,7 @@ function maybeStartQueuedDependency(runtime) {
 		role: existing.role,
 		model: existing.model ?? input.model,
 		provider: existing.provider,
-		providerDescriptor: existing.providerDescriptor,
+		providerView: existing.providerView,
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
@@ -5417,13 +5911,178 @@ function resolveReviewTarget(intent, scope) {
 	};
 }
 
+const SIDE_EFFECT_ORDER = Object.freeze({
+	read: 0,
+	"isolated-write": 1,
+	"controlled-delivery": 2,
+	"external-action": 3,
+});
+
+function normalizeSideEffectValue(value, fallback = "read") {
+	if (typeof value !== "string" || !value.trim()) return fallback;
+	const normalized = value
+		.trim()
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "");
+	if (["none", "read", "read-only"].includes(normalized)) return "read";
+	if (["write", "isolated-write", "isolated"].includes(normalized)) return "isolated-write";
+	if (["controlled-delivery", "delivery"].includes(normalized)) return "controlled-delivery";
+	if (["external-action", "external"].includes(normalized)) return "external-action";
+	return normalized;
+}
+
+function sideEffectOrder(value) {
+	const normalized = normalizeSideEffectValue(value, "read");
+	return SIDE_EFFECT_ORDER[normalized] ?? Number.POSITIVE_INFINITY;
+}
+
+function findParentRuntimeForTask(scope, params) {
+	if (typeof params.parentTaskId === "string" && params.parentTaskId.trim()) {
+		return loadRuntime(scope, params.parentTaskId.trim());
+	}
+	if (typeof params.parentRunId === "string" && params.parentRunId.trim()) {
+		return loadScopeRuntimes(scope).find(
+			(runtime) => runtime.record.card?.runId === params.parentRunId.trim(),
+		);
+	}
+	return undefined;
+}
+
+function requestedResultContractKind({ roleName, role, params }) {
+	const contract = params?.resultContract;
+	let explicitKind;
+	if (typeof contract === "string" && contract.trim()) explicitKind = contract.trim();
+	else if (contract && typeof contract === "object" && !Array.isArray(contract)) {
+		explicitKind = typeof contract.type === "string"
+			? contract.type
+			: typeof contract.kind === "string"
+				? contract.kind
+				: typeof contract.resultType === "string"
+					? contract.resultType
+					: undefined;
+	}
+	if (explicitKind) {
+		const normalized = explicitKind
+			.trim()
+			.toLowerCase()
+			.replace(/[^a-z0-9]+/g, "-")
+			.replace(/^-+|-+$/g, "");
+		if (!KNOWN_RESULT_CONTRACTS.includes(normalized)) return { kind: normalized, invalid: true };
+		return { kind: normalized, explicit: true };
+	}
+	if (roleName === "implementer") return { kind: "candidate-commit" };
+	if (roleName === "reviewer") return { kind: "review" };
+	if (OFFICE_ARTIFACT_ROLES.has(roleName)) return { kind: "staged-artifact" };
+	if (roleName === "planner") return { kind: "plan" };
+	if (roleName === "scout" || roleName === "researcher") return { kind: "findings" };
+	return { kind: typeof role?.resultContract === "string" ? role.resultContract : "findings" };
+}
+
+function validateRoleProfileDefinition(role, roleProfiles) {
+	const errors = [];
+	if (!KNOWN_WORKSPACE_STRATEGIES.includes(role.workspaceStrategy)) {
+		errors.push(`Role Profile ${role.name} declares unknown workspaceStrategy: ${role.workspaceStrategy}`);
+	}
+	for (const strategy of role.allowedWorkspaceStrategies ?? [role.workspaceStrategy]) {
+		if (!KNOWN_WORKSPACE_STRATEGIES.includes(strategy)) {
+			errors.push(`Role Profile ${role.name} declares unknown allowed workspace strategy: ${strategy}`);
+		}
+	}
+	if (
+		role.allowedWorkspaceStrategies?.length &&
+		!role.allowedWorkspaceStrategies.includes(role.workspaceStrategy)
+	) {
+		errors.push(
+			`Role Profile ${role.name} workspaceStrategy ${role.workspaceStrategy} is not in allowedWorkspaceStrategies`,
+		);
+	}
+	for (const contract of role.allowedResultContracts ?? []) {
+		if (!KNOWN_RESULT_CONTRACTS.includes(contract)) {
+			errors.push(`Role Profile ${role.name} declares unknown Result Contract: ${contract}`);
+		}
+	}
+	if (role.maxSideEffect !== undefined) {
+		const ceiling = normalizeSideEffectValue(role.maxSideEffect, "invalid");
+		if (!(ceiling in SIDE_EFFECT_ORDER)) {
+			errors.push(`Role Profile ${role.name} declares unknown max Side Effect: ${role.maxSideEffect}`);
+		}
+	}
+	for (const subagent of role.allowedSubagents ?? []) {
+		if (!roleProfiles[subagent]) {
+			errors.push(`Role Profile ${role.name} allows unknown subagent Role Profile: ${subagent}`);
+		}
+	}
+	return errors;
+}
+
+function parentRoleConstraintsForTask({ parentRuntime, roleProfiles, childRole, contractKind }) {
+	const errors = [];
+	if (!parentRuntime) return errors;
+	const parentCard = parentRuntime.record.card ?? {};
+	const parentRole =
+		parentRuntime.record.input?.roleProfile ??
+		roleProfiles[parentRuntime.record.input?.role ?? parentCard.role] ??
+		roleProfiles[parentCard.role];
+	if (!parentRole) return errors;
+	const childName = childRole.name;
+	if (parentRole.allowSubagent === false) {
+		errors.push(`Parent Role Profile ${parentRole.name} does not allow delegating to child Role Profile ${childName}`);
+	}
+	if (
+		Array.isArray(parentRole.allowedSubagents) &&
+		parentRole.allowedSubagents.length > 0 &&
+		!parentRole.allowedSubagents.includes(childName)
+	) {
+		errors.push(
+			`Child Role Profile ${childName} is not allowed by parent Role Profile ${parentRole.name}; allowed: ${parentRole.allowedSubagents.join(", ")}`,
+		);
+	}
+	const parentWorkspaces =
+		Array.isArray(parentRole.allowedWorkspaceStrategies) && parentRole.allowedWorkspaceStrategies.length > 0
+			? parentRole.allowedWorkspaceStrategies
+			: [parentRole.workspaceStrategy];
+	if (parentWorkspaces.length > 0 && !parentWorkspaces.includes(childRole.workspaceStrategy)) {
+		errors.push(
+			`Child workspace strategy ${childRole.workspaceStrategy} exceeds parent Role Profile ${parentRole.name} policy (${parentWorkspaces.join(", ")})`,
+		);
+	}
+	if (
+		Array.isArray(parentRole.allowedResultContracts) &&
+		parentRole.allowedResultContracts.length > 0 &&
+		!parentRole.allowedResultContracts.includes(contractKind)
+	) {
+		errors.push(
+			`Requested Result Contract ${contractKind} is not allowed by parent Role Profile ${parentRole.name}; allowed: ${parentRole.allowedResultContracts.join(", ")}`,
+		);
+	}
+	return errors;
+}
+
+function providerCardFields({ provider, selection, toolPolicy }) {
+	return {
+		provider: provider.id,
+		providerView: toolPolicy.providerView,
+		providerSelection: {
+			providerId: provider.id,
+			bundle: selection.bundle,
+			capabilities: selection.requiredCapabilities,
+			autoSelected: selection.autoSelected,
+			probe: selection.probe,
+			...(toolPolicy.removed.length > 0 ? { restrictedTools: toolPolicy.removed } : {}),
+		},
+		bundle: selection.bundle,
+		capabilities: selection.requiredCapabilities,
+	};
+}
+
 function createTaskRun(params, action) {
 	let roleName = typeof params.role === "string" && params.role ? params.role : "scout";
 	let task = typeof params.task === "string" ? params.task : "";
 	const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : process.cwd();
 	const thinkingLevel = typeof params.thinkingLevel === "string" ? params.thinkingLevel : undefined;
 	const sourceSession = normalizeSession(params.sourceSession);
-	const config = loadSubagentConfig({ agentDir });
+	const config = loadSubagentConfig({ agentDir, cwd });
 	const rawTimeout = params.timeoutMs ?? params.timeout;
 	let timeoutMs =
 		rawTimeout !== undefined && rawTimeout !== null
@@ -5596,6 +6255,52 @@ function createTaskRun(params, action) {
 		});
 	}
 
+	const roleDefinitionErrors = validateRoleProfileDefinition(roleProfile, roleProfiles);
+	if (roleDefinitionErrors.length > 0) {
+		return makeBlockedRuntime({
+			reason: `Invalid Role Profile ${roleName} configuration: ${roleDefinitionErrors.join("; ")}`,
+			evidence: roleDefinitionErrors,
+			nextActions: ["Fix the Role Profile capability, subagent, workspace or Result Contract fields before creating a Run"],
+			validator: "role-profile-validation-v1",
+		});
+	}
+	const contractSelection = requestedResultContractKind({ roleName, role: roleProfile, params });
+	if (contractSelection.invalid) {
+		return makeBlockedRuntime({
+			reason: `Unknown requested Result Contract type: ${contractSelection.kind}`,
+			evidence: [`Known Result Contracts: ${KNOWN_RESULT_CONTRACTS.join(", ")}`],
+			nextActions: ["Request a supported Result Contract type"],
+			validator: "role-profile-validation-v1",
+		});
+	}
+	if (
+		Array.isArray(roleProfile.allowedResultContracts) &&
+		roleProfile.allowedResultContracts.length > 0 &&
+		!roleProfile.allowedResultContracts.includes(contractSelection.kind)
+	) {
+		return makeBlockedRuntime({
+			reason: `Requested Result Contract ${contractSelection.kind} is not allowed by Role Profile ${roleName}; allowed: ${roleProfile.allowedResultContracts.join(", ")}`,
+			evidence: [`Role Profile ${roleName} Result Contract allowlist rejected ${contractSelection.kind}`],
+			nextActions: ["Narrow the task to an allowed Result Contract or choose another Role Profile"],
+			validator: "role-profile-validation-v1",
+		});
+	}
+	const parentRuntime = findParentRuntimeForTask(scope, params);
+	const parentConstraintErrors = parentRoleConstraintsForTask({
+		parentRuntime,
+		roleProfiles,
+		childRole: roleProfile,
+		contractKind: contractSelection.kind,
+	});
+	if (parentConstraintErrors.length > 0) {
+		return makeBlockedRuntime({
+			reason: `Task exceeds parent Role Profile authority: ${parentConstraintErrors.join("; ")}`,
+			evidence: parentConstraintErrors,
+			nextActions: ["Narrow the child Role Profile/workspace/Result Contract to fit the parent Role Profile"],
+			validator: "role-profile-validation-v1",
+			inputExtra: { contractKind: contractSelection.kind },
+		});
+	}
 	const depthResult = resolveTaskDepth(params, scope);
 	if (depthResult.error) {
 		return makeBlockedRuntime({ reason: depthResult.error });
@@ -5679,6 +6384,54 @@ function createTaskRun(params, action) {
 						requestedProvider: selection.requestedProvider ?? requestedProvider,
 					},
 				},
+			},
+		});
+	}
+
+	const selectedSideEffect = normalizeSideEffectValue(selection.provider.sideEffect, "read");
+	const sideEffectCeilingErrors = [];
+	if (roleProfile.maxSideEffect !== undefined) {
+		const roleCeiling = normalizeSideEffectValue(roleProfile.maxSideEffect, "read");
+		if (sideEffectOrder(selectedSideEffect) > sideEffectOrder(roleCeiling)) {
+			sideEffectCeilingErrors.push(
+				`Provider ${selection.provider.id} Side Effect ${selectedSideEffect} exceeds Role Profile ${roleName} maximum ${roleCeiling}`,
+			);
+		}
+	}
+	if (parentRuntime) {
+		const parentCard = parentRuntime.record.card ?? {};
+		const parentRole =
+			parentRuntime.record.input?.roleProfile ??
+			roleProfiles[parentRuntime.record.input?.role ?? parentCard.role] ??
+			roleProfiles[parentCard.role];
+		if (parentRole?.maxSideEffect !== undefined) {
+			const parentCeiling = normalizeSideEffectValue(parentRole.maxSideEffect, "read");
+			if (sideEffectOrder(selectedSideEffect) > sideEffectOrder(parentCeiling)) {
+				sideEffectCeilingErrors.push(
+					`Provider ${selection.provider.id} Side Effect ${selectedSideEffect} exceeds parent Role Profile ${parentRole.name} maximum ${parentCeiling}`,
+				);
+			}
+		}
+		if (parentCard.sideEffect) {
+			const parentCeiling = normalizeSideEffectValue(parentCard.sideEffect, "read");
+			if (sideEffectOrder(selectedSideEffect) > sideEffectOrder(parentCeiling)) {
+				sideEffectCeilingErrors.push(
+					`Provider ${selection.provider.id} Side Effect ${selectedSideEffect} exceeds parent Task Side Effect ceiling ${parentCeiling}`,
+				);
+			}
+		}
+	}
+	if (sideEffectCeilingErrors.length > 0) {
+		return registerBlocked({
+			reason: `Task requested authority exceeds Role Profile maximum: ${sideEffectCeilingErrors.join("; ")}`,
+			evidence: sideEffectCeilingErrors,
+			nextActions: ["Choose a Provider within the Role Profile/parent Side Effect ceiling or narrow the task"],
+			validator: "role-profile-validation-v1",
+			selectionInfo: {
+				bundle: selection.bundle,
+				capabilities: selection.requiredCapabilities,
+				candidates: selection.candidates,
+				requestedProvider: selection.requestedProvider ?? requestedProvider,
 			},
 		});
 	}
@@ -5820,18 +6573,7 @@ function createTaskRun(params, action) {
 			status: "queued",
 			role: roleName,
 			model: selectedModel,
-			provider: provider.id,
-			providerDescriptor: providerView,
-			providerSelection: {
-				providerId: provider.id,
-				bundle: selection.bundle,
-				capabilities: selection.requiredCapabilities,
-				autoSelected: selection.autoSelected,
-				probe: selection.probe,
-				...(toolPolicy.removed.length > 0 ? { restrictedTools: toolPolicy.removed } : {}),
-			},
-			bundle: selection.bundle,
-			capabilities: selection.requiredCapabilities,
+			...providerCardFields({ provider, selection, toolPolicy }),
 			sideEffect,
 			workspace,
 			...(reviewContext
@@ -5890,18 +6632,7 @@ function createTaskRun(params, action) {
 			status: "blocked",
 			role: roleName,
 			model: selectedModel,
-			provider: provider.id,
-			providerDescriptor: providerView,
-			providerSelection: {
-				providerId: provider.id,
-				bundle: selection.bundle,
-				capabilities: selection.requiredCapabilities,
-				autoSelected: selection.autoSelected,
-				probe: selection.probe,
-				...(toolPolicy.removed.length > 0 ? { restrictedTools: toolPolicy.removed } : {}),
-			},
-			bundle: selection.bundle,
-			capabilities: selection.requiredCapabilities,
+			...providerCardFields({ provider, selection, toolPolicy }),
 			sideEffect,
 			workspace,
 			validation: {
@@ -5956,18 +6687,7 @@ function createTaskRun(params, action) {
 		status: requiresApproval ? "awaiting-approval" : "queued",
 		role: roleName,
 		model: selectedModel,
-		provider: provider.id,
-		providerDescriptor: providerView,
-		providerSelection: {
-			providerId: provider.id,
-			bundle: selection.bundle,
-			capabilities: selection.requiredCapabilities,
-			autoSelected: selection.autoSelected,
-			probe: selection.probe,
-			...(toolPolicy.removed.length > 0 ? { restrictedTools: toolPolicy.removed } : {}),
-		},
-		bundle: selection.bundle,
-		capabilities: selection.requiredCapabilities,
+		...providerCardFields({ provider, selection, toolPolicy }),
 		sideEffect,
 		workspace,
 		...(reviewContext ? { review: { decision: "pending", targetTaskId: reviewContext.targetTaskId, targetRunId: reviewContext.targetRunId, commit: reviewContext.candidateCommit } } : {}),
@@ -6090,7 +6810,7 @@ function verifyStagedArtifactForPromotion(runtime) {
 		(card.status === "awaiting-approval"
 			? lastPromotionApproval?.previousStatus ?? runtime.record.previousStatus ?? "completed"
 			: card.status);
-	if (!["completed", "complete-with-limitations"].includes(resultStatus)) {
+	if (!SUCCESS_STATUSES.has(resultStatus)) {
 		return {
 			ok: false,
 			reason: `Cannot promote ${card.status} Task Run; only validated completed or complete-with-limitations Staged Artifacts can be promoted`,
@@ -6210,13 +6930,6 @@ function requestPromotionApproval(runtime, {
 function handlePromote(runtime, params, sourceSession) {
 	let card = runtime.record.card;
 	const input = runtime.record.input ?? {};
-	const pendingPromote = [...(runtime.record.approvals ?? [])]
-		.reverse()
-		.find((approval) => approval.action === "promote" && approval.status === "pending");
-	if (pendingPromote && card.status === "awaiting-approval") {
-		expireApproval(pendingPromote);
-		if (pendingPromote.status === "pending") return cardView(runtime);
-	}
 	if (card.status === "awaiting-approval") {
 		const awaitingOther = [...(runtime.record.approvals ?? [])]
 			.reverse()
@@ -6318,8 +7031,15 @@ function handlePromote(runtime, params, sourceSession) {
 	});
 }
 
-function executePromotion(runtime, approval, sourceSession) {
+function executePromotion(runtime, approval, sourceSession, credential) {
 	const existing = runtime.record.card ?? {};
+	const credentialCheck = verifyConsumedApprovalCredential(runtime, approval, credential, {
+		action: "promote",
+		target: approval.parameters?.target,
+	});
+	if (!credentialCheck.ok) {
+		return cardView(runtime, { status: "blocked", reason: credentialCheck.reason });
+	}
 	const parameters = approval.parameters ?? {};
 	const priorStatus = approval.previousStatus ?? existing.promotion?.resultStatus ?? "completed";
 	const priorOriginalValidation = existing.promotion?.originalValidation ?? existing.validation ?? {};
@@ -6413,6 +7133,7 @@ function executePromotion(runtime, approval, sourceSession) {
 	const evidence = [
 		...(priorOriginalValidation.evidence ?? []),
 		`Approved controlled-delivery promote wrote Staged Artifact ${artifact.path} (${actualStagedDigest}) to ${target}`,
+		`Single-use approval credential consumed inside Supervisor for request ${approval.requestId}`,
 		`Promotion Base State check: ${parameters.baseStateMatches ? "target matched recorded Base State" : "target drift was re-confirmed by explicit approval"}`,
 		`Promotion target state after write: ${promotedTargetState.digest} (${promotedTargetState.size} bytes)`,
 	];
@@ -6644,11 +7365,25 @@ function maybeApplySummaryOnly(runtime, sourceSession = "summary-only") {
 }
 
 function runtimeRetentionMs(runtime, config) {
-	const configured = Number(config?.retention?.retentionMs ?? config?.retention?.ms);
-	if (Number.isFinite(configured) && configured >= 0) return configured;
-	const own = Number(runtime.record.retention?.retentionMs);
-	if (Number.isFinite(own) && own >= 0) return own;
-	return 14 * 24 * 60 * 60 * 1000;
+	const dayMs = 24 * 60 * 60 * 1000;
+	const own = runtime.record.retention ?? {};
+	const ownMs = Number(own.retentionMs);
+	const configured = Number(config?.retention?.retentionMs ?? config?.retention?.defaultRetentionMs);
+	let ms;
+	if (own.explicit === true || own.source === "task") {
+		ms = Number.isFinite(ownMs) && ownMs >= 0 ? ownMs : 14 * dayMs;
+	} else if (Number.isFinite(configured) && configured >= 0) {
+		ms = configured;
+	} else if (Number.isFinite(ownMs) && ownMs >= 0 && own.source !== "config") {
+		ms = ownMs;
+	} else {
+		ms = 14 * dayMs;
+	}
+	const maxRetentionDays = Number(config?.retention?.maxRetentionDays ?? config?.retention?.maxDays);
+	if (Number.isFinite(maxRetentionDays) && maxRetentionDays >= 1 && ms > maxRetentionDays * dayMs) {
+		ms = maxRetentionDays * dayMs;
+	}
+	return ms;
 }
 
 function runtimeAgeBase(runtime, extraTimestamps = []) {
@@ -6749,9 +7484,8 @@ function sweepExpiredTasks({ sourceSession = "automatic-retention", now = Date.n
 			}
 			const diskCard = parsed?.card ?? {};
 			const activeRuntime = tasksById.get(taskId);
-			const activeStatuses = new Set(["running", "queued", "awaiting-approval", "suspended"]);
-			if (activeStatuses.has(diskCard.status)) continue;
-			if (activeRuntime && activeStatuses.has(activeRuntime.record.card?.status)) continue;
+			if (LIVE_STATUSES.has(diskCard.status)) continue;
+			if (activeRuntime && LIVE_STATUSES.has(activeRuntime.record.card?.status)) continue;
 			scanned++;
 			let runtime =
 				activeRuntime && activeRuntime.scope.key === scopeEntry.name
@@ -6798,9 +7532,45 @@ function sweepExpiredTasks({ sourceSession = "automatic-retention", now = Date.n
 				extraTimestamps: timestamps,
 			});
 			if (applied) cleaned++;
+			if (
+				runtime &&
+				!activeTaskIds.has(runtime.taskId) &&
+				!runtime.runPromise &&
+				!runtime.executor &&
+				runtime.waiters.size === 0 &&
+				!(runtime.dependencyWatchers?.length > 0) &&
+				TERMINAL_STATUSES.has(runtime.record.card?.status)
+			) {
+				tasksById.delete(runtime.taskId);
+			}
 		}
 	}
 	return { scanned, cleaned };
+}
+
+function pruneTasksCache(limit = 200) {
+	if (tasksById.size <= limit) return;
+	const candidates = [];
+	for (const [taskId, runtime] of tasksById) {
+		if (
+			activeTaskIds.has(taskId) ||
+			runtime.runPromise ||
+			runtime.executor ||
+			runtime.waiters.size > 0 ||
+			(runtime.dependencyWatchers?.length ?? 0) > 0 ||
+			!TERMINAL_STATUSES.has(runtime.record.card?.status)
+		) {
+			continue;
+		}
+		candidates.push({
+			taskId,
+			updatedAt: String(runtime.record.card?.updatedAt ?? runtime.record.card?.createdAt ?? ""),
+		});
+	}
+	candidates.sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+	for (const entry of candidates.slice(0, Math.max(0, tasksById.size - limit))) {
+		tasksById.delete(entry.taskId);
+	}
 }
 
 function resolveReviewedCommitRuntime(runtime, scope) {
@@ -6835,7 +7605,22 @@ function resolveReviewedCommitRuntime(runtime, scope) {
 				);
 				return at < bt ? 1 : at > bt ? -1 : 0;
 			});
-		if (reviewers.length > 0) {
+		if (reviewers.length > 1) {
+			return {
+				runtime,
+				card,
+				reviewed: undefined,
+				ambiguity: {
+					count: reviewers.length,
+					taskIds: reviewers.map((item) => item.taskId),
+					runIds: reviewers.map((item) => item.record.card?.runId),
+					reason: `Multiple approved independent reviews bind candidate commit ${candidate.sha}: ${reviewers
+						.map((item) => `${item.taskId}/${item.record.card?.runId}`)
+						.join(", ")}`,
+				},
+			};
+		}
+		if (reviewers.length === 1) {
 			const latest = reviewers[0];
 			const latestCard = latest.record.card ?? {};
 			return {
@@ -6866,6 +7651,13 @@ function validateIntegrationBinding({ resolution, params }) {
 	const runtime = resolution.runtime;
 	const card = resolution.card ?? {};
 	const reviewed = resolution.reviewed;
+	if (!reviewed && resolution.ambiguity) {
+		return integrationFailure(
+			`Integration is ambiguous: ${resolution.ambiguity.reason}; exactly one approved independent review is required`,
+			[`Ambiguous approved reviews: ${resolution.ambiguity.taskIds.join(", ")}`],
+			["Integrate a specific reviewer Task Run/Run ID or create a single unambiguous approved review"],
+		);
+	}
 	if (!reviewed) {
 		return integrationFailure(
 			"Integration requires an exact Reviewed Commit from an approved independent reviewer Task Run; unreviewed or rejected candidates are blocked",
@@ -7176,14 +7968,10 @@ function validateIntegrationBinding({ resolution, params }) {
 	};
 }
 
-function preflightIntegration(runtime, scope, params) {
-	const resolution = resolveReviewedCommitRuntime(runtime, scope);
-	return validateIntegrationBinding({ resolution, params });
-}
-
 function markIntegrationBlocked(runtime, failure, sourceSession) {
 	const existing = runtime.record.card ?? {};
 	const now = nowIso();
+	const preserveCompletedImplementer = existing.role === "implementer" && existing.status === "completed";
 	for (const approval of runtime.record.approvals ?? []) {
 		if (approval.status !== "pending" || approval.action !== "integrate") continue;
 		approval.status = "superseded";
@@ -7194,36 +7982,55 @@ function markIntegrationBlocked(runtime, failure, sourceSession) {
 	const evidence = [...(existing.validation?.evidence ?? [])];
 	for (const line of failure.evidence ?? [failure.reason]) pushUnique(evidence, line);
 	const timestamp = nowIso();
+	const integration = {
+		status: "blocked",
+		action: "integrate",
+		reason: failure.reason,
+		evidence: [...(failure.evidence ?? [failure.reason])],
+		checkedAt: timestamp,
+		...(existing.approval ? { approval: { ...existing.approval } } : {}),
+	};
+	const nextActions = failure.nextActions ?? [
+		"Resolve the blocked Integration reason before creating a fresh Task Run",
+	];
 	runtime.record.card = {
 		...existing,
-		status: "blocked",
-		integration: {
-			status: "blocked",
-			action: "integrate",
-			reason: failure.reason,
-			evidence: [...(failure.evidence ?? [failure.reason])],
-			checkedAt: timestamp,
-			...(existing.approval ? { approval: { ...existing.approval } } : {}),
-		},
-		validation: {
-			...(existing.validation ?? {}),
-			passed: false,
-			evidence,
-		},
+		status: preserveCompletedImplementer ? existing.status : "blocked",
+		integration,
+		validation: preserveCompletedImplementer
+			? existing.validation
+			: { ...(existing.validation ?? {}), passed: false, evidence },
 		limitations: [
 			...new Set([...(existing.limitations ?? []), "Integration was blocked; target branch was not modified"]),
 		],
-		nextActions: failure.nextActions ?? ["Resolve the blocked Integration reason before creating a fresh Task Run"],
-		reason: failure.reason,
+		nextActions: preserveCompletedImplementer ? existing.nextActions : nextActions,
+		...(preserveCompletedImplementer ? {} : { reason: failure.reason }),
 		updatedAt: timestamp,
 	};
 	persistRecord(runtime);
 	auditAction(runtime, "integrate:blocked", sourceSession);
 	notifyWaiters(runtime);
-	return cardView(runtime);
+	return cardView(
+		runtime,
+		preserveCompletedImplementer
+			? {
+					status: "blocked",
+					reason: failure.reason,
+					integration,
+					nextActions,
+				}
+			: {},
+	);
 }
 
-function executeIntegration(binding, runtime, approval, sourceSession) {
+function executeIntegration(binding, runtime, approval, sourceSession, credential) {
+	const credentialCheck = verifyConsumedApprovalCredential(runtime, approval, credential, {
+		action: "integrate",
+		target: approval.target,
+	});
+	if (!credentialCheck.ok) {
+		return integrationFailure(credentialCheck.reason, [credentialCheck.reason]);
+	}
 	const {
 		reviewed,
 		repositoryRoot,
@@ -7400,7 +8207,7 @@ async function handleApply(params) {
 	}
 	if (action === "integrate") {
 		auditAction(runtime, "apply:integrate", sourceSession);
-		const binding = preflightIntegration(runtime, scope, params);
+		const binding = validateIntegrationBinding({ resolution: resolveReviewedCommitRuntime(runtime, scope), params });
 		if (!binding.ok) {
 			const ownerRuntime = resolveReviewedCommitRuntime(runtime, scope).runtime ?? runtime;
 			return markIntegrationBlocked(ownerRuntime, binding, sourceSession);
@@ -7469,59 +8276,38 @@ async function handleApprove(params) {
 	if (
 		approval.runId !== card.runId ||
 		(approval.generation ?? 0) !== (runtime.record.generation ?? 0) ||
-		approval.sideEffect !== card.sideEffect
+		approval.sideEffect !== card.sideEffect ||
+		approval.action !== card.approval?.action ||
+		approval.requestId !== card.approval?.requestId ||
+		approval.target !== card.approval?.target ||
+		approval.parametersDigest !== card.approval?.parametersDigest
 	) {
 		return cardView(runtime, { reason: "Approval request binding no longer matches this Task Run" });
 	}
 	if (approval.parameters && digestValue(approval.parameters) !== approval.parametersDigest) {
 		return cardView(runtime, { reason: "Approval request parameter digest does not match" });
 	}
-	if (expireApproval(approval)) {
-		runtime.record.card = {
-			...card,
-			approval: publicApprovalView(approval),
-			updatedAt: nowIso(),
-		};
-		persistRecord(runtime);
-		auditAction(runtime, "approval-expired", sourceSession);
-		return cardView(runtime, { reason: "Approval request expired before user confirmation" });
+	// Mint a single-use credential only on confirmed approval. It is bound to
+	// Task Run/generation/action/target/parameter digest/expiry and consumed at
+	// the side-effect boundary; the raw secret is never persisted or returned.
+	const credential = mintApprovalCredential(runtime, approval);
+	const consumed = consumeApprovalCredential(runtime, approval, credential, sourceSession);
+	if (!consumed.ok) {
+		return cardView(runtime, { status: "blocked", reason: consumed.reason });
 	}
-
-	// The approval credential is minted inside the Supervisor, bound to this
-	// Task Run/action/target/parameter digest/expiry, and consumed immediately.
-	// It is never persisted in raw form and never returned to the model.
-	const rawCredential = crypto.randomBytes(32).toString("hex");
-	const credential = {
-		requestId: approval.requestId,
-		digest: digestValue(rawCredential),
-		expiresAt: approval.expiresAt,
-		used: false,
-	};
-	if (credential.used || Date.now() > Date.parse(credential.expiresAt)) {
-		return cardView(runtime, { reason: "Approval credential is expired or already consumed" });
-	}
-	credential.used = true;
-	const now = nowIso();
-	approval.status = "approved";
-	approval.decision = "approved";
-	approval.decidedAt = now;
-	approval.decidedBy = normalizeSession(sourceSession);
-	approval.consumedAt = now;
-	approval.consumed = true;
-	approval.consumptionDigest = credential.digest;
-	runtime.record.card = {
-		...card,
-		approval: publicApprovalView(approval),
-		updatedAt: now,
-	};
-	persistRecord(runtime);
-	auditAction(runtime, "approval-approved", sourceSession);
 
 	if (approval.action === "promote") {
-		return executePromotion(runtime, approval, sourceSession);
+		return executePromotion(runtime, approval, sourceSession, credential);
 	}
 
 	if (approval.action === "cleanup") {
+		const credentialCheck = verifyConsumedApprovalCredential(runtime, approval, credential, {
+			action: "cleanup",
+			target: approval.parameters?.target,
+		});
+		if (!credentialCheck.ok) {
+			return cardView(runtime, { status: "blocked", reason: credentialCheck.reason });
+		}
 		const summaryOnlyMode = Boolean(approval.parameters?.summaryOnly);
 		const cleanup = performCleanupArtifacts(runtime, sourceSession, {
 			trigger: "explicit",
@@ -7565,8 +8351,9 @@ async function handleApprove(params) {
 
 	if (approval.action === "integrate") {
 		const approvedParameters = approval.parameters ?? {};
-		const binding = preflightIntegration(runtime, runtime.scope, {
-			target: approvedParameters.targetBranch,
+		const binding = validateIntegrationBinding({
+			resolution: resolveReviewedCommitRuntime(runtime, runtime.scope),
+			params: { target: approvedParameters.targetBranch },
 		});
 		const bindingMismatch =
 			!binding.ok
@@ -7593,7 +8380,14 @@ async function handleApprove(params) {
 				sourceSession,
 			);
 		}
-		const executed = executeIntegration(binding, binding.runtime, approval, sourceSession);
+		const credentialCheck = verifyConsumedApprovalCredential(runtime, approval, credential, {
+			action: "integrate",
+			target: approvedParameters.targetBranch,
+		});
+		if (!credentialCheck.ok) {
+			return cardView(runtime, { status: "blocked", reason: credentialCheck.reason });
+		}
+		const executed = executeIntegration(binding, binding.runtime, approval, sourceSession, credential);
 		if (!executed.ok) {
 			return markIntegrationBlocked(runtime, executed, sourceSession);
 		}
@@ -7652,6 +8446,13 @@ async function handleApprove(params) {
 	}
 
 	if (approval.action === "run") {
+		const credentialCheck = verifyConsumedApprovalCredential(runtime, approval, credential, {
+			action: "run",
+			target: approval.target,
+		});
+		if (!credentialCheck.ok) {
+			return cardView(runtime, { status: "blocked", reason: credentialCheck.reason });
+		}
 		const existing = runtime.record.card;
 		const evidence = [...(existing.validation?.evidence ?? [])];
 		pushUnique(
@@ -7706,16 +8507,6 @@ async function handleReject(params) {
 	if (approval.status !== "pending") {
 		return cardView(runtime, { reason: `Approval request is ${approval.status} and cannot be changed` });
 	}
-	if (expireApproval(approval)) {
-		runtime.record.card = {
-			...card,
-			approval: publicApprovalView(approval),
-			updatedAt: nowIso(),
-		};
-		persistRecord(runtime);
-		auditAction(runtime, "approval-expired", sourceSession);
-		return cardView(runtime, { reason: "Approval request expired before user confirmation" });
-	}
 	const now = nowIso();
 	approval.status = "rejected";
 	approval.decision = "rejected";
@@ -7751,9 +8542,14 @@ async function handlePause(params) {
 	if (!runPromise) {
 		return cardView(runtime, { reason: "Cannot pause Task Run because no Executor is active" });
 	}
-	requestRuntimeControl(runtime, "pause");
-	await runPromise;
-	return cardView(runtime);
+	runtime.lastControlResult = undefined;
+	requestRuntimeControl(runtime, "pause", sourceSession);
+	const outcome = await waitForPauseOutcome(runtime, 30_000);
+	if (outcome?.ok) return cardView(runtime);
+	return cardView(runtime, {
+		reason: outcome?.reason ?? "Pause could not be confirmed; Task Run remains running",
+		pause: { ok: false, reason: outcome?.reason ?? "Pause failed" },
+	});
 }
 
 async function handleResume(params) {
@@ -7810,7 +8606,7 @@ async function handleResume(params) {
 		role: existing.role,
 		model: existing.model ?? model,
 		provider: existing.provider,
-		providerDescriptor: existing.providerDescriptor,
+		providerView: existing.providerView,
 		providerSelection: existing.providerSelection,
 		bundle: existing.bundle,
 		capabilities: existing.capabilities,
@@ -7891,7 +8687,6 @@ function existingRunForAction(params, scope, action) {
 	auditAction(runtime, action, sourceSession);
 	const status = runtime.record.card.status;
 	if (status === "awaiting-approval") {
-		for (const approval of runtime.record.approvals ?? []) expireApproval(approval);
 		const pending = [...(runtime.record.approvals ?? [])]
 			.reverse()
 			.find((approval) => approval.status === "pending" && approval.action === "run");
@@ -7953,8 +8748,10 @@ function handleStatus(params) {
 	const runtime = findRuntime(scope, params);
 	const sourceSession = normalizeSession(params.sourceSession);
 	if (!runtime) return notFoundCard(scope, params, "status");
-	auditAction(runtime, "status", sourceSession);
-	return cardView(runtime);
+	appendReadAudit(runtime, "status", sourceSession);
+	const card = cardView(runtime);
+	pruneTasksCache();
+	return card;
 }
 
 async function handleAwait(params) {
@@ -7962,10 +8759,12 @@ async function handleAwait(params) {
 	const runtime = findRuntime(scope, params);
 	const sourceSession = normalizeSession(params.sourceSession);
 	if (!runtime) return notFoundCard(scope, params, "await");
-	if (!params.internal) auditAction(runtime, "await", sourceSession);
+	if (!params.internal) appendReadAudit(runtime, "await", sourceSession);
 	const timeoutMs = parseTimeoutMs(params);
 	const { timedOut } = await waitForTerminal(runtime, timeoutMs);
-	return cardView(runtime, timedOut ? { timedOut: true } : {});
+	const card = cardView(runtime, timedOut ? { timedOut: true } : {});
+	pruneTasksCache();
+	return card;
 }
 
 function handleList(params) {
@@ -7973,9 +8772,10 @@ function handleList(params) {
 	const sourceSession = normalizeSession(params.sourceSession);
 	const runtimes = loadScopeRuntimes(scope);
 	for (const runtime of runtimes) {
-		auditAction(runtime, "list", sourceSession);
+		appendReadAudit(runtime, "list", sourceSession);
 	}
 	const tasks = runtimes.map((runtime) => cardView(runtime));
+	pruneTasksCache();
 	return {
 		tasks,
 		count: tasks.length,
@@ -8026,8 +8826,28 @@ function handleProviders(params) {
 		capability: params.capability,
 		capabilities: params.capabilities,
 	});
-	const config = loadSubagentConfig({ agentDir });
-	return { ...result, config: publicConfigView(config) };
+	const config = loadSubagentConfig({ agentDir, cwd });
+	return {
+		...result,
+		projectConfig: { ...(result.projectConfig ?? getProjectConfigStatus({ agentDir, cwd })), audit: readConfigAudit(agentDir) },
+		config: publicConfigView(config),
+	};
+}
+
+function handleProjectConfigStatus(params) {
+	const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : process.cwd();
+	return getProjectConfigStatus({ agentDir, cwd });
+}
+
+function handleProjectConfigDecision(params) {
+	const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : process.cwd();
+	return recordProjectConfigDecision({
+		agentDir,
+		cwd,
+		trusted: params.trusted === true,
+		files: Array.isArray(params.files) ? params.files : undefined,
+		sourceSession: normalizeSession(params.sourceSession),
+	});
 }
 
 function handleHandshake(params) {
@@ -8058,12 +8878,13 @@ const IDENTITY_REQUIRED_METHODS = new Set([
 	"cancel",
 	"pin",
 	"unpin",
-	"summary",
 	"summary-only",
-	"summaryOnly",
 	"apply",
 	"approve",
 	"reject",
+	"project-config-status",
+	"project-config-decision",
+	"register-ui-grant",
 ]);
 
 function assertRequestIdentity(request) {
@@ -8078,19 +8899,18 @@ function assertRequestIdentity(request) {
 	);
 }
 
-async function handleRequest(request) {
+async function handleRequest(request, socket) {
 	if (request.method === "handshake") {
 		return handleHandshake(request.params ?? {});
 	}
 	assertRequestIdentity(request);
-	if (!["ping", "shutdown"].includes(request.method)) {
-		try {
-			sweepExpiredTasks({ sourceSession: "automatic-retention" });
-		} catch {
-			/* retention sweep is best effort and must not block control requests */
-		}
+	if (request.method === "register-ui-grant") {
+		return registerUiGrant(request.params ?? {}, request, socket);
 	}
-	if (["run", "start", "status", "await", "list", "resume"].includes(request.method)) {
+	if (request.method === "approve" || request.method === "reject") {
+		verifyAndConsumeUiGrant(request.params ?? {}, request, socket);
+	}
+	if (["run", "start", "review", "resume", "cancel"].includes(request.method)) {
 		scheduleQueued();
 	}
 	switch (request.method) {
@@ -8104,6 +8924,10 @@ async function handleRequest(request) {
 			};
 		case "providers":
 			return handleProviders(request.params ?? {});
+		case "project-config-status":
+			return handleProjectConfigStatus(request.params ?? {});
+		case "project-config-decision":
+			return handleProjectConfigDecision(request.params ?? {});
 		case "run":
 			return await handleRun(request.params ?? {});
 		case "review":
@@ -8123,11 +8947,10 @@ async function handleRequest(request) {
 		case "cancel":
 			return await handleCancel(request.params ?? {});
 		case "pin":
+			return handlePin({ ...(request.params ?? {}), action: "pin" });
 		case "unpin":
-			return handlePin(request.params ?? {});
-		case "summary":
+			return handlePin({ ...(request.params ?? {}), action: "unpin" });
 		case "summary-only":
-		case "summaryOnly":
 			return handleSummaryOnly(request.params ?? {});
 		case "apply":
 			return await handleApply(request.params ?? {});
@@ -8157,6 +8980,22 @@ async function handleRequest(request) {
 	}
 }
 
+const MUTATING_METHODS = new Set([
+	"run",
+	"review",
+	"start",
+	"pause",
+	"resume",
+	"cancel",
+	"pin",
+	"unpin",
+	"summary-only",
+	"apply",
+	"approve",
+	"reject",
+	"sweep",
+]);
+
 const server = net.createServer((socket) => {
 	socket.setEncoding("utf8");
 	const assembler = createLineAssembler((line) => {
@@ -8170,8 +9009,16 @@ const server = net.createServer((socket) => {
 		}
 		touchIdle();
 		Promise.resolve()
-			.then(() => handleRequest(request))
+			.then(() => handleRequest(request, socket))
 			.then((result) => {
+				if (MUTATING_METHODS.has(request.method)) {
+					try {
+						sweepExpiredTasks({ sourceSession: normalizeSession(request.params?.sourceSession) });
+						pruneTasksCache();
+					} catch {
+						/* event-driven retention sweep is best effort */
+					}
+				}
 				touchIdle();
 				socket.write(`${JSON.stringify({ type: "response", id: request.id, ok: true, result })}\n`);
 			})
@@ -8237,13 +9084,16 @@ server.listen(socketPath, () => {
 	} catch {
 		/* startup retention sweep is best effort */
 	}
+	// Retention is event-driven on mutating actions plus a low-frequency
+	// background sweep; reads (status/list/await) never delete or rewrite state.
 	const retentionTimer = setInterval(() => {
 		try {
 			sweepExpiredTasks({ sourceSession: "automatic-retention" });
+			pruneTasksCache();
 		} catch {
 			/* periodic retention sweep is best effort */
 		}
-	}, 250);
+	}, 10 * 60 * 1000);
 	retentionTimer.unref?.();
 	touchIdle();
 });

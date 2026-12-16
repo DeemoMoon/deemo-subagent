@@ -52,6 +52,10 @@ _Avoid_: tool, executable
 The declaration of a **Provider**'s capabilities, quality constraints, validation method, possible **Side Effect**s, and network, credential, or cost requirements.
 _Avoid_: tool list, executable name
 
+**Provider View**:
+The Result Card projection of one **Provider** that contains its **Provider Descriptor**, current **Capability Probe** result, source, and availability. It is not itself the **Provider Descriptor**.
+_Avoid_: provider descriptor (when referring to the view)
+
 **Capability Probe**:
 A runtime check that records whether a **Provider** is currently available and satisfies its **Provider Descriptor**.
 _Avoid_: version guess

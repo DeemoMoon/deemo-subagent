@@ -15,12 +15,12 @@
 | `index.ts` | 公开 Pi 工具 `subagent` / `subagent_apply`、参数 schema、Result Card 渲染、UI 审批交互与非上下文通知 |
 | `client.ts` | 按 Pi agent directory 连接/启动本地 Supervisor、OS-local IPC 握手与请求 |
 | `supervisor.mjs` | Supervisor 主循环：Task Scope/持久化、真实 Pi RPC Executor、session、工作区、审批、依赖、调度、恢复、保留与清理 |
-| `config.mjs` | Pi agent directory 下的调度/预算/模型/保留期配置与 Role Profile 解析 |
+| `config.mjs` | Pi agent directory 与经显式确认的项目级配置、调度/预算/模型/保留期、Role Profile 解析与配置审计 |
 | `capabilities.mjs` | 内置 Capability Bundle、显式 Provider Registry、Descriptor、Capability Probe 与选择 |
 | `recovery.mjs` | Recovery Evidence 持久化、进程/session/日志核验与原子写入 |
 | `identity.mjs` | 协议与构建标识计算/握手校验 |
-| `line.ts` | RPC stdout JSONL 行组装器 |
-| `agents.ts` | 保留的 Pi Agent Markdown 发现/frontmatter 辅助与纯单测（不构成旧工具 schema 契约） |
+| `line.mjs` / `line.ts` | 共享的唯一 LF JSONL/RPC 行组装器实现与类型导出 |
+| `status.mjs` | 共享状态表（terminal/live/keepalive/error/render 状态集合与颜色映射） |
 | `SOURCE.md` | 本维护说明 |
 
 ## 测试与验证
@@ -56,13 +56,18 @@ live 模型。`tests/v1-acceptance.test.ts` 组合代码与办公完整旅程；
 | 路径（`$PI_CODING_AGENT_DIR` 下） | 内容 |
 |---|---|
 | `agents/*.md` | Role Profile（frontmatter + 正文 system prompt） |
-| `subagent/config.json` 等 | 调度、超时、预算、模型与保留期配置 |
-| `subagent/bundles.json` 等 | 显式 Capability Bundle 与 Provider 定义 |
+| `subagent/config.json` | 调度、超时、预算、模型与保留期配置（仅此主文件名） |
+| `subagent/bundles.json` | 显式 Capability Bundle 与 Provider 定义（仅此主文件名） |
+| `subagent-supervisor/config-audit.jsonl` | 项目级配置确认/拒绝/无效的审计记录 |
+| `subagent-supervisor/project-config-trust.json` | 已确认项目配置路径与内容摘要的信任记录 |
 | `models.json` | 本地模型 Provider 配置 |
 | `subagent-supervisor/` | Supervisor-owned Task Scope 状态、session、日志、Recovery Evidence 与 Run Workspace |
 
-项目工作区文件不参与上述配置发现，因此不会静默扩大子 agent 权限；ambient Pi
-extensions、skills、MCP 或 PATH 程序也不会自动进入 Registry/child allowlist。
+项目级配置（`<project>/.pi/agents/*.md`、`<project>/.pi/subagent/bundles.json`、
+`<project>/.pi/bundles.json` 及对应 `config.json`）只有经活跃 Pi UI 显式确认确切内容摘要后
+才会生效，并记录审计；内容变化需重新确认，无效或未确认项目配置不会扩大子 agent 权限。
+相对资源路径只锚定可信配置目录，不回退到项目 cwd。ambient Pi extensions、skills、MCP 或
+PATH 程序也不会自动进入 Registry/child allowlist。
 
 ## 部署
 

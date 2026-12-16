@@ -10,7 +10,7 @@
 
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { loadSubagentConfig, normalizeRolePolicy } from "./config.mjs";
+import { loadSubagentConfig, loadTrustedProjectConfig, normalizeRolePolicy } from "./config.mjs";
 
 const BUILTIN_TOOL_NAMES = new Set([
 	"read",
@@ -286,18 +286,17 @@ function normalizeSideEffect(value, fallback = "read") {
 	return value.trim();
 }
 
-function resolveResourcePath(value, baseDir, cwd) {
+function resolveResourcePath(value, baseDir) {
 	if (typeof value !== "string" || !value.trim()) return undefined;
 	let candidate = value.trim();
 	if (candidate.startsWith("~/")) {
 		candidate = path.join(process.env.HOME ?? "", candidate.slice(2));
 	}
 	if (path.isAbsolute(candidate)) return path.normalize(candidate);
-	const fromConfig = path.resolve(baseDir, candidate);
-	if (fs.existsSync(fromConfig)) return fromConfig;
-	const fromCwd = path.resolve(cwd, candidate);
-	if (fs.existsSync(fromCwd)) return fromCwd;
-	return fromConfig;
+	// Relative resources are anchored only to the trusted configuration
+	// directory. Project cwd is never a fallback, so repository files cannot
+	// silently enter the Provider Registry or a child allowlist.
+	return path.resolve(baseDir, candidate);
 }
 
 function normalizeNetwork(value) {
@@ -315,14 +314,14 @@ function normalizeCredentials(value) {
 	return [];
 }
 
-function normalizeResourceList(rawProvider, bundleDefaults, baseDir, cwd) {
+function normalizeResourceList(rawProvider, bundleDefaults, baseDir) {
 	const extensions = [];
 	const skills = [];
 	const inputResources = [];
 	const inlineResources = [];
 
 	const addPath = (list, target) => {
-		const resolved = resolveResourcePath(target, baseDir, cwd);
+		const resolved = resolveResourcePath(target, baseDir);
 		if (resolved) list.push(resolved);
 	};
 
@@ -342,7 +341,7 @@ function normalizeResourceList(rawProvider, bundleDefaults, baseDir, cwd) {
 	);
 	for (const resource of resources) {
 		if (typeof resource === "string") {
-			const resolved = resolveResourcePath(resource, baseDir, cwd);
+			const resolved = resolveResourcePath(resource, baseDir);
 			if (resolved) inputResources.push({ type: "file", path: resolved });
 			continue;
 		}
@@ -359,7 +358,6 @@ function normalizeResourceList(rawProvider, bundleDefaults, baseDir, cwd) {
 			const resolved = resolveResourcePath(
 				resource.path ?? resource.file ?? resource.source,
 				baseDir,
-				cwd,
 			);
 			if (resolved) {
 				inputResources.push({
@@ -386,7 +384,6 @@ function normalizeProvider(rawProvider, options) {
 		bundleDefaults,
 		source,
 		baseDir,
-		cwd,
 		index,
 	} = options;
 	const bundleCandidates = uniqueStrings([
@@ -420,11 +417,10 @@ function normalizeProvider(rawProvider, options) {
 			bundleDefaults.tools,
 	);
 
-	const resources = normalizeResourceList(rawProvider, bundleDefaults, baseDir, cwd);
+	const resources = normalizeResourceList(rawProvider, bundleDefaults, baseDir);
 
 	const descriptor = {
 		_baseDir: baseDir,
-		_cwd: cwd,
 		id:
 			typeof rawProvider.id === "string" && rawProvider.id.trim()
 				? rawProvider.id.trim()
@@ -480,16 +476,7 @@ function normalizeProvider(rawProvider, options) {
 }
 
 function configFilePathCandidates(agentDir) {
-	return uniqueStrings([
-		path.join(agentDir, "subagent", "bundles.json"),
-		path.join(agentDir, "subagent", "providers.json"),
-		path.join(agentDir, "subagent", "capabilities.json"),
-		path.join(agentDir, "subagent", "capability-bundles.json"),
-		path.join(agentDir, "subagent", "provider-registry.json"),
-		path.join(agentDir, "subagent-bundles.json"),
-		path.join(agentDir, "capability-bundles.json"),
-		path.join(agentDir, "bundles.json"),
-	].map((item) => path.resolve(item)));
+	return [path.resolve(path.join(agentDir, "subagent", "bundles.json"))];
 }
 
 function normalizeConfigDocument(raw) {
@@ -545,7 +532,7 @@ function cloneBuiltinBundles() {
 	return bundles;
 }
 
-function mergeBundleDefaults(bundle, rawBundle, baseDir, cwd) {
+function mergeBundleDefaults(bundle, rawBundle, baseDir) {
 	if (typeof rawBundle.description === "string") bundle.description = rawBundle.description;
 	if (rawBundle.sideEffect !== undefined) {
 		const explicit = normalizeSideEffect(rawBundle.sideEffect, bundle.sideEffect);
@@ -556,7 +543,7 @@ function mergeBundleDefaults(bundle, rawBundle, baseDir, cwd) {
 	if (configuredCapabilities.length > 0) {
 		bundle.capabilities = uniqueStrings([...bundle.capabilities, ...configuredCapabilities]);
 	}
-	const resources = normalizeResourceList({}, rawBundle, baseDir, cwd);
+	const resources = normalizeResourceList({}, rawBundle, baseDir);
 	bundle.extensions = uniqueStrings([...(bundle.extensions ?? []), ...resources.extensions]);
 	bundle.skills = uniqueStrings([...(bundle.skills ?? []), ...resources.skills]);
 	bundle.inputResources = [...(bundle.inputResources ?? []), ...resources.inputResources];
@@ -568,6 +555,7 @@ export function buildRegistry({ agentDir, cwd }) {
 	const bundles = cloneBuiltinBundles();
 	const providers = new Map();
 	const configErrors = [];
+	const trustedProject = loadTrustedProjectConfig({ agentDir, cwd });
 
 	for (const definition of Object.values(BUILTIN_BUNDLES)) {
 		const bundle = bundles.get(definition.name);
@@ -577,19 +565,32 @@ export function buildRegistry({ agentDir, cwd }) {
 		}
 	}
 
-	const workspaceCwd = path.resolve(cwd || process.cwd());
-	for (const configPath of configFilePathCandidates(agentDir)) {
-		if (!fs.existsSync(configPath) || !fs.statSync(configPath).isFile()) continue;
-		let parsed;
-		try {
-			parsed = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-		} catch (error) {
-			configErrors.push({ path: configPath, error: error instanceof Error ? error.message : String(error) });
-			continue;
+	const registerProvider = (provider) => {
+		providers.set(provider.id, provider);
+		for (const providerBundleName of provider.bundles) {
+			if (!bundles.has(providerBundleName)) {
+				bundles.set(providerBundleName, {
+					name: providerBundleName,
+					description: `${provider.source === "project" ? "Trusted project" : "User-defined"} ${providerBundleName} Capability Bundle`,
+					sideEffect: provider.sideEffect,
+					capabilities: [providerBundleName],
+					source: provider.source ?? "user",
+					tools: provider.tools,
+					inputResources: [],
+					extensions: [],
+					skills: [],
+					inlineResources: [],
+					providerIds: [],
+				});
+			}
+			const providerBundle = bundles.get(providerBundleName);
+			if (!providerBundle.providerIds.includes(provider.id)) {
+				providerBundle.providerIds.push(provider.id);
+			}
 		}
-		const baseDir = path.dirname(configPath);
-		const normalized = normalizeConfigDocument(parsed);
+	};
 
+	const processBundleDocument = (normalized, baseDir, source) => {
 		for (const rawBundle of normalized.bundles) {
 			const bundleName =
 				typeof rawBundle.name === "string" && rawBundle.name.trim() ? rawBundle.name.trim() : undefined;
@@ -601,12 +602,12 @@ export function buildRegistry({ agentDir, cwd }) {
 					description:
 						typeof rawBundle.description === "string"
 							? rawBundle.description
-							: `User-defined ${bundleName} Capability Bundle`,
+							: `${source === "project" ? "Trusted project" : "User-defined"} ${bundleName} Capability Bundle`,
 					sideEffect: normalizeSideEffect(rawBundle.sideEffect, "read"),
 					capabilities: asStringArray(rawBundle.capabilities ?? rawBundle.capability).length
 						? asStringArray(rawBundle.capabilities ?? rawBundle.capability)
 						: [bundleName],
-					source: "user",
+					source,
 					tools: normalizeToolList(rawBundle.tools),
 					inputResources: [],
 					extensions: [],
@@ -622,7 +623,7 @@ export function buildRegistry({ agentDir, cwd }) {
 				};
 				bundles.set(bundleName, bundle);
 			} else {
-				mergeBundleDefaults(bundle, rawBundle, baseDir, workspaceCwd);
+				mergeBundleDefaults(bundle, rawBundle, baseDir);
 			}
 
 			const rawBundleProviders = normalizeList(rawBundle.providers);
@@ -650,33 +651,11 @@ export function buildRegistry({ agentDir, cwd }) {
 				const provider = normalizeProvider(rawProvider, {
 					enclosingBundle: bundleName,
 					bundleDefaults: bundle,
-					source: "user",
+					source,
 					baseDir,
-					cwd: workspaceCwd,
 					index,
 				});
-				providers.set(provider.id, provider);
-				for (const providerBundleName of provider.bundles) {
-					if (!bundles.has(providerBundleName)) {
-						bundles.set(providerBundleName, {
-							name: providerBundleName,
-							description: `User-defined ${providerBundleName} Capability Bundle`,
-							sideEffect: provider.sideEffect,
-							capabilities: [providerBundleName],
-							source: "user",
-							tools: provider.tools,
-							inputResources: [],
-							extensions: [],
-							skills: [],
-							inlineResources: [],
-							providerIds: [],
-						});
-					}
-					const providerBundle = bundles.get(providerBundleName);
-					if (!providerBundle.providerIds.includes(provider.id)) {
-						providerBundle.providerIds.push(provider.id);
-					}
-				}
+				registerProvider(provider);
 			}
 		}
 
@@ -687,34 +666,35 @@ export function buildRegistry({ agentDir, cwd }) {
 			const provider = normalizeProvider(rawProvider, {
 				enclosingBundle: bundleName,
 				bundleDefaults: bundle ?? {},
-				source: "user",
+				source,
 				baseDir,
-				cwd: workspaceCwd,
 				index,
 			});
-			providers.set(provider.id, provider);
-			for (const providerBundleName of provider.bundles) {
-				if (!bundles.has(providerBundleName)) {
-					bundles.set(providerBundleName, {
-						name: providerBundleName,
-						description: `User-defined ${providerBundleName} Capability Bundle`,
-						sideEffect: provider.sideEffect,
-						capabilities: [providerBundleName],
-						source: "user",
-						tools: provider.tools,
-						inputResources: [],
-						extensions: [],
-						skills: [],
-						inlineResources: [],
-						providerIds: [],
-					});
-				}
-				const providerBundle = bundles.get(providerBundleName);
-				if (!providerBundle.providerIds.includes(provider.id)) {
-					providerBundle.providerIds.push(provider.id);
-				}
+			registerProvider(provider);
+		}
+	};
+
+	const processDocumentFile = (configPath, baseDir, source, parsedOverride) => {
+		let parsed = parsedOverride;
+		if (parsed === undefined) {
+			if (!fs.existsSync(configPath) || !fs.statSync(configPath).isFile()) return;
+			try {
+				parsed = JSON.parse(fs.readFileSync(configPath, "utf-8"));
+			} catch (error) {
+				configErrors.push({ path: configPath, error: error instanceof Error ? error.message : String(error) });
+				return;
 			}
 		}
+		processBundleDocument(normalizeConfigDocument(parsed), baseDir, source);
+	};
+
+	for (const configPath of configFilePathCandidates(agentDir)) {
+		processDocumentFile(configPath, path.dirname(configPath), "user");
+	}
+	// Project Bundle/Provider definitions only enter the Registry after explicit
+	// project confirmation; unconfirmed or invalid project files are ignored.
+	for (const doc of trustedProject.bundleDocuments) {
+		processDocumentFile(doc.path, doc.baseDir, "project", doc.document);
 	}
 
 	return {
@@ -722,9 +702,9 @@ export function buildRegistry({ agentDir, cwd }) {
 		providers: [...providers.values()],
 		roles: Object.values(BUILTIN_ROLES),
 		configErrors,
+		projectConfig: trustedProject.status,
 	};
 }
-
 function checkPathExecutable(target) {
 	if (!target || typeof target !== "string") return { passed: false, evidence: "No executable declared" };
 	if (target.includes(path.sep)) {
@@ -762,7 +742,7 @@ function checkEnvRequirement(names) {
 function probePathFromSpec(spec, provider) {
 	const rawPath = spec.path ?? spec.file ?? spec.filePath ?? spec.file_path ?? spec.target;
 	if (typeof rawPath !== "string" || !rawPath.trim()) return undefined;
-	return resolveResourcePath(rawPath, provider._baseDir ?? process.cwd(), provider._cwd ?? process.cwd());
+	return resolveResourcePath(rawPath, provider._baseDir ?? process.cwd());
 }
 
 function runProbeSpec(spec, provider) {
@@ -785,7 +765,7 @@ function runProbeSpec(spec, provider) {
 		}
 		if (lower.startsWith("file:") || lower.startsWith("path:")) {
 			const target = trimmed.slice(trimmed.indexOf(":") + 1).trim();
-			const resolved = resolveResourcePath(target, provider._baseDir ?? process.cwd(), provider._cwd ?? process.cwd());
+			const resolved = resolveResourcePath(target, provider._baseDir ?? process.cwd());
 			return fs.existsSync(resolved)
 				? { passed: true, evidence: `Probe file exists: ${resolved}` }
 				: { passed: false, evidence: `Probe file missing: ${resolved}` };
@@ -798,7 +778,7 @@ function runProbeSpec(spec, provider) {
 			const target = trimmed.slice(trimmed.indexOf(":") + 1).trim();
 			return checkPathExecutable(target);
 		}
-		const resolved = resolveResourcePath(trimmed, provider._baseDir ?? process.cwd(), provider._cwd ?? process.cwd());
+		const resolved = resolveResourcePath(trimmed, provider._baseDir ?? process.cwd());
 		return fs.existsSync(resolved)
 			? { passed: true, evidence: `Probe path exists: ${resolved}` }
 			: { passed: false, evidence: `Probe path missing: ${resolved}` };
@@ -865,7 +845,7 @@ function runProbeSpec(spec, provider) {
 		const target = spec.path ?? spec.command ?? spec.executable ?? spec.name ?? spec.bin;
 		const resolved =
 			typeof target === "string" && (path.isAbsolute(target) || target.includes(path.sep))
-				? resolveResourcePath(target, provider._baseDir ?? process.cwd(), provider._cwd ?? process.cwd())
+				? resolveResourcePath(target, provider._baseDir ?? process.cwd())
 				: target;
 		return checkPathExecutable(resolved);
 	}
@@ -910,16 +890,19 @@ function checkDeclaredResources(provider) {
 	const missing = [];
 	const check = (label, target) => {
 		if (!target) return;
-		if (!fs.existsSync(target)) missing.push(`${label} missing: ${target}`);
+		if (fs.existsSync(target)) {
+			evidence.push(`${label} resource present: ${target}`);
+		} else {
+			missing.push(`${label} missing: ${target}`);
+		}
 	};
 	for (const extension of provider.extensions ?? []) check("extension", extension);
 	for (const skill of provider.skills ?? []) check("skill", skill);
 	for (const resource of provider.inputResources ?? []) {
 		if (resource && typeof resource === "object" && resource.path) check(`${resource.type ?? "resource"}`, resource.path);
 	}
-	if (missing.length > 0) return { passed: false, evidence: missing };
-	if (evidence.length > 0) return { passed: true, evidence };
-	return { passed: true, evidence: [] };
+	if (missing.length > 0) return { passed: false, evidence: [...missing, ...evidence] };
+	return { passed: true, evidence };
 }
 
 export function evaluateProviderProbe(provider) {
@@ -1020,11 +1003,19 @@ function roleView(role) {
 		...(role.maxDelegationDepth !== undefined ? { maxDelegationDepth: role.maxDelegationDepth } : {}),
 		...(role.allowSubagent ? { allowSubagent: true } : {}),
 		...(role.allowedSubagents?.length ? { allowedSubagents: [...role.allowedSubagents] } : {}),
+		...(role.maxSideEffect ? { maxSideEffect: role.maxSideEffect } : {}),
+		...(role.allowedResultContracts?.length
+			? { allowedResultContracts: [...role.allowedResultContracts] }
+			: {}),
+		...(role.allowedWorkspaceStrategies?.length
+			? { allowedWorkspaceStrategies: [...role.allowedWorkspaceStrategies] }
+			: {}),
+		...(role.allowSubagentApply ? { allowSubagentApply: true } : {}),
 	};
 }
 
 export function loadRoleProfiles({ agentDir, cwd }) {
-	const config = loadSubagentConfig({ agentDir });
+	const config = loadSubagentConfig({ agentDir, cwd });
 	const roles = {};
 	for (const [name, role] of Object.entries(BUILTIN_ROLES)) {
 		roles[name] = normalizeRolePolicy({}, role);
@@ -1109,6 +1100,7 @@ export function listRegistry({ agentDir, cwd, roleName, bundle, capability, capa
 		providers: providerEntries.map(({ view }) => view),
 		count: providerEntries.length,
 		...(registry.configErrors.length > 0 ? { configErrors: registry.configErrors } : {}),
+		...(registry.projectConfig ? { projectConfig: registry.projectConfig } : {}),
 	};
 }
 
@@ -1328,11 +1320,4 @@ export function resolveProviderSelection({
 		candidates: [candidateSummary(selected.view)],
 		evidence: [...selected.probe.evidence],
 	};
-}
-
-export function resolveRole(roleName, options = {}) {
-	if (options && typeof options === "object" && options.agentDir) {
-		return loadRoleProfiles(options)[roleName];
-	}
-	return BUILTIN_ROLES[roleName];
 }

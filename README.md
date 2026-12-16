@@ -30,6 +30,11 @@
   `local-artifacts`；`Provider Descriptor`、`Capability Probe` 与 `Provider Registry`
   由 Supervisor 构造。缺 Provider 在创建 Run 前 `blocked`；多候选必须显式选择，单候选可
   自动选择并记录；Run 创建后 Provider 固定，只注入被选中 Provider 声明的工具/资源。
+  Result Card 使用 `providerView` 字段呈现 Provider 的 descriptor、probe 与可用性，
+  不把视图本身称为 Provider Descriptor。
+- **配置信任**：用户级配置来自 Pi agent directory；项目级 Role Profile / Bundle 只有在
+  活跃 Pi UI 中明确确认内容摘要后才生效，并写入审计；未确认、内容变化或无效的项目配置
+  不会扩大能力，相对资源路径只锚定可信配置目录，绝不回退到项目 cwd。
 - **权限与审批**：Side Effect 分为 `read`、`isolated-write`、`controlled-delivery`、
   `external-action`。前两者无需逐文件审批；后两者只能在活跃 Pi UI 中由用户确认后，由
   Supervisor 内部生成并立即消费单次 **Approval Token**。Token 不返回给模型、不可伪造或
@@ -68,8 +73,18 @@
 | `pin` / `unpin` | 保护 / 取消保护任务不被自动保留期清理 |
 | `summary-only` | 仅保留状态与最终摘要，删除详细日志、session、Run Workspace 与详细输入 |
 
-结果统一为 **Result Card**：Task/Run ID、状态、角色、Provider、模型、工作区引用、
-候选/Reviewed Commit 或 Staged Artifact 产物、验证证据、限制、下一步、审计与时间戳。
+结果统一为 **Result Card**：Task/Run ID、状态、角色、Provider 与 `providerView`、模型、
+工作区引用（包括 `workspace.sessionFile`）、仅含显式 artifact/commit 句柄的
+`result.references`、候选/Reviewed Commit 或 Staged Artifact 产物、验证证据、限制、下一步、
+审计与时间戳。`sessionFile` 只属于工作区详情，不会出现在依赖引用里。
+
+公开参数契约以 schema 为准，不提供旧别名：`action`、`role`、`task`、`target`、
+`resultContract`、`invariants`、`model`、`depth`、`parentTaskId`、`parentRunId`、
+`taskId`、`runId`、`commit`、`reviewScope`、`provider`、`capability`、
+`capabilities`、`bundle`、`dependsOn`、`references`、`timeoutMs`、`pin`、
+`summaryOnly`、`retentionDays`、`retentionMs`。`status`/`list`/`await` 是只读操作：
+只追加轻量 read audit，不改写 `task.json`，也不触发过期清理；保留期 sweep 在启动、
+任务终态与变更动作等事件上运行，并有低频率后台检查。
 
 ### `subagent_apply`
 
@@ -87,21 +102,33 @@
 内置 Role Profile：`scout`、`planner`、`reviewer`、`implementer`、`researcher`、`author`、
 `analyst`。它们声明工作契约与默认 Bundle，不写死具体工具或 Provider。
 
-配置只从内置定义与 Pi agent directory 读取，**不扫描项目工作区**，因此仓库内文件不能静默
-扩大子 agent 权限：
+配置来自内置定义、Pi agent directory，以及**经显式确认并审计**的项目级
+`.pi` 配置；项目文件不能静默扩大子 agent 权限：
 
 - `$PI_CODING_AGENT_DIR/agents/*.md`：Pi Agent Markdown Role Profile（frontmatter 支持
   `name`、`description`、`bundle` / `bundles`、`capabilities`、`tools` / `allowedTools`、
   `defaultModel` / `allowedModels`、`maxDelegationDepth`、`allowSubagent`、
-  `allowedSubagents`、`allowSubagentApply`、`workspaceStrategy`，正文作为 system prompt）。
-- `$PI_CODING_AGENT_DIR/subagent/config.json`（也接受同目录 `settings.json`、
-  `scheduling.json`、`budgets.json`、`policy.json`、`roles.json` 等）：调度、超时、预算、
-  模型白名单与保留期。
+  `allowedSubagents`、`allowSubagentApply`、`workspaceStrategy`、
+  `allowedWorkspaceStrategies`、`allowedResultContracts`、`maxSideEffect`，正文作为
+  system prompt）。Role Profile 会在创建 Run 前校验这些字段，并强制 `allowedSubagents`、
+  Authority Policy/Side Effect 上限、允许的 Result Contract 与 Workspace Strategy。
+- `$PI_CODING_AGENT_DIR/subagent/config.json`：调度（`scheduling.maxRunningPerWorkspace`、
+  `maxRunningPerSupervisor`、`maxDelegationDepth`）、默认值
+  （`defaults.timeoutMs`、`maxTimeoutMs`、`summaryMaxChars`）、预算
+  （`budget.maxTokens`、`maxCost`、`maxTurns`）、模型（`models.allowedModels`、
+  `defaultModel`、`maxCost`）、保留期（`retention.days`、`retentionMs`、
+  `maxRetentionDays`）与 `roles`。不再读取其他推测性文件名或别名。
 - `$PI_CODING_AGENT_DIR/subagent/bundles.json`：显式 Capability Bundle / Provider 定义；
   Provider 可声明 `tools`、`extensions`、`skills`、`inputResources`、`sideEffect`、
   `qualityConstraints`、`validation`、`network`、`credentials`、`cost` 与 `probe`。
+  相对资源路径只相对于该配置目录解析；项目 cwd 永不作为回退。
 - `$PI_CODING_AGENT_DIR/models.json`：本地 Pi 模型 Provider 配置（测试使用本地
   OpenAI-compatible 模型 fixture）。
+- 项目级配置（`<project>/.pi/agents/*.md`、`<project>/.pi/subagent/bundles.json`、
+  `<project>/.pi/bundles.json` 及对应的 `config.json`）：首次使用时必须在活跃 Pi UI 中
+  确认确切内容摘要；确认/拒绝/无效内容都写入 agentDir 下
+  `subagent-supervisor/config-audit.jsonl`。内容变化后需重新确认，未确认或无效文件不会
+  进入 Registry / Role Profile / child allowlist。
 
 默认值：
 
@@ -142,10 +169,20 @@
 }
 ```
 
-也可用环境变量覆盖：`PI_SUBAGENT_RUN_TIMEOUT_MS`、`PI_SUBAGENT_CANCEL_GRACE_MS`、
-`PI_SUBAGENT_APPROVAL_TTL_MS` / `PI_SUBAGENT_APPROVAL_TTL`、
-`PI_SUBAGENT_RETENTION_DAYS` / `PI_SUBAGENT_RETENTION_MS`。测试/升级场景还可使用
-`PI_SUBAGENT_PROTOCOL_VERSION`、`PI_SUBAGENT_BUILD_ID` 与 `PI_PACKAGE_DIR`。
+优先级统一为：环境变量覆盖 > agentDir 配置 > 默认值。支持的环境变量：
+
+- 运行边界：`PI_SUBAGENT_RUN_TIMEOUT_MS`、`PI_SUBAGENT_CANCEL_GRACE_MS`、
+  `PI_SUBAGENT_IDLE_TIMEOUT_MS`、`PI_SUBAGENT_BACKGROUND_WAIT_MS`。
+- 保留期：`PI_SUBAGENT_RETENTION_DAYS`、`PI_SUBAGENT_RETENTION_MS`。每任务
+  `retentionDays` / `retentionMs` 显式覆盖优先于配置默认值，并受 `maxRetentionDays`
+  上限约束。
+- 审批：待审批请求不设过期时间，跨父会话保持 pending 直到确认、拒绝或取消；
+  `PI_SUBAGENT_APPROVAL_TOKEN_TTL_MS` 只控制用户确认后 Supervisor 内部单次 Token 的
+  短暂有效期（Token 在确认时生成并在副作用边界立即消费）。
+- 测试/升级/子进程集成：`PI_SUBAGENT_PROTOCOL_VERSION`、`PI_SUBAGENT_BUILD_ID`、
+  `PI_SUBAGENT_PI_BIN`、`PI_SUBAGENT_PI_ENTRY`、`PI_SUBAGENT_NODE_BIN`、
+  `PI_SUBAGENT_DELEGATION_DEPTH`、`PI_SUBAGENT_TASK_ID`、`PI_CODING_AGENT_DIR`，
+  以及测试/版本脚本使用的 `PI_PACKAGE_DIR`。
 这些配置只调整边界，不改变产品语义。
 
 ## 测试
@@ -175,7 +212,8 @@ session、Git worktree 与 staged artifact。测试串行运行，完整套件�
 | `tests/supervisor-recovery-upgrade.test.ts` | Recovery Evidence、orphaned、协议/构建握手与活动任务保护 |
 | `tests/retention-privacy-cleanup.test.ts` | 存储权限、14 天保留期、pin、summary-only、cleanup 与交付目标边界 |
 | `tests/extension.test.ts` | 两个公开工具的注册/schema/渲染、RPC 行组装器 |
-| `tests/agents.test.ts` | Pi Agent Markdown frontmatter 解析、发现与列表格式化的纯单测 |
+| `tests/review-fixes.test.ts` | 审查修复回归：项目配置确认/审计、Role 约束、只读 status/list、审批 TTL/认证/单次消费、审查 fail-closed、idle、长任务通知、build id |
+| `tests/support/harness.ts` | 确定性模型 fixture、扩展装配、session context 与 Supervisor 清理共享辅助 |
 
 shell 语法与当前 Pi 路径检查：
 
@@ -223,7 +261,7 @@ bash scripts/check-drift.sh           # 仓库 ⇄ 部署目录一致性检查
 | `scripts/check-drift.sh` | 仓库与部署目录一致性检查 |
 | `scripts/sync-to-live.sh` | 同步 `extensions/subagent/` 全部运行时文件到本机 Pi |
 | `scripts/session-summary.sh` | 只读摘要 Pi 会话日志（用于 retrospective） |
-| `scripts/hooks/pre-commit` | 提交前 shell 检查与完整测试 |
+| `scripts/hooks/pre-commit` | 提交前 shell 检查与完整真实进程测试；完整 v1 门禁需要真实 Supervisor/Pi RPC，约 90 秒，急用时可用 `--no-verify`（CI 仍会运行完整套件） |
 
 ## 文档
 
@@ -241,5 +279,5 @@ bash scripts/check-drift.sh           # 仓库 ⇄ 部署目录一致性检查
 - 不在 v1 内置外部发送、上传、提交或远程记录创建 Provider；External Action 只保留审批门与扩展点。
 - Integration 不自动 rebase、merge、解决冲突或强推；Promotion / Integration 的目标漂移与脏状态都会 `blocked`。
 - Provider 代码按用户安装的可信代码处理；Capability Policy 与工具 allowlist 不是 OS 级恶意代码沙箱。
-- 项目级 Role Profile / Bundle 不在当前配置发现路径中，项目工作区不会静默扩大权限。
+- 项目级 Role Profile / Bundle 必须经活跃 Pi UI 显式确认内容摘要并留下审计；未确认、内容变化或无效的项目配置不会静默扩大权限。
 - 子任务 usage 不伪造汇总进父 Pi session totals；实际模型记录在 Result Card。

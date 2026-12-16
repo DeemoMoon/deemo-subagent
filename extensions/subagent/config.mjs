@@ -1,14 +1,15 @@
 /**
- * User-level scheduling, budget, model and Role Profile configuration for the
- * Subagent Supervisor.
+ * User/trusted-project configuration for the Subagent Supervisor.
  *
- * Configuration lives under the Pi agent directory (not in the project
- * workspace). Defaults are product semantics: 4 running Executors per
- * workspace, 8 per Supervisor, delegation depth 1 (explicitly at most 2),
- * inherited parent model unless a Role Profile or task narrows it within the
- * allowed/budget bounds, and configurable default timeout/summary/budget.
+ * Configuration lives under the Pi agent directory and, only after explicit
+ * project confirmation with an audit record, in the project's `.pi` config.
+ * Defaults are product semantics: 4 running Executors per workspace, 8 per
+ * Supervisor, delegation depth 1 (explicitly at most 2), inherited parent
+ * model unless narrowed within allowed/budget bounds, and configurable default
+ * timeout/summary/budget/retention.
  */
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -22,6 +23,21 @@ export const DEFAULT_RUN_TIMEOUT_MS = 90_000;
 export const DEFAULT_SUMMARY_MAX_CHARS = 50_000;
 export const DEFAULT_RETENTION_DAYS = 14;
 export const DEFAULT_RETENTION_MS = DEFAULT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+export const KNOWN_WORKSPACE_STRATEGIES = Object.freeze([
+	"read-only",
+	"isolated-write",
+	"git-worktree",
+	"staged-artifact-directory",
+]);
+export const KNOWN_RESULT_CONTRACTS = Object.freeze([
+	"findings",
+	"plan",
+	"review",
+	"candidate-commit",
+	"reviewed-commit",
+	"staged-artifact",
+	"external-action",
+]);
 
 function isPlainObject(value) {
 	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -30,32 +46,16 @@ function isPlainObject(value) {
 function mergeConfig(target, source) {
 	if (!isPlainObject(source)) return target;
 	for (const [key, value] of Object.entries(source)) {
-		if (isPlainObject(value) && isPlainObject(target[key])) {
-			mergeConfig(target[key], value);
-		} else if (Array.isArray(value)) {
-			target[key] = value.map((item) => (isPlainObject(item) ? { ...item } : item));
-		} else if (isPlainObject(value)) {
-			target[key] = mergeConfig({}, value);
-		} else {
-			target[key] = value;
-		}
+		if (isPlainObject(value) && isPlainObject(target[key])) mergeConfig(target[key], value);
+		else if (Array.isArray(value)) target[key] = value.map((item) => (isPlainObject(item) ? { ...item } : item));
+		else if (isPlainObject(value)) target[key] = mergeConfig({}, value);
+		else target[key] = value;
 	}
 	return target;
 }
 
 function configFilePathCandidates(agentDir) {
-	return [
-		path.join(agentDir, "subagent", "config.json"),
-		path.join(agentDir, "subagent", "settings.json"),
-		path.join(agentDir, "subagent", "scheduling.json"),
-		path.join(agentDir, "subagent", "scheduler.json"),
-		path.join(agentDir, "subagent", "budgets.json"),
-		path.join(agentDir, "subagent", "policy.json"),
-		path.join(agentDir, "subagent", "policies.json"),
-		path.join(agentDir, "subagent", "roles.json"),
-		path.join(agentDir, "subagent.json"),
-		path.join(agentDir, "subagent-config.json"),
-	].map((item) => path.resolve(item));
+	return [path.resolve(agentDir, "subagent", "config.json")];
 }
 
 function firstPositiveNumber(...values) {
@@ -110,14 +110,6 @@ function listValue(value) {
 	if (typeof value === "string") {
 		const trimmed = value.trim();
 		if (!trimmed) return [];
-		if ((trimmed.startsWith("[") && trimmed.endsWith("]")) || (trimmed.startsWith("{") && trimmed.endsWith("}"))) {
-			try {
-				const parsed = JSON.parse(trimmed.replace(/'/g, '"'));
-				if (Array.isArray(parsed)) return listValue(parsed);
-			} catch {
-				/* fall through to comma splitting */
-			}
-		}
 		return trimmed
 			.split(",")
 			.map((item) => item.trim())
@@ -155,7 +147,7 @@ function parseFrontmatterScalar(rawValue) {
 	return stripQuotes(value);
 }
 
-function parseAgentMarkdownRole(filePath) {
+function parseAgentMarkdownRole(filePath, source = "user") {
 	let content;
 	try {
 		content = fs.readFileSync(filePath, "utf-8");
@@ -190,7 +182,7 @@ function parseAgentMarkdownRole(filePath) {
 	const role = {
 		name,
 		description,
-		source: "user",
+		source,
 		filePath,
 		...(body ? { systemPrompt: body } : {}),
 		...(frontmatter.bundle !== undefined ? { bundle: frontmatter.bundle } : {}),
@@ -198,31 +190,34 @@ function parseAgentMarkdownRole(filePath) {
 		...(frontmatter.tools !== undefined ? { tools: listValue(frontmatter.tools) } : {}),
 		...(frontmatter.allowedTools !== undefined ? { allowedTools: listValue(frontmatter.allowedTools) } : {}),
 	};
-	const defaultModel = frontmatter.defaultModel ?? frontmatter.model;
+	const defaultModel = frontmatter.defaultModel;
 	if (typeof defaultModel === "string" && defaultModel.trim()) role.defaultModel = defaultModel.trim();
-	const allowedModels = frontmatter.allowedModels ?? frontmatter.models ?? frontmatter.modelAllowlist;
-	if (allowedModels !== undefined) role.allowedModels = listValue(allowedModels);
-	const depth = firstPositiveNumber(
-		frontmatter.maxDelegationDepth,
-		frontmatter.maxDepth,
-		frontmatter.delegationDepth,
-	);
+	if (frontmatter.allowedModels !== undefined) role.allowedModels = listValue(frontmatter.allowedModels);
+	const depth = firstPositiveNumber(frontmatter.maxDelegationDepth);
 	if (depth !== undefined) role.maxDelegationDepth = depth;
-	const allowSubagent = booleanValue(
-		frontmatter.allowSubagent ?? frontmatter.allowsSubagent ?? frontmatter.canDelegate,
-	);
+	const allowSubagent = booleanValue(frontmatter.allowSubagent);
 	if (allowSubagent !== undefined) role.allowSubagent = allowSubagent;
 	if (frontmatter.allowedSubagents !== undefined) role.allowedSubagents = listValue(frontmatter.allowedSubagents);
-	if (frontmatter.delegatesTo !== undefined) role.allowedSubagents = listValue(frontmatter.delegatesTo);
-	const allowApply = booleanValue(frontmatter.allowSubagentApply ?? frontmatter.canApply);
+	const allowApply = booleanValue(frontmatter.allowSubagentApply);
 	if (allowApply !== undefined) role.allowSubagentApply = allowApply;
 	if (frontmatter.capabilities !== undefined) role.capabilities = listValue(frontmatter.capabilities);
 	if (typeof frontmatter.workspaceStrategy === "string") role.workspaceStrategy = frontmatter.workspaceStrategy;
+	if (frontmatter.allowedWorkspaceStrategies !== undefined || frontmatter.workspaceStrategies !== undefined) {
+		role.allowedWorkspaceStrategies = listValue(
+			frontmatter.allowedWorkspaceStrategies ?? frontmatter.workspaceStrategies,
+		);
+	}
+	if (frontmatter.allowedResultContracts !== undefined || frontmatter.resultContracts !== undefined) {
+		role.allowedResultContracts = listValue(
+			frontmatter.allowedResultContracts ?? frontmatter.resultContracts,
+		);
+	}
+	const maxSideEffect = firstString(frontmatter.maxSideEffect, frontmatter.maxAuthorityPolicy, frontmatter.authorityPolicy);
+	if (maxSideEffect) role.maxSideEffect = maxSideEffect;
 	return role;
 }
 
-function discoverAgentMarkdownRoles(agentDir) {
-	const dir = path.join(agentDir, "agents");
+function discoverAgentMarkdownRoles(dir, source = "user") {
 	if (!fs.existsSync(dir)) return {};
 	let entries = [];
 	try {
@@ -234,7 +229,7 @@ function discoverAgentMarkdownRoles(agentDir) {
 	for (const entry of entries) {
 		if (!entry.name.endsWith(".md")) continue;
 		if (!entry.isFile() && !entry.isSymbolicLink()) continue;
-		const role = parseAgentMarkdownRole(path.join(dir, entry.name));
+		const role = parseAgentMarkdownRole(path.join(dir, entry.name), source);
 		if (role?.name) roles[role.name] = role;
 	}
 	return roles;
@@ -242,7 +237,7 @@ function discoverAgentMarkdownRoles(agentDir) {
 
 function normalizeRawRoles(raw) {
 	const roles = {};
-	const source = raw.roles ?? raw.roleProfiles ?? raw.role_profiles ?? raw.defaults?.roles;
+	const source = raw.roles;
 	if (Array.isArray(source)) {
 		for (const item of source) {
 			if (!isPlainObject(item)) continue;
@@ -263,8 +258,8 @@ function normalizeRawRoles(raw) {
 export function normalizeModelRef(value) {
 	if (value === undefined || value === null) return undefined;
 	if (typeof value === "object") {
-		const provider = firstString(value.provider, value.providerId, value.provider_id);
-		const id = firstString(value.id, value.model, value.modelId, value.model_id);
+		const provider = firstString(value.provider, value.providerId);
+		const id = firstString(value.id, value.model, value.modelId);
 		if (provider && id) return { provider, id };
 		if (id) return { id };
 		if (provider) return { provider };
@@ -293,11 +288,7 @@ export function formatModelRef(model) {
 
 export function normalizeModelSelectorList(value) {
 	if (value === undefined || value === null) return [];
-	const rawList = Array.isArray(value)
-		? value
-		: typeof value === "string"
-			? listValue(value)
-			: [value];
+	const rawList = Array.isArray(value) ? value : typeof value === "string" ? listValue(value) : [value];
 	const result = [];
 	for (const item of rawList) {
 		if (typeof item === "string") {
@@ -319,12 +310,8 @@ function modelSelectorMatches(model, selector) {
 		const idMatch = candidate.id === "*" || candidate.id === target.id;
 		return providerMatch && idMatch;
 	}
-	if (candidate.id) {
-		return candidate.id === "*" || candidate.id === target.id;
-	}
-	if (candidate.provider) {
-		return candidate.provider === "*" || candidate.provider === target.provider;
-	}
+	if (candidate.id) return candidate.id === "*" || candidate.id === target.id;
+	if (candidate.provider) return candidate.provider === "*" || candidate.provider === target.provider;
 	return false;
 }
 
@@ -347,8 +334,8 @@ function extractModelCost(rawModel) {
 		return { known: false, score: undefined };
 	}
 	if (isPlainObject(rawCost)) {
-		const input = Number(rawCost.input ?? rawCost.inputCost ?? rawCost.prompt ?? rawCost.input_price ?? 0);
-		const output = Number(rawCost.output ?? rawCost.outputCost ?? rawCost.completion ?? rawCost.output_price ?? 0);
+		const input = Number(rawCost.input ?? 0);
+		const output = Number(rawCost.output ?? 0);
 		if (Number.isFinite(input) || Number.isFinite(output)) {
 			const safeInput = Number.isFinite(input) ? input : 0;
 			const safeOutput = Number.isFinite(output) ? output : 0;
@@ -380,13 +367,7 @@ function registerModelEntries(registry, providerFromKey, rawModels) {
 	for (const { provider, id, raw } of entries) {
 		if (!provider) continue;
 		const cost = extractModelCost(raw);
-		const entry = {
-			provider,
-			id,
-			key: `${provider}/${id}`,
-			cost,
-			raw,
-		};
+		const entry = { provider, id, key: `${provider}/${id}`, cost, raw };
 		registry.models.push(entry);
 		registry.byKey.set(entry.key, entry);
 		registry.byKeyLower.set(entry.key.toLowerCase(), entry);
@@ -406,9 +387,7 @@ function parseModelsDocument(raw, registry) {
 			if (rawModels !== undefined) registerModelEntries(registry, provider, rawModels);
 		}
 	}
-	if (raw.models !== undefined) {
-		registerModelEntries(registry, undefined, raw.models);
-	}
+	if (raw.models !== undefined) registerModelEntries(registry, undefined, raw.models);
 }
 
 export function loadModelRegistry(agentDir) {
@@ -449,278 +428,409 @@ export function loadModelRegistry(agentDir) {
 		}
 		sawFile = true;
 		try {
-			const parsed = JSON.parse(fs.readFileSync(candidate, "utf-8"));
-			parseModelsDocument(parsed, registry);
+			parseModelsDocument(JSON.parse(fs.readFileSync(candidate, "utf-8")), registry);
 		} catch (error) {
-			registry.errors.push({
-				path: candidate,
-				error: error instanceof Error ? error.message : String(error),
-			});
+			registry.errors.push({ path: candidate, error: error instanceof Error ? error.message : String(error) });
 		}
 	}
 	registry.configured = sawFile && (registry.models.length > 0 || registry.errors.length === 0);
 	return registry;
 }
 
-export function loadSubagentConfig({ agentDir }) {
+// ---------------------------------------------------------------------------
+// Project config discovery, explicit confirmation and audit
+// ---------------------------------------------------------------------------
+
+function sha256Text(text) {
+	return createHash("sha256").update(text).digest("hex");
+}
+
+function supervisorStateDir(agentDir) {
+	return path.join(agentDir, "subagent-supervisor");
+}
+
+function projectTrustStorePath(agentDir) {
+	return path.join(supervisorStateDir(agentDir), "project-config-trust.json");
+}
+
+function configAuditPath(agentDir) {
+	return path.join(supervisorStateDir(agentDir), "config-audit.jsonl");
+}
+
+function readTrustStore(agentDir) {
+	const file = projectTrustStorePath(agentDir);
+	if (!fs.existsSync(file)) return { entries: {} };
+	try {
+		const parsed = JSON.parse(fs.readFileSync(file, "utf-8"));
+		if (isPlainObject(parsed?.entries)) return { entries: { ...parsed.entries } };
+		return { entries: {} };
+	} catch {
+		return { entries: {} };
+	}
+}
+
+function writeTrustStore(agentDir, store) {
+	const file = projectTrustStorePath(agentDir);
+	const dir = path.dirname(file);
+	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+	try {
+		fs.chmodSync(dir, 0o700);
+	} catch {
+		/* best effort */
+	}
+	const tmp = path.join(dir, `.trust-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.tmp`);
+	fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { encoding: "utf-8", mode: 0o600 });
+	try {
+		fs.chmodSync(tmp, 0o600);
+	} catch {
+		/* best effort */
+	}
+	fs.renameSync(tmp, file);
+	try {
+		fs.chmodSync(file, 0o600);
+	} catch {
+		/* best effort */
+	}
+}
+
+function appendConfigAudit(agentDir, entry) {
+	const file = configAuditPath(agentDir);
+	const dir = path.dirname(file);
+	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+	try {
+		fs.chmodSync(dir, 0o700);
+	} catch {
+		/* best effort */
+	}
+	fs.appendFileSync(file, `${JSON.stringify({ ...entry, timestamp: entry.timestamp ?? new Date().toISOString() })}\n`, {
+		encoding: "utf-8",
+		mode: 0o600,
+	});
+	try {
+		fs.chmodSync(file, 0o600);
+	} catch {
+		/* best effort */
+	}
+}
+
+export function readConfigAudit(agentDir, limit = 50) {
+	const file = configAuditPath(agentDir);
+	if (!fs.existsSync(file)) return [];
+	let lines = [];
+	try {
+		lines = fs
+			.readFileSync(file, "utf-8")
+			.split("\n")
+			.filter((line) => line.trim());
+	} catch {
+		return [];
+	}
+	const entries = [];
+	for (const line of lines.slice(-Math.max(1, limit))) {
+		try {
+			entries.push(JSON.parse(line));
+		} catch {
+			/* ignore malformed audit line */
+		}
+	}
+	return entries;
+}
+
+function findProjectRootForConfig(cwd) {
+	if (typeof cwd !== "string" || !cwd.trim()) return undefined;
+	let current = path.resolve(cwd);
+	while (true) {
+		const piDir = path.join(current, ".pi");
+		if (
+			fs.existsSync(path.join(piDir, "agents")) ||
+			fs.existsSync(path.join(piDir, "subagent", "bundles.json")) ||
+			fs.existsSync(path.join(piDir, "bundles.json")) ||
+			fs.existsSync(path.join(piDir, "subagent", "config.json")) ||
+			fs.existsSync(path.join(piDir, "config.json"))
+		) {
+			return current;
+		}
+		const parent = path.dirname(current);
+		if (parent === current) return undefined;
+		current = parent;
+	}
+}
+
+function projectConfigCandidates(cwd) {
+	const root = findProjectRootForConfig(cwd);
+	if (!root) return [];
+	const piDir = path.join(root, ".pi");
+	const files = [];
+	const agentsDir = path.join(piDir, "agents");
+	if (fs.existsSync(agentsDir)) {
+		let entries = [];
+		try {
+			entries = fs.readdirSync(agentsDir, { withFileTypes: true });
+		} catch {
+			entries = [];
+		}
+		for (const entry of entries) {
+			if (!entry.name.endsWith(".md")) continue;
+			if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+			files.push({ path: path.join(agentsDir, entry.name), kind: "role", baseDir: agentsDir });
+		}
+		files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+	}
+	for (const [kind, rel] of [
+		["bundle", path.join("subagent", "bundles.json")],
+		["bundle", "bundles.json"],
+		["config", path.join("subagent", "config.json")],
+		["config", "config.json"],
+	]) {
+		const full = path.join(piDir, rel);
+		if (fs.existsSync(full)) files.push({ path: full, kind, baseDir: path.dirname(full) });
+	}
+	return files;
+}
+
+function validateProjectConfigFile(file) {
+	let content;
+	try {
+		content = fs.readFileSync(file.path, "utf-8");
+	} catch (error) {
+		return { valid: false, error: error instanceof Error ? error.message : String(error) };
+	}
+	const digest = sha256Text(content);
+	if (file.kind === "role") {
+		const role = parseAgentMarkdownRole(file.path, "project");
+		if (!role) return { valid: false, digest, error: "Project Role Profile is missing valid frontmatter" };
+		return { valid: true, digest, document: role };
+	}
+	let parsed;
+	try {
+		parsed = JSON.parse(content);
+	} catch (error) {
+		return { valid: false, digest, error: error instanceof Error ? error.message : String(error) };
+	}
+	if (file.kind === "bundle" && !isPlainObject(parsed) && !Array.isArray(parsed)) {
+		return { valid: false, digest, error: "Project Bundle config must be a JSON object or array" };
+	}
+	if (file.kind === "config" && !isPlainObject(parsed)) {
+		return { valid: false, digest, error: "Project config must be a JSON object" };
+	}
+	return { valid: true, digest, document: parsed };
+}
+
+export function getProjectConfigStatus({ agentDir, cwd }) {
+	const files = projectConfigCandidates(cwd);
+	const store = readTrustStore(agentDir);
+	const entries = [];
+	const pending = [];
+	const trusted = [];
+	const invalid = [];
+	for (const file of files) {
+		const check = validateProjectConfigFile(file);
+		const record = store.entries[file.path];
+		const isTrusted = Boolean(check.valid && record && record.digest === check.digest);
+		const entry = {
+			path: file.path,
+			kind: file.kind,
+			baseDir: file.baseDir,
+			digest: check.digest,
+			valid: check.valid,
+			...(check.error ? { error: check.error } : {}),
+			trusted: isTrusted,
+			...(isTrusted && record?.trustedAt ? { trustedAt: record.trustedAt } : {}),
+		};
+		entries.push(entry);
+		if (!check.valid) invalid.push(entry);
+		else if (isTrusted) trusted.push(entry);
+		else pending.push(entry);
+	}
+	return {
+		projectRoot: findProjectRootForConfig(cwd),
+		files: entries,
+		pending,
+		trusted,
+		invalid,
+		audit: readConfigAudit(agentDir),
+	};
+}
+
+export function recordProjectConfigDecision({
+	agentDir,
+	cwd,
+	trusted,
+	files,
+	sourceSession = "unknown",
+}) {
+	const status = getProjectConfigStatus({ agentDir, cwd });
+	const requested = Array.isArray(files) ? files : status.pending;
+	const decisions = [];
+	for (const request of requested) {
+		const current = status.files.find((entry) => entry.path === request?.path);
+		if (!current) continue;
+		if (typeof request.digest === "string" && request.digest !== current.digest) {
+			decisions.push({ path: current.path, digest: current.digest, accepted: false, reason: "digest_changed" });
+			appendConfigAudit(agentDir, {
+				action: "project-config-invalid",
+				scope: "project",
+				decision: "denied",
+				path: current.path,
+				digest: current.digest,
+				reason: "Project config changed before confirmation",
+				sessionId: sourceSession,
+			});
+			continue;
+		}
+		if (!current.valid) {
+			decisions.push({ path: current.path, digest: current.digest, accepted: false, reason: "invalid" });
+			appendConfigAudit(agentDir, {
+				action: "project-config-invalid",
+				scope: "project",
+				decision: "denied",
+				path: current.path,
+				digest: current.digest,
+				reason: current.error ?? "Invalid project config",
+				sessionId: sourceSession,
+			});
+			continue;
+		}
+		decisions.push({ path: current.path, digest: current.digest, accepted: true, trusted: Boolean(trusted) });
+		if (trusted) {
+			const store = readTrustStore(agentDir);
+			store.entries[current.path] = {
+				digest: current.digest,
+				kind: current.kind,
+				trustedAt: new Date().toISOString(),
+				trustedBy: sourceSession,
+			};
+			writeTrustStore(agentDir, store);
+			appendConfigAudit(agentDir, {
+				action: "project-config-confirmed",
+				scope: "project",
+				decision: "trusted",
+				path: current.path,
+				digest: current.digest,
+				kind: current.kind,
+				sessionId: sourceSession,
+			});
+		} else {
+			const store = readTrustStore(agentDir);
+			if (store.entries[current.path]?.digest === current.digest) {
+				delete store.entries[current.path];
+				writeTrustStore(agentDir, store);
+			}
+			appendConfigAudit(agentDir, {
+				action: "project-config-denied",
+				scope: "project",
+				decision: "denied",
+				path: current.path,
+				digest: current.digest,
+				kind: current.kind,
+				sessionId: sourceSession,
+			});
+		}
+	}
+	for (const entry of status.invalid) {
+		if (requested.some((request) => request?.path === entry.path)) continue;
+		appendConfigAudit(agentDir, {
+			action: "project-config-invalid",
+			scope: "project",
+			decision: "ignored",
+			path: entry.path,
+			digest: entry.digest,
+			reason: entry.error ?? "Invalid project config",
+			sessionId: sourceSession,
+		});
+	}
+	return { ...getProjectConfigStatus({ agentDir, cwd }), decisions };
+}
+
+export function loadTrustedProjectConfig({ agentDir, cwd }) {
+	const status = getProjectConfigStatus({ agentDir, cwd });
+	const roles = {};
+	const bundleDocuments = [];
+	const configDocuments = [];
+	for (const entry of status.trusted) {
+		const file = { path: entry.path, kind: entry.kind, baseDir: entry.baseDir };
+		const check = validateProjectConfigFile(file);
+		if (!check.valid) continue;
+		if (entry.kind === "role") {
+			if (check.document?.name) roles[check.document.name] = check.document;
+		} else if (entry.kind === "bundle") {
+			bundleDocuments.push({ path: entry.path, baseDir: entry.baseDir, document: check.document });
+		} else if (entry.kind === "config") {
+			configDocuments.push({ path: entry.path, baseDir: entry.baseDir, document: check.document });
+		}
+	}
+	return { status, roles, bundleDocuments, configDocuments };
+}
+
+export function loadSubagentConfig({ agentDir, cwd }) {
 	const merged = {};
 	const sources = [];
 	const errors = [];
+	const loadFile = (configPath, kind) => {
+		if (!configPath || !fs.existsSync(configPath)) return;
+		try {
+			if (!fs.statSync(configPath).isFile()) return;
+		} catch {
+			return;
+		}
+		try {
+			const parsed = JSON.parse(fs.readFileSync(configPath, "utf-8"));
+			if (!isPlainObject(parsed)) return;
+			mergeConfig(merged, parsed);
+			sources.push({ path: configPath, scope: kind });
+		} catch (error) {
+			errors.push({ path: configPath, error: error instanceof Error ? error.message : String(error) });
+		}
+	};
 	if (agentDir) {
-		for (const configPath of configFilePathCandidates(agentDir)) {
-			if (!fs.existsSync(configPath)) continue;
-			try {
-				if (!fs.statSync(configPath).isFile()) continue;
-			} catch {
-				continue;
-			}
-			try {
-				const parsed = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-				let document = isPlainObject(parsed?.subagent) ? { ...parsed, ...parsed.subagent } : parsed;
-				if (
-					path.basename(configPath) === "roles.json" &&
-					isPlainObject(document) &&
-					document.roles === undefined &&
-					document.roleProfiles === undefined
-				) {
-					document = { roles: document };
-				}
-				mergeConfig(merged, document);
-				sources.push(configPath);
-			} catch (error) {
-				errors.push({ path: configPath, error: error instanceof Error ? error.message : String(error) });
-			}
+		for (const configPath of configFilePathCandidates(agentDir)) loadFile(configPath, "user");
+	}
+	if (agentDir && cwd) {
+		const trustedProject = loadTrustedProjectConfig({ agentDir, cwd });
+		for (const doc of trustedProject.configDocuments) {
+			mergeConfig(merged, doc.document);
+			sources.push({ path: doc.path, scope: "project" });
 		}
 	}
 	const raw = merged;
-	const schedulingRaw =
-		raw.scheduling ?? raw.scheduler ?? raw.schedule ?? raw.concurrency ?? raw.limits ?? {};
-	const defaultsRaw = raw.defaults ?? raw.defaultRun ?? {};
-	const limitsRaw = raw.limits ?? {};
-	const timeoutsRaw = raw.timeouts ?? raw.timeout ?? {};
-	const budgetDocument =
-		raw.budget ?? raw.budgets ?? defaultsRaw.budget ?? budgetsFromTopLevel(raw, limitsRaw, defaultsRaw);
-	const budgetRaw = isPlainObject(budgetDocument)
-		? budgetDocument
-		: typeof budgetDocument === "number"
-			? { maxCost: budgetDocument }
-			: {};
-	const modelPolicyRaw = raw.models ?? raw.modelPolicy ?? raw.model ?? {};
+	const schedulingRaw = isPlainObject(raw.scheduling) ? raw.scheduling : {};
+	const defaultsRaw = isPlainObject(raw.defaults) ? raw.defaults : {};
+	const budgetRaw = isPlainObject(raw.budget) ? raw.budget : {};
+	const modelPolicyRaw = isPlainObject(raw.models) ? raw.models : {};
+	const retentionRaw = isPlainObject(raw.retention) ? raw.retention : {};
 
 	const maxRunningPerWorkspace =
-		firstPositiveNumber(
-			schedulingRaw.maxRunningPerWorkspace,
-			schedulingRaw.maxPerWorkspace,
-			schedulingRaw.perWorkspace,
-			schedulingRaw.perWorkspaceLimit,
-			schedulingRaw.workspaceLimit,
-			schedulingRaw.workspaceMax,
-			schedulingRaw.workspaceMaxRunning,
-			schedulingRaw.workspaceConcurrency,
-			schedulingRaw.maxConcurrentPerWorkspace,
-			schedulingRaw.maxConcurrentRunsPerWorkspace,
-			schedulingRaw.maxExecutorsPerWorkspace,
-			schedulingRaw.workspaceMaxConcurrent,
-			schedulingRaw.maxWorkspaceConcurrency,
-			schedulingRaw.concurrentPerWorkspace,
-			schedulingRaw.workspace,
-			raw.maxRunningPerWorkspace,
-			raw.maxWorkspaceConcurrency,
-			raw.concurrentPerWorkspace,
-			raw.workspace,
-			raw.maxPerWorkspace,
-			raw.perWorkspaceLimit,
-			raw.workspaceLimit,
-			raw.workspaceMax,
-			raw.workspaceMaxRunning,
-			raw.workspaceConcurrency,
-			raw.maxConcurrentPerWorkspace,
-			raw.maxExecutorsPerWorkspace,
-			raw.concurrency?.perWorkspace,
-			raw.concurrency?.workspace,
-			limitsRaw.maxRunningPerWorkspace,
-			limitsRaw.perWorkspace,
-			limitsRaw.workspaceLimit,
-			defaultsRaw.maxRunningPerWorkspace,
-			defaultsRaw.maxPerWorkspace,
-			defaultsRaw.workspaceConcurrency,
-		) ?? DEFAULT_SCHEDULING.maxRunningPerWorkspace;
+		firstPositiveNumber(schedulingRaw.maxRunningPerWorkspace) ?? DEFAULT_SCHEDULING.maxRunningPerWorkspace;
 	const maxRunningPerSupervisor =
-		firstPositiveNumber(
-			schedulingRaw.maxRunningPerSupervisor,
-			schedulingRaw.maxPerSupervisor,
-			schedulingRaw.perSupervisor,
-			schedulingRaw.perSupervisorLimit,
-			schedulingRaw.supervisorLimit,
-			schedulingRaw.supervisorMax,
-			schedulingRaw.supervisorMaxRunning,
-			schedulingRaw.supervisorConcurrency,
-			schedulingRaw.maxConcurrentPerSupervisor,
-			schedulingRaw.maxConcurrentRunsPerSupervisor,
-			schedulingRaw.maxExecutorsPerSupervisor,
-			schedulingRaw.maxExecutors,
-			schedulingRaw.maxConcurrentExecutors,
-			schedulingRaw.maxConcurrentRuns,
-			schedulingRaw.maxConcurrent,
-			schedulingRaw.supervisorMaxConcurrent,
-			schedulingRaw.maxSupervisorConcurrency,
-			schedulingRaw.concurrentPerSupervisor,
-			schedulingRaw.supervisor,
-			schedulingRaw.global,
-			schedulingRaw.total,
-			raw.maxRunningPerSupervisor,
-			raw.maxSupervisorConcurrency,
-			raw.maxConcurrentPerSupervisor,
-			raw.concurrentPerSupervisor,
-			raw.maxConcurrentRuns,
-			raw.maxConcurrent,
-			raw.supervisor,
-			raw.global,
-			raw.total,
-			raw.maxPerSupervisor,
-			raw.perSupervisorLimit,
-			raw.supervisorLimit,
-			raw.supervisorMax,
-			raw.supervisorMaxRunning,
-			raw.supervisorConcurrency,
-			raw.maxConcurrentPerSupervisor,
-			raw.maxExecutorsPerSupervisor,
-			raw.maxConcurrentExecutors,
-			raw.concurrency?.perSupervisor,
-			raw.concurrency?.supervisor,
-			raw.concurrency?.total,
-			limitsRaw.maxRunningPerSupervisor,
-			limitsRaw.perSupervisor,
-			limitsRaw.supervisorLimit,
-			defaultsRaw.maxRunningPerSupervisor,
-			defaultsRaw.maxPerSupervisor,
-			defaultsRaw.supervisorConcurrency,
-		) ?? DEFAULT_SCHEDULING.maxRunningPerSupervisor;
-	const configuredDepth = firstPositiveNumber(
-		schedulingRaw.maxDelegationDepth,
-		schedulingRaw.maxDepth,
-		schedulingRaw.delegationDepth,
-		raw.maxDelegationDepth,
-		raw.maxDepth,
-		raw.delegationDepth,
-		raw.delegation?.maxDepth,
-		raw.delegation?.maxDelegationDepth,
-		raw.defaults?.maxDelegationDepth,
-		raw.defaults?.maxDepth,
-		limitsRaw.maxDelegationDepth,
-		limitsRaw.maxDepth,
-	);
+		firstPositiveNumber(schedulingRaw.maxRunningPerSupervisor) ?? DEFAULT_SCHEDULING.maxRunningPerSupervisor;
+	const configuredDepth = firstPositiveNumber(schedulingRaw.maxDelegationDepth);
 	const maxDelegationDepth = Math.min(
 		HARD_MAX_DELEGATION_DEPTH,
 		Math.max(1, configuredDepth ?? DEFAULT_SCHEDULING.maxDelegationDepth),
 	);
 
 	const envTimeout = Number(process.env.PI_SUBAGENT_RUN_TIMEOUT_MS);
-	const configuredTimeout = firstNonNegativeNumber(
-		defaultsRaw.timeoutMs,
-		defaultsRaw.defaultTimeoutMs,
-		defaultsRaw.runTimeoutMs,
-		defaultsRaw.timeout,
-		raw.defaultTimeoutMs,
-		raw.timeoutMs,
-		raw.runTimeoutMs,
-		raw.defaultTimeout,
-		raw.runTimeout,
-		timeoutsRaw.runMs,
-		timeoutsRaw.defaultMs,
-		timeoutsRaw.run,
-		timeoutsRaw.default,
-		typeof raw.timeout === "number" ? raw.timeout : undefined,
-		budgetRaw.timeoutMs,
-		limitsRaw.timeoutMs,
-	);
+	const configuredTimeout = firstNonNegativeNumber(defaultsRaw.timeoutMs);
 	const timeoutMs =
-		configuredTimeout !== undefined && configuredTimeout > 0
-			? configuredTimeout
-			: Number.isFinite(envTimeout) && envTimeout > 0
-				? envTimeout
+		Number.isFinite(envTimeout) && envTimeout > 0
+			? Math.floor(envTimeout)
+			: configuredTimeout !== undefined && configuredTimeout > 0
+				? configuredTimeout
 				: DEFAULT_RUN_TIMEOUT_MS;
-	const maxTimeoutMs = firstPositiveNumber(
-		defaultsRaw.maxTimeoutMs,
-		raw.maxTimeoutMs,
-		timeoutsRaw.maxMs,
-		timeoutsRaw.max,
-		budgetRaw.maxTimeoutMs,
-		limitsRaw.maxTimeoutMs,
-	);
-	const summaryMaxChars =
-		firstPositiveNumber(
-			defaultsRaw.summaryMaxChars,
-			defaultsRaw.maxSummaryChars,
-			defaultsRaw.maxSummaryLength,
-			raw.summaryMaxChars,
-			raw.maxSummaryChars,
-			raw.maxSummaryLength,
-			typeof raw.summary === "number" ? raw.summary : undefined,
-			raw.summary?.maxChars,
-			raw.summary?.maxLength,
-			raw.summary?.limit,
-			raw.summary?.chars,
-			raw.resultSummaryMaxChars,
-			raw.summaryChars,
-			raw.summaryLimit,
-			limitsRaw.summaryMaxChars,
-			limitsRaw.maxSummaryChars,
-			limitsRaw.maxSummaryLength,
-			budgetRaw.summaryMaxChars,
-		) ?? DEFAULT_SUMMARY_MAX_CHARS;
+	const maxTimeoutMs = firstPositiveNumber(defaultsRaw.maxTimeoutMs);
+	const summaryMaxChars = firstPositiveNumber(defaultsRaw.summaryMaxChars) ?? DEFAULT_SUMMARY_MAX_CHARS;
 
-	const retentionRaw = isPlainObject(raw.retention) ? raw.retention : {};
 	const envRetentionMsRaw = process.env.PI_SUBAGENT_RETENTION_MS;
 	const envRetentionDaysRaw = process.env.PI_SUBAGENT_RETENTION_DAYS;
 	const envRetentionMs =
-		envRetentionMsRaw !== undefined && envRetentionMsRaw !== ""
-			? firstNonNegativeNumber(envRetentionMsRaw)
-			: undefined;
+		envRetentionMsRaw !== undefined && envRetentionMsRaw !== "" ? firstNonNegativeNumber(envRetentionMsRaw) : undefined;
 	const envRetentionDays =
 		envRetentionDaysRaw !== undefined && envRetentionDaysRaw !== ""
 			? firstNonNegativeNumber(envRetentionDaysRaw)
 			: undefined;
-	const configuredRetentionMs = firstNonNegativeNumber(
-		retentionRaw.retentionMs,
-		retentionRaw.ms,
-		retentionRaw.durationMs,
-		retentionRaw.detailRetentionMs,
-		retentionRaw.logRetentionMs,
-		raw.retentionMs,
-		raw.logRetentionMs,
-		raw.detailRetentionMs,
-		defaultsRaw.retentionMs,
-		defaultsRaw.logRetentionMs,
-		limitsRaw.retentionMs,
-		limitsRaw.logRetentionMs,
-		budgetRaw.retentionMs,
-	);
-	const configuredRetentionDays = firstNonNegativeNumber(
-		retentionRaw.retentionDays,
-		retentionRaw.days,
-		retentionRaw.defaultDays,
-		retentionRaw.logRetentionDays,
-		retentionRaw.detailRetentionDays,
-		raw.retentionDays,
-		raw.logRetentionDays,
-		raw.defaultRetentionDays,
-		raw.detailRetentionDays,
-		defaultsRaw.retentionDays,
-		defaultsRaw.logRetentionDays,
-		defaultsRaw.defaultRetentionDays,
-		limitsRaw.retentionDays,
-		limitsRaw.logRetentionDays,
-		budgetRaw.retentionDays,
-	);
-	const configuredMaxRetentionDays = firstPositiveNumber(
-		retentionRaw.maxRetentionDays,
-		retentionRaw.maxDays,
-		raw.maxRetentionDays,
-		raw.maxLogRetentionDays,
-		defaultsRaw.maxRetentionDays,
-		limitsRaw.maxRetentionDays,
-	);
+	const configuredRetentionMs = firstNonNegativeNumber(retentionRaw.retentionMs);
+	const configuredRetentionDays = firstNonNegativeNumber(retentionRaw.days);
+	const configuredMaxRetentionDays = firstPositiveNumber(retentionRaw.maxRetentionDays);
 	let retentionMs;
 	let retentionDays;
 	if (envRetentionMs !== undefined) {
@@ -742,111 +852,28 @@ export function loadSubagentConfig({ agentDir }) {
 	const maxRetentionDays =
 		configuredMaxRetentionDays !== undefined ? Math.max(1, configuredMaxRetentionDays) : undefined;
 
-	const maxTokens = firstPositiveNumber(
-		budgetRaw.maxTokens,
-		budgetRaw.maxTotalTokens,
-		budgetRaw.tokens,
-		budgetRaw.tokenBudget,
-		budgetRaw.maxTokensPerRun,
-		budgetRaw.maxOutputTokens,
-		budgetRaw.tokenLimit,
-		raw.maxTokens,
-		raw.maxTokensPerRun,
-		raw.tokenBudget,
-		raw.tokenLimit,
-		raw.budgetTokens,
-		raw.maxOutputTokens,
-		limitsRaw.maxTokens,
-		limitsRaw.tokenLimit,
-		limitsRaw.maxTokensPerRun,
-		defaultsRaw.maxTokens,
-	);
-	const maxCost = firstNonNegativeNumber(
-		budgetRaw.maxCost,
-		budgetRaw.maxModelCost,
-		budgetRaw.modelCostLimit,
-		budgetRaw.costLimit,
-		budgetRaw.maxCostPerRun,
-		budgetRaw.maxRunCost,
-		budgetRaw.maxModelCostPerRun,
-		budgetRaw.maxBudget,
-		raw.maxBudget,
-		raw.maxCost,
-		raw.maxModelCost,
-		raw.modelCostLimit,
-		raw.costLimit,
-		raw.maxCostPerRun,
-		raw.maxRunCost,
-		raw.maxModelCostPerRun,
-		typeof modelPolicyRaw === "object" ? modelPolicyRaw.maxCost : undefined,
-		limitsRaw.maxCost,
-		limitsRaw.maxModelCost,
-		limitsRaw.maxCostPerRun,
-		defaultsRaw.maxCost,
-		defaultsRaw.maxModelCost,
-		defaultsRaw.maxCostPerRun,
-	);
-	const maxTurns = firstPositiveNumber(
-		budgetRaw.maxTurns,
-		budgetRaw.maxSteps,
-		budgetRaw.maxModelCalls,
-		budgetRaw.maxRequests,
-		budgetRaw.maxToolCalls,
-		raw.maxTurns,
-		raw.maxSteps,
-		raw.maxModelCalls,
-		raw.maxToolCalls,
-		limitsRaw.maxTurns,
-		limitsRaw.maxSteps,
-		defaultsRaw.maxTurns,
-	);
+	const maxTokens = firstPositiveNumber(budgetRaw.maxTokens);
+	const maxCost = firstNonNegativeNumber(budgetRaw.maxCost, modelPolicyRaw.maxCost);
+	const maxTurns = firstPositiveNumber(budgetRaw.maxTurns);
+	const globalAllowedModels = normalizeModelSelectorList(modelPolicyRaw.allowedModels);
+	const defaultModel = firstString(modelPolicyRaw.defaultModel);
 
-	const globalAllowedModels = normalizeModelSelectorList(
-		(isPlainObject(modelPolicyRaw) ? modelPolicyRaw.allowedModels : undefined) ??
-			(isPlainObject(modelPolicyRaw) ? modelPolicyRaw.allowed : undefined) ??
-			(isPlainObject(modelPolicyRaw) ? modelPolicyRaw.allow : undefined) ??
-			(typeof modelPolicyRaw === "object" && !Array.isArray(modelPolicyRaw) ? undefined : modelPolicyRaw) ??
-			raw.allowedModels ??
-			raw.modelAllowlist ??
-			defaultsRaw.allowedModels,
-	);
-	const defaultModel = firstString(
-		isPlainObject(modelPolicyRaw) ? modelPolicyRaw.defaultModel : undefined,
-		isPlainObject(modelPolicyRaw) ? modelPolicyRaw.default : undefined,
-		typeof modelPolicyRaw === "string" ? modelPolicyRaw : undefined,
-		typeof raw.model === "string" ? raw.model : undefined,
-		raw.defaultModel,
-		defaultsRaw.defaultModel,
-		defaultsRaw.model,
-	);
-	const markdownRoles = discoverAgentMarkdownRoles(agentDir);
-	const configRoles = normalizeRawRoles(raw);
+	const markdownRoles = discoverAgentMarkdownRoles(path.join(agentDir, "agents"), "user");
+	const trustedProject = cwd ? loadTrustedProjectConfig({ agentDir, cwd }) : { roles: {} };
+	const configRoles = {
+		...normalizeRawRoles(raw),
+		...trustedProject.roles,
+	};
 	const roles = { ...markdownRoles };
 	for (const [name, role] of Object.entries(configRoles)) {
 		roles[name] = roles[name] ? { ...roles[name], ...role } : role;
 	}
 
 	return {
-		scheduling: {
-			maxRunningPerWorkspace,
-			maxRunningPerSupervisor,
-			maxDelegationDepth,
-		},
-		defaults: {
-			timeoutMs,
-			maxTimeoutMs,
-			summaryMaxChars,
-		},
-		budget: {
-			maxTokens,
-			maxCost,
-			maxTurns,
-		},
-		models: {
-			allowedModels: globalAllowedModels,
-			defaultModel,
-			maxCost,
-		},
+		scheduling: { maxRunningPerWorkspace, maxRunningPerSupervisor, maxDelegationDepth },
+		defaults: { timeoutMs, maxTimeoutMs, summaryMaxChars },
+		budget: { maxTokens, maxCost, maxTurns },
+		models: { allowedModels: globalAllowedModels, defaultModel, maxCost },
 		retention: {
 			policy: `${retentionDays}-day`,
 			retentionDays,
@@ -862,106 +889,32 @@ export function loadSubagentConfig({ agentDir }) {
 	};
 }
 
-function budgetsFromTopLevel(raw, limitsRaw, defaultsRaw) {
-	const out = {};
-	const copyKey = (target, source, names) => {
-		for (const name of names) {
-			if (source?.[name] !== undefined && target[name] === undefined) target[name] = source[name];
-		}
-	};
-	copyKey(out, raw, [
-		"maxTokens",
-		"maxTokensPerRun",
-		"tokenBudget",
-		"maxCost",
-		"maxModelCost",
-		"modelCostLimit",
-		"costLimit",
-		"maxTurns",
-		"maxSteps",
-		"maxModelCalls",
-		"summaryMaxChars",
-		"timeoutMs",
-		"maxTimeoutMs",
-	]);
-	copyKey(out, limitsRaw, [
-		"maxTokens",
-		"maxCost",
-		"maxModelCost",
-		"maxTurns",
-		"summaryMaxChars",
-		"timeoutMs",
-		"maxTimeoutMs",
-	]);
-	copyKey(out, defaultsRaw, [
-		"maxTokens",
-		"maxCost",
-		"maxModelCost",
-		"maxTurns",
-		"summaryMaxChars",
-		"timeoutMs",
-		"maxTimeoutMs",
-	]);
-	return out;
-}
-
 export function normalizeRolePolicy(raw, base = {}) {
 	const role = { ...base, ...(isPlainObject(raw) ? raw : {}) };
 	role.name = firstString(role.name, base.name);
 	if (!role.description && base.description) role.description = base.description;
 	if (!role.systemPrompt && base.systemPrompt) role.systemPrompt = base.systemPrompt;
-	const rawDefaultModel =
-		raw?.defaultModel ?? raw?.default_model ?? (raw?.model !== undefined ? raw.model : base.defaultModel);
+	const rawDefaultModel = raw?.defaultModel ?? base.defaultModel;
 	if (rawDefaultModel !== undefined) role.defaultModel = rawDefaultModel;
-	const rawAllowedModels =
-		raw?.allowedModels ??
-		raw?.allowed_models ??
-		raw?.models ??
-		raw?.allowedModel ??
-		raw?.modelAllowlist ??
-		base.allowedModels;
+	const rawAllowedModels = raw?.allowedModels ?? base.allowedModels;
 	if (rawAllowedModels !== undefined) role.allowedModels = normalizeModelSelectorList(rawAllowedModels);
 	else if (base.allowedModels) role.allowedModels = [...base.allowedModels];
-	const rawAllowedSubagents =
-		raw?.allowedSubagents ??
-		raw?.allowed_subagents ??
-		raw?.delegatesTo ??
-		raw?.delegates_to ??
-		base.allowedSubagents;
+	const rawAllowedSubagents = raw?.allowedSubagents ?? base.allowedSubagents;
 	if (rawAllowedSubagents !== undefined) role.allowedSubagents = listValue(rawAllowedSubagents);
-	const explicitAllowSubagent =
-		booleanValue(raw?.allowSubagent) ??
-		booleanValue(raw?.allowsSubagent) ??
-		booleanValue(raw?.canDelegate) ??
-		booleanValue(raw?.allowDelegation);
+	const explicitAllowSubagent = booleanValue(raw?.allowSubagent);
 	if (explicitAllowSubagent !== undefined) role.allowSubagent = explicitAllowSubagent;
 	else if (role.allowedSubagents?.length) role.allowSubagent = true;
 	else role.allowSubagent = Boolean(base.allowSubagent);
-	const boolApply =
-		booleanValue(raw?.allowSubagentApply) ??
-		booleanValue(raw?.allowApply) ??
-		booleanValue(base.allowSubagentApply);
-	role.allowSubagentApply = Boolean(boolApply);
-	const explicitDepth = firstPositiveNumber(
-		raw?.maxDelegationDepth,
-		raw?.max_depth,
-		raw?.delegationMaxDepth,
-		raw?.maxDelegation,
-		raw?.maxDepth,
-		raw?.delegationDepth,
-	);
+	role.allowSubagentApply = Boolean(booleanValue(raw?.allowSubagentApply) ?? booleanValue(base.allowSubagentApply));
+	const explicitDepth = firstPositiveNumber(raw?.maxDelegationDepth);
 	const depth =
 		explicitDepth ??
 		base.maxDelegationDepth ??
-		(explicitAllowSubagent === true || role.allowedSubagents?.length
-			? HARD_MAX_DELEGATION_DEPTH
-			: undefined);
+		(explicitAllowSubagent === true || role.allowedSubagents?.length ? HARD_MAX_DELEGATION_DEPTH : undefined);
 	if (depth !== undefined) role.maxDelegationDepth = Math.min(HARD_MAX_DELEGATION_DEPTH, depth);
-	const bundleField = raw?.bundle;
-	if (typeof bundleField === "string" && bundleField.trim()) role.bundle = bundleField.trim();
-	const bundlesField = raw?.bundles;
-	if (bundlesField !== undefined) {
-		const bundles = listValue(bundlesField);
+	if (typeof raw?.bundle === "string" && raw.bundle.trim()) role.bundle = raw.bundle.trim();
+	if (raw?.bundles !== undefined) {
+		const bundles = listValue(raw.bundles);
 		if (bundles.length > 0) role.bundles = bundles;
 	}
 	if (Array.isArray(raw?.capabilities) || typeof raw?.capabilities === "string") {
@@ -971,9 +924,26 @@ export function normalizeRolePolicy(raw, base = {}) {
 	if (typeof raw?.workspaceStrategy === "string" && raw.workspaceStrategy.trim()) {
 		role.workspaceStrategy = raw.workspaceStrategy.trim();
 	}
-	if (Array.isArray(raw?.tools) || typeof raw?.tools === "string") {
-		role.tools = listValue(raw.tools);
+	if (raw?.allowedWorkspaceStrategies !== undefined || raw?.workspaceStrategies !== undefined) {
+		role.allowedWorkspaceStrategies = listValue(
+			raw.allowedWorkspaceStrategies ?? raw.workspaceStrategies,
+		);
 	}
+	if (raw?.allowedResultContracts !== undefined || raw?.resultContracts !== undefined || raw?.allowedResultTypes !== undefined) {
+		role.allowedResultContracts = listValue(
+			raw.allowedResultContracts ?? raw.resultContracts ?? raw.allowedResultTypes,
+		);
+	}
+	const authorityPolicyRaw = raw?.authorityPolicy ?? raw?.maxAuthorityPolicy;
+	const maxSideEffect = firstString(
+		raw?.maxSideEffect,
+		typeof authorityPolicyRaw === "string" ? authorityPolicyRaw : undefined,
+		isPlainObject(authorityPolicyRaw)
+			? firstString(authorityPolicyRaw.maxSideEffect, authorityPolicyRaw.sideEffect, authorityPolicyRaw.max)
+			: undefined,
+	);
+	if (maxSideEffect) role.maxSideEffect = maxSideEffect;
+	if (Array.isArray(raw?.tools) || typeof raw?.tools === "string") role.tools = listValue(raw.tools);
 	if (Array.isArray(raw?.allowedTools) || typeof raw?.allowedTools === "string") {
 		role.allowedTools = listValue(raw.allowedTools);
 	}
@@ -983,6 +953,9 @@ export function normalizeRolePolicy(raw, base = {}) {
 	if (!role.bundle) role.bundle = role.bundles?.[0] ?? base.bundle;
 	if (!role.bundles) role.bundles = role.bundle ? [role.bundle] : base.bundles;
 	if (!role.workspaceStrategy) role.workspaceStrategy = base.workspaceStrategy ?? "read-only";
+	if (!role.allowedWorkspaceStrategies) {
+		role.allowedWorkspaceStrategies = role.workspaceStrategy ? [role.workspaceStrategy] : ["read-only"];
+	}
 	if (!role.systemPrompt) {
 		role.systemPrompt =
 			`You are the ${role.name} Role Profile in a Pi-native Delegated Task. ` +
@@ -1003,9 +976,7 @@ export function publicConfigView(config) {
 			...(config.models.defaultModel ? { defaultModel: config.models.defaultModel } : {}),
 			...(config.models.maxCost !== undefined ? { maxCost: config.models.maxCost } : {}),
 		},
-		retention: {
-			...(config.retention ?? {}),
-		},
+		retention: { ...(config.retention ?? {}) },
 		roles: Object.keys(config.roles ?? {}),
 		sources: [...(config.sources ?? [])],
 	};

@@ -21,9 +21,12 @@ function computeDefaultBuildId() {
 			"client.ts",
 			"supervisor.mjs",
 			"capabilities.mjs",
+			"config.mjs",
 			"recovery.mjs",
 			"identity.mjs",
+			"line.mjs",
 			"line.ts",
+			"status.mjs",
 		];
 		const hash = createHash("sha256");
 		for (const file of files) {

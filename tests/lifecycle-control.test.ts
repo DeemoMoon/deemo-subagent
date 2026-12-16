@@ -757,7 +757,7 @@ describe("Ticket 04：暂停、恢复、取消与超时生命周期", () => {
 	);
 
 	test(
-		"pause 无法确认 Pi session 保存时不伪造 suspended",
+		"pause 无法确认 Pi session 保存时不伪造 suspended，且不破坏健康运行中的 Task Run",
 		{ timeout: 30000 },
 		async () => {
 			const extension = loadExtension();
@@ -782,32 +782,45 @@ describe("Ticket 04：暂停、恢复、取消与超时生命周期", () => {
 			);
 			assert.ok(sessionFiles.length >= 1, "应能定位 Task Run 的持久 session 文件");
 			const runDir = dirname(sessionFiles[0]);
+			const supervisorPid = readSupervisorPid(agentDir);
+			assert.ok(supervisorPid);
+			const beforePids = childProcessesOf(supervisorPid!).map((entry) => entry.pid);
+			assert.ok(beforePids.length >= 1, "pause 失败前应有运行中的 Executor");
+			let paused: any;
 			try {
 				for (const file of sessionFiles) unlinkSync(file);
 				chmodSync(runDir, 0o500);
-				const paused = await callTool(
+				paused = await callTool(
 					extension,
 					{ action: "pause", taskId: started.taskId },
 					ctx,
 				);
 				assert.notEqual(paused.status, "suspended", "session 保存不可确认时不能伪造 suspended");
-				assert.equal(paused.status, "failed");
+				assert.equal(paused.status, "running", "pause 无法确认时必须保持健康运行而非伪造 failed");
 				assert.match(paused.reason, /session|confirm|pause/i);
 				const status = await callTool(
 					extension,
 					{ action: "status", taskId: started.taskId },
 					ctx,
 				);
-				assert.equal(status.status, "failed");
+				assert.equal(status.status, "running");
+				assert.ok(
+					childProcessesOf(supervisorPid!).some((entry) => beforePids.includes(entry.pid)),
+					"pause 失败后原 Executor 必须继续存活",
+				);
 			} finally {
 				chmodSync(runDir, 0o700);
 			}
-			const supervisorPid = readSupervisorPid(agentDir);
-			assert.ok(supervisorPid);
+			const cancelled = await callTool(
+				extension,
+				{ action: "cancel", taskId: started.taskId },
+				ctx,
+			);
+			assert.equal(cancelled.status, "cancelled", "pause 失败后仍应允许 retry/cancel");
 			await waitFor(
 				() => childProcessesOf(supervisorPid!).length === 0,
 				5000,
-				"failed pause Executor process to exit",
+				"cancelled Executor process to exit",
 			);
 		},
 	);

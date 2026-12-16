@@ -539,7 +539,9 @@ describe("Ticket 03：显式 Capability Bundle 与 Provider Registry", () => {
 			assert.equal(run.provider, "fixture-local-artifacts");
 			assert.equal(run.bundle, "local-artifacts");
 			assert.equal(run.providerSelection.autoSelected, true);
-			assert.equal(run.providerDescriptor.id, "fixture-local-artifacts");
+			assert.equal(run.providerView.id, "fixture-local-artifacts");
+			assert.equal(run.providerView.descriptor.id, "fixture-local-artifacts");
+			assert.equal(run.providerDescriptor, undefined);
 			assert.match(run.result.output, /FIXTURE_PROVIDER_SENTINEL:fixture-input/);
 
 			const authorRequests = modelFixture.requests.filter((request) =>

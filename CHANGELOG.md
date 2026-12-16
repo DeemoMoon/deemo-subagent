@@ -46,6 +46,15 @@
   支持配置、`pin`、显式受审批保护的 `cleanup` 与 `summary-only`；清理不删除已 Promotion
   或 Integration 的目标文件/分支。
 
+### 代码审查修复（integration branch review）
+
+- 项目工作区配置不再静默进入能力：相对资源只锚定可信配置目录；项目级 Role Profile/Bundle 需活跃 Pi UI 显式确认内容摘要并写入审计，拒绝/无效/变化需重新确认。
+- 修复审查 fail-closed（缺失/畸形/歧义结论不形成 Reviewed Commit）、多批准审查歧义 Integration 阻断、Approval 请求跨 TTL 保持 pending、内部单次 Token 绑定并原子消费、仅活跃父 UI 可 approve/reject（拒绝 Executor 后代/无关进程）。
+- 强制执行 Role Profile 的 `allowedSubagents`、Side Effect 上限、Result Contract 与 Workspace Strategy 白名单；per-task retention 覆盖优先生效。
+- pause 无法确认 session 时保持健康 running；status/list/await 只读不改写 task.json 或触发清理，retention sweep 事件驱动；tasksById 缓存有界；awaiting-approval 保持 Supervisor 存活；后台通知循环等待长任务。
+- 公开 schema 收敛到文档化 action/参数；Result Card 改用 `providerView`，`sessionFile` 不进入依赖引用；build id 覆盖 config.mjs 等运行时模块；共享 line/status 模块并移除死代码 `agents.ts`/旧别名。
+- 新增 `tests/review-fixes.test.ts` 与 `tests/support/harness.ts` 回归覆盖，并更新 spec/README/ADR/GLOSSARY/SOURCE 与部署文件清单。
+
 ### 测试、文档与维护
 - 新增 `tests/v1-acceptance.test.ts`：通过公开工具 seam 用确定性本地测试模型/Provider
   组合代码与办公完整旅程，覆盖生命周期、审批、worktree/review/integration、staged

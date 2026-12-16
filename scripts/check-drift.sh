@@ -16,7 +16,7 @@ if [ ! -d "$target" ]; then
 	exit 1
 fi
 
-files=(index.ts agents.ts client.ts line.ts config.mjs capabilities.mjs identity.mjs recovery.mjs supervisor.mjs SOURCE.md)
+files=(index.ts client.ts line.ts line.mjs config.mjs capabilities.mjs identity.mjs recovery.mjs supervisor.mjs status.mjs SOURCE.md)
 drift=0
 
 declare -A expected=()

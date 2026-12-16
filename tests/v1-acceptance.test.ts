@@ -906,6 +906,7 @@ describe("Ticket 13：v1 全链路验收（真实 Supervisor + 真实 Pi RPC + �
 
 			// 自动保留期清理：删除 implementer 的 worktree/session/logs，但不触碰已 Integration 的目标分支与文件。
 			ageTaskRecord(agentDir, implemented.taskId, 15);
+			await callTool(loadExtension(), "subagent", { action: "start", role: "scout", task: "" }, sessionContext("v1-code-auto-sweep", repo.dir));
 			const autoCleaned = await callTool(
 				loadExtension(),
 				"subagent",
@@ -1113,6 +1114,7 @@ describe("Ticket 13：v1 全链路验收（真实 Supervisor + 真实 Pi RPC + �
 			const upstreamDir = findTaskDir(agentDir, upstream.taskId);
 			assert.ok(upstreamDir);
 			ageTaskRecord(agentDir, upstream.taskId, 15);
+			await callTool(loadExtension(), "subagent", { action: "start", role: "scout", task: "" }, sessionContext("v1-office-auto-sweep", projectDir));
 			const autoCleaned = await callTool(
 				loadExtension(),
 				"subagent",
@@ -1137,6 +1139,7 @@ describe("Ticket 13：v1 全链路验收（真实 Supervisor + 真实 Pi RPC + �
 			assert.equal(pinned.status, "completed");
 			assert.equal(pinned.pinned, true);
 			ageTaskRecord(agentDir, pinned.taskId, 20);
+			await callTool(loadExtension(), "subagent", { action: "start", role: "scout", task: "" }, sessionContext("v1-office-pin-sweep", projectDir));
 			const stillPinned = await callTool(
 				loadExtension(),
 				"subagent",

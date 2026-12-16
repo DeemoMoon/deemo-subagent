@@ -4,7 +4,7 @@ import { createConnection, type Socket } from "node:net";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { currentIdentity } from "./identity.mjs";
-import { createLineAssembler } from "./line.ts";
+import { createLineAssembler } from "./line.mjs";
 
 const SUPERVISOR_DIR_NAME = "subagent-supervisor";
 const SOCKET_FILE_NAME = "supervisor.sock";
@@ -319,6 +319,7 @@ export async function callSupervisor(
 				params,
 				protocol: identity.protocol,
 				buildId: identity.buildId,
+				clientPid: process.pid,
 			});
 			socket.destroy();
 			return result;

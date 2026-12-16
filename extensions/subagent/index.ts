@@ -9,13 +9,89 @@
  * Supervisor-owned and scoped by Pi agent directory + workspace identity.
  */
 
+import { randomBytes } from "node:crypto";
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import { callSupervisor } from "./client.ts";
+import { ERROR_STATUSES, isTerminalStatus, statusColorToken } from "./status.mjs";
 
 export { createLineAssembler } from "./line.ts";
+
+export interface WorkspaceView {
+	strategy: string;
+	cwd: string;
+	sessionFile?: string;
+	isolation?: string;
+	worktree?: string;
+	branch?: string;
+	repositoryRoot?: string;
+	projectCwd?: string;
+	sourceCwd?: string;
+	stagedArtifactDir?: string;
+	target?: string | null;
+	targetPath?: string | null;
+	baseState?: Record<string, unknown>;
+	[key: string]: unknown;
+}
+
+export interface ValidationView {
+	validator: string;
+	passed: boolean;
+	evidence: string[];
+	[key: string]: unknown;
+}
+
+export interface ApprovalView {
+	requestId?: string;
+	status?: string;
+	sideEffect?: string;
+	action?: string;
+	target?: string;
+	summary?: string;
+	impact?: string;
+	parametersDigest?: string;
+	requestedAt?: string;
+	requestedBy?: string;
+	decidedAt?: string;
+	decidedBy?: string;
+	consumedAt?: string;
+	consumed?: boolean;
+	decision?: string;
+	reason?: string;
+	[key: string]: unknown;
+}
+
+export interface ProviderView extends Record<string, unknown> {
+	id: string;
+	bundle: string;
+	descriptor?: Record<string, unknown>;
+	probe?: { passed: boolean; checkedAt: string; evidence: string[]; [key: string]: unknown };
+	available?: boolean;
+	status?: string;
+}
+
+export interface ArtifactReference {
+	ref: string;
+	id?: string;
+	type?: string;
+	path?: string;
+	relativePath?: string;
+	digest?: string;
+	size?: number;
+	[key: string]: unknown;
+}
+
+export interface CommitReference {
+	ref: string;
+	id?: string;
+	type?: string;
+	sha?: string;
+	tree?: string;
+	branch?: string;
+	[key: string]: unknown;
+}
 
 export interface ResultCard {
 	taskId: string;
@@ -24,55 +100,37 @@ export interface ResultCard {
 	role: string;
 	model?: { provider: string; id: string };
 	provider?: string;
-	providerDescriptor?: Record<string, unknown>;
+	providerView?: ProviderView;
 	providerSelection?: Record<string, unknown>;
 	bundle?: string;
 	capabilities?: string[];
 	candidates?: unknown[];
 	requestedProvider?: string;
 	sideEffect?: string;
-	approval?: Record<string, unknown>;
+	approval?: ApprovalView;
 	cleanup?: Record<string, unknown>;
 	integration?: Record<string, unknown>;
 	pinned?: boolean;
 	summaryOnly?: boolean;
 	retention?: Record<string, unknown>;
-	workspace: {
-		strategy: string;
-		cwd: string;
-		sessionFile?: string;
-		isolation?: string;
-		worktree?: string;
-		branch?: string;
-		repositoryRoot?: string;
-		projectCwd?: string;
-		sourceCwd?: string;
-		stagedArtifactDir?: string;
-		target?: string | null;
-		targetPath?: string | null;
-		baseState?: Record<string, unknown>;
-	};
+	workspace: WorkspaceView;
 	result: {
 		output: string;
 		references: string[];
-		artifacts?: Array<Record<string, unknown>>;
-		commits?: Array<Record<string, unknown>>;
+		artifacts?: ArtifactReference[];
+		commits?: CommitReference[];
 		candidateCommit?: Record<string, unknown>;
 		reviewedCommit?: Record<string, unknown>;
 		review?: Record<string, unknown>;
 		integration?: Record<string, unknown>;
 	};
-	artifacts?: Array<Record<string, unknown>>;
-	commits?: Array<Record<string, unknown>>;
+	artifacts?: ArtifactReference[];
+	commits?: CommitReference[];
 	references?: string[];
 	dependencies?: Array<Record<string, unknown>>;
 	resultContract?: Record<string, unknown>;
 	promotion?: Record<string, unknown>;
-	validation: {
-		validator: string;
-		passed: boolean;
-		evidence: string[];
-	};
+	validation: ValidationView;
 	limitations: string[];
 	nextActions: string[];
 	reason?: string;
@@ -81,12 +139,14 @@ export interface ResultCard {
 	timedOut?: boolean;
 	createdAt: string;
 	updatedAt: string;
+	[key: string]: unknown;
 }
 
 interface ListResult {
 	tasks: ResultCard[];
 	count: number;
 	scope: { workspaceIdentity: string };
+	reason?: string;
 }
 
 interface ProvidersResult {
@@ -94,6 +154,8 @@ interface ProvidersResult {
 	roles: unknown[];
 	providers: unknown[];
 	count: number;
+	config?: Record<string, unknown>;
+	projectConfig?: Record<string, unknown>;
 	reason?: string;
 }
 
@@ -112,13 +174,11 @@ const SubagentParams = Type.Object({
 			"cancel",
 			"pin",
 			"unpin",
-			"summary",
 			"summary-only",
-			"summaryOnly",
 		] as const,
 		{
 			description:
-				'Subagent action: "providers" lists the explicit Capability Bundles, Role Profiles and Provider Registry with Capability Probe results; "run" creates and waits, "review" explicitly creates an independent reviewer Task Run for a completed implementer candidate commit, "start" creates a background Task Run and returns its Task/Run ID immediately, "status"/"await" inspect one Task Run, "list" lists Task Runs in the current Task Scope, "pause" suspends a running Task Run after confirming the Pi session is saved, "resume" reopens the same Pi session and Run Workspace for a suspended Task Run, "cancel" terminates the Executor process group and enters the terminal cancelled state, "pin"/"unpin" protect a Task Run from automatic retention cleanup, and "summary-only" retains only status and final summary while removing detailed logs, session, Run Workspace and detailed input.',
+				'Subagent action: "providers" lists Capability Bundles, Role Profiles and Provider Registry with Capability Probe results; "run" creates and waits, "review" explicitly creates an independent reviewer Task Run for a completed implementer candidate commit, "start" creates a background Task Run, "status"/"await" inspect one Task Run, "list" lists Task Runs in the current Task Scope, "pause" suspends a running Task Run after confirming the Pi session is saved, "resume" reopens the same Pi session and Run Workspace for a suspended Task Run, "cancel" terminates the Executor process group into terminal cancelled, "pin"/"unpin" protect a Task Run from automatic retention cleanup, and "summary-only" retains only status and final summary while removing detailed logs, session, Run Workspace and detailed input.',
 		},
 	),
 	role: Type.Optional(
@@ -134,7 +194,7 @@ const SubagentParams = Type.Object({
 	resultContract: Type.Optional(
 		Type.Any({
 			description:
-				"Optional office Result Contract: target, artifact/artifacts, format/parseable, invariants (critical by default; non-critical limitations), allowed/forbidden/requireNoLimitations.",
+				"Optional office Result Contract: target, artifact/artifacts, format/parseable, invariants (critical by default; non-critical limitations), allowed/forbidden/requireNoLimitations, and optional type/kind.",
 		}),
 	),
 	invariants: Type.Optional(
@@ -160,22 +220,16 @@ const SubagentParams = Type.Object({
 				"Delegation depth for this Task Run; default 1, explicit Role Profile/config allowance at most 2. Exceeding the Supervisor limit is blocked before Executor start.",
 		}),
 	),
-	delegationDepth: Type.Optional(
-		Type.Number({ description: "Alias for depth (delegation depth, default 1, maximum 2)." }),
-	),
 	parentTaskId: Type.Optional(
-		Type.String({ description: "Optional parent Task ID in the same Task Scope used to compute delegation depth." }),
+		Type.String({ description: "Optional parent Task ID in the same Task Scope used to enforce delegation depth and parent Role Profile constraints." }),
 	),
 	parentRunId: Type.Optional(
-		Type.String({ description: "Optional parent Run ID in the same Task Scope used to compute delegation depth." }),
+		Type.String({ description: "Optional parent Run ID in the same Task Scope used to enforce delegation depth and parent Role Profile constraints." }),
 	),
 	taskId: Type.Optional(Type.String({ description: "Stable Task ID returned by start/run; for review, the implementer candidate Task ID." })),
 	runId: Type.Optional(Type.String({ description: "Stable Task Run ID returned by start/run; for review, the implementer candidate Run ID." })),
 	commit: Type.Optional(Type.String({ description: "Exact candidate commit identity to review (must match the implementer Run candidate commit)." })),
 	reviewScope: Type.Optional(Type.String({ description: "Optional review scope note/paths; exact Base State..commit scope and diff digest are always bound." })),
-	targetTaskId: Type.Optional(Type.String({ description: "Alias for the implementer Task ID targeted by review." })),
-	targetRunId: Type.Optional(Type.String({ description: "Alias for the implementer Run ID targeted by review." })),
-	candidateCommit: Type.Optional(Type.String({ description: "Alias for the exact candidate commit identity to review." })),
 	provider: Type.Optional(
 		Type.String({ description: "Provider ID selected from the Provider Registry (run/start); fixed for the Task Run." }),
 	),
@@ -206,22 +260,17 @@ const SubagentParams = Type.Object({
 				"For await: timeout returns current state without cancelling. For run/start: Task Run execution timeout in milliseconds (timed-out is terminal and not retried).",
 		}),
 	),
-	timeout: Type.Optional(Type.Number({ description: "Alias for timeoutMs." })),
 	pin: Type.Optional(
 		Type.Boolean({
 			description:
 				"Pin the Task Run so automatic retention cleanup never removes its detailed logs, session or Run Workspace (run/start pin on create, pin action toggles).",
 		}),
 	),
-	pinned: Type.Optional(Type.Boolean({ description: "Alias for pin." })),
 	summaryOnly: Type.Optional(
 		Type.Boolean({
 			description:
 				"Retain only Task status and final summary for this Task Run; detailed logs, session, Run Workspace and detailed inputs are removed and skip retention waiting.",
 		}),
-	),
-	retentionMode: Type.Optional(
-		Type.String({ description: 'Retention mode: "full" (default) or "summary-only".' }),
 	),
 	retentionDays: Type.Optional(
 		Type.Number({ description: "Optional per-task detailed-log retention override in days (default 14 days, configurable in Pi agent directory)." }),
@@ -245,20 +294,8 @@ const SubagentApplyParams = Type.Object({
 	mode: Type.Optional(Type.String({ description: 'Optional cleanup mode: "full" (default) or "summary-only".' })),
 });
 
-const TERMINAL_STATUSES = new Set([
-	"completed",
-	"complete-with-limitations",
-	"blocked",
-	"failed",
-	"cancelled",
-	"timed-out",
-	"orphaned",
-]);
-
-const ERROR_STATUSES = new Set(["blocked", "failed", "cancelled", "timed-out", "orphaned"]);
-
 function isTerminal(status: unknown): boolean {
-	return typeof status === "string" && TERMINAL_STATUSES.has(status);
+	return isTerminalStatus(status);
 }
 
 function getParentSessionId(ctx: any): string {
@@ -350,25 +387,51 @@ function cardScopeCwd(card: ResultCard | undefined, fallback: string): string {
 	return workspace?.projectCwd ?? workspace?.sourceCwd ?? workspace?.repositoryRoot ?? workspace?.cwd ?? fallback;
 }
 
+function backgroundWaitMs(): number {
+	const raw = Number(process.env.PI_SUBAGENT_BACKGROUND_WAIT_MS);
+	return Number.isFinite(raw) && raw > 0 ? Math.max(50, Math.floor(raw)) : 110_000;
+}
+
 function watchBackgroundTask(
 	agentDir: string,
 	card: ResultCard,
 	ctx: any,
 	notifiedTasks: Set<string>,
+	watchingTasks: Set<string>,
 ): void {
-	const timeoutMs = 110_000;
+	const key = card.taskId || card.runId;
+	if (key) {
+		if (notifiedTasks.has(key) || watchingTasks.has(key)) return;
+		watchingTasks.add(key);
+	}
+	const cwd = cardScopeCwd(card, ctx?.cwd ?? process.cwd());
 	void (async () => {
 		try {
-			const result = (await callSupervisor(agentDir, "await", {
-				taskId: card.taskId,
-				runId: card.runId,
-				cwd: cardScopeCwd(card, ctx?.cwd ?? process.cwd()),
-				timeoutMs,
-				internal: true,
-			})) as ResultCard;
-			notifyCompletionOnce(ctx, result, notifiedTasks);
-		} catch {
-			/* notification is best effort and only applies while the parent session is alive */
+			while (true) {
+				let result: ResultCard;
+				try {
+					result = (await callSupervisor(agentDir, "await", {
+						taskId: card.taskId,
+						runId: card.runId,
+						cwd,
+						timeoutMs: backgroundWaitMs(),
+						internal: true,
+					})) as ResultCard;
+				} catch {
+					// Keep the non-context watcher alive across transient Supervisor/IPC
+					// failures; it is removed when the task reaches a terminal status.
+					if (!ctx?.hasUI) break;
+					await new Promise((resolve) => setTimeout(resolve, Math.min(1000, backgroundWaitMs())));
+					continue;
+				}
+				if (isTerminal(result.status)) {
+					notifyCompletionOnce(ctx, result, notifiedTasks);
+					break;
+				}
+				if (!ctx?.hasUI) break;
+			}
+		} finally {
+			if (key) watchingTasks.delete(key);
 		}
 	})();
 }
@@ -394,7 +457,6 @@ function approvalPromptFor(card: ResultCard): { title: string; message: string }
 		`Summary: ${approval.summary ?? ""}`,
 	];
 	if (approval.impact) lines.push(`Impact: ${approval.impact}`);
-	if (approval.expiresAt) lines.push(`Expires: ${approval.expiresAt}`);
 	lines.push("Confirm to execute this single approved action, or reject to keep it awaiting approval.");
 	return { title, message: lines.join("\n") };
 }
@@ -425,18 +487,76 @@ async function resolvePendingApproval(
 	} catch {
 		decision = false;
 	}
+	const approvalCwd = cardScopeCwd(card, cwd);
+	const uiGrant = randomBytes(24).toString("hex");
+	await callSupervisor(agentDir, "register-ui-grant", {
+		cwd: approvalCwd,
+		sourceSession,
+		clientPid: process.pid,
+		uiGrant,
+	});
 	const next = (await callSupervisor(agentDir, decision ? "approve" : "reject", {
-		cwd: cardScopeCwd(card, cwd),
+		cwd: approvalCwd,
 		taskId: card.taskId,
 		runId: card.runId,
 		requestId: approval.requestId,
 		sourceSession,
+		uiGrant,
 	})) as ResultCard;
 	return { card: next, approved: decision, prompted: true };
 }
 
+async function ensureProjectConfigConfirmation(
+	agentDir: string,
+	cwd: string,
+	ctx: any,
+	sourceSession: string,
+): Promise<void> {
+	try {
+		const status = (await callSupervisor(agentDir, "project-config-status", {
+			cwd,
+			sourceSession,
+		})) as {
+			pending?: Array<{ path: string; digest: string; kind?: string }>;
+			invalid?: Array<{ path: string; digest: string; kind?: string; error?: string }>;
+		};
+		const invalid = Array.isArray(status?.invalid) ? status.invalid : [];
+		if (invalid.length > 0) {
+			await callSupervisor(agentDir, "project-config-decision", {
+				cwd,
+				sourceSession,
+				trusted: false,
+				files: invalid.map((entry) => ({ path: entry.path, digest: entry.digest })),
+			});
+		}
+		const pending = Array.isArray(status?.pending) ? status.pending : [];
+		if (pending.length === 0) return;
+		if (!ctx?.hasUI || typeof ctx?.ui?.confirm !== "function") return;
+		const message = [
+			"Project configuration requires explicit confirmation before it can expand child Role Profile or Capability Bundle capabilities:",
+			...pending.map((entry) => `- ${entry.kind ?? "config"}: ${entry.path} (sha256:${entry.digest})`),
+			"Confirm to trust this exact content; any later content change requires re-confirmation.",
+		].join("\n");
+		let trusted = false;
+		try {
+			trusted = (await ctx.ui.confirm("Trust project configuration?", message)) === true;
+		} catch {
+			trusted = false;
+		}
+		await callSupervisor(agentDir, "project-config-decision", {
+			cwd,
+			sourceSession,
+			trusted,
+			files: pending.map((entry) => ({ path: entry.path, digest: entry.digest })),
+		});
+	} catch {
+		/* project confirmation is best effort; unconfirmed project config stays ignored */
+	}
+}
+
 export default function (pi: ExtensionAPI) {
 	const notifiedTasks = new Set<string>();
+	const watchingTasks = new Set<string>();
 
 	// Tool execute results cannot set runtime error state directly, so patch it through the result hook.
 	pi.on("tool_result", (event) => {
@@ -477,7 +597,7 @@ export default function (pi: ExtensionAPI) {
 			const task = params.task ?? "";
 			const sourceSession = getParentSessionId(ctx);
 			const cwd = getSessionCwd(ctx);
-			const timeoutMs = params.timeoutMs ?? params.timeout;
+			const timeoutMs = params.timeoutMs;
 
 			try {
 				const parentModel =
@@ -491,6 +611,9 @@ export default function (pi: ExtensionAPI) {
 							? params.model
 							: undefined;
 				const agentDir = getAgentDir();
+				if (["providers", "run", "start", "review"].includes(action)) {
+					await ensureProjectConfigConfirmation(agentDir, cwd, ctx, sourceSession);
+				}
 
 				if (action === "list") {
 					const result = (await callSupervisor(agentDir, "list", {
@@ -531,10 +654,7 @@ export default function (pi: ExtensionAPI) {
 				if (params.taskId) payload.taskId = params.taskId;
 				if (params.runId) payload.runId = params.runId;
 				if (params.commit) payload.commit = params.commit;
-				if (params.candidateCommit) payload.candidateCommit = params.candidateCommit;
 				if (params.reviewScope) payload.reviewScope = params.reviewScope;
-				if (params.targetTaskId) payload.targetTaskId = params.targetTaskId;
-				if (params.targetRunId) payload.targetRunId = params.targetRunId;
 				if (timeoutMs !== undefined) payload.timeoutMs = timeoutMs;
 				if (params.target) payload.target = params.target;
 				if (params.resultContract) payload.resultContract = params.resultContract;
@@ -543,14 +663,14 @@ export default function (pi: ExtensionAPI) {
 				if (params.bundle) payload.bundle = params.bundle;
 				if (params.capability) payload.capability = params.capability;
 				if (params.capabilities) payload.capabilities = params.capabilities;
-				const rawDepth = (params as any).depth ?? (params as any).delegationDepth;
+				const rawDepth = params.depth;
 				if (rawDepth !== undefined && rawDepth !== null) payload.delegationDepth = rawDepth;
-				if ((params as any).parentTaskId) payload.parentTaskId = (params as any).parentTaskId;
-				if ((params as any).parentRunId) payload.parentRunId = (params as any).parentRunId;
+				if (params.parentTaskId) payload.parentTaskId = params.parentTaskId;
+				if (params.parentRunId) payload.parentRunId = params.parentRunId;
 				if (
 					rawDepth === undefined &&
-					!(params as any).parentTaskId &&
-					!(params as any).parentRunId &&
+					!params.parentTaskId &&
+					!params.parentRunId &&
 					process.env.PI_SUBAGENT_DELEGATION_DEPTH !== undefined
 				) {
 					const parentDepth = Number(process.env.PI_SUBAGENT_DELEGATION_DEPTH);
@@ -561,26 +681,9 @@ export default function (pi: ExtensionAPI) {
 				if (params.dependsOn) payload.dependsOn = params.dependsOn;
 				if (params.references) payload.references = params.references;
 				if (params.pin !== undefined) payload.pin = params.pin;
-				if (params.pinned !== undefined) payload.pinned = params.pinned;
 				if (params.summaryOnly !== undefined) payload.summaryOnly = params.summaryOnly;
-				if (params.retentionMode !== undefined) payload.retentionMode = params.retentionMode;
 				if (params.retentionDays !== undefined) payload.retentionDays = params.retentionDays;
 				if (params.retentionMs !== undefined) payload.retentionMs = params.retentionMs;
-				const extras = params as Record<string, unknown>;
-				for (const key of [
-					"refs",
-					"artifactRefs",
-					"commitRefs",
-					"targetPath",
-					"destination",
-					"outputPath",
-					"summary-only",
-					"summary",
-					"summaryMode",
-					"retention",
-				]) {
-					if (extras[key] !== undefined) payload[key] = extras[key];
-				}
 
 				let card = (await callSupervisor(agentDir, action, payload)) as ResultCard;
 				if (
@@ -610,7 +713,7 @@ export default function (pi: ExtensionAPI) {
 					}
 				}
 				if (action === "start" && !isTerminal(card.status) && ctx?.hasUI && typeof ctx?.ui?.notify === "function") {
-					watchBackgroundTask(agentDir, card, ctx, notifiedTasks);
+					watchBackgroundTask(agentDir, card, ctx, notifiedTasks, watchingTasks);
 				}
 				if (action !== "run" && !isListResult(card)) {
 					notifyCompletionOnce(ctx, card, notifiedTasks);
@@ -690,14 +793,7 @@ export default function (pi: ExtensionAPI) {
 				const text = result.content[0];
 				return new Text(text?.type === "text" ? text.text : "(no output)", 0, 0);
 			}
-			const statusColor =
-				card.status === "completed" || card.status === "complete-with-limitations"
-					? "success"
-					: card.status === "blocked" || card.status === "awaiting-approval" || card.status === "suspended"
-						? "warning"
-						: card.status === "running" || card.status === "queued"
-							? "accent"
-							: "error";
+			const statusColor = statusColorToken(card.status);
 			let text =
 				theme.fg(statusColor, card.status) +
 				" " +
@@ -803,12 +899,7 @@ export default function (pi: ExtensionAPI) {
 				const text = result.content[0];
 				return new Text(text?.type === "text" ? text.text : "(no output)", 0, 0);
 			}
-			const statusColor =
-				card.status === "completed" || card.status === "complete-with-limitations"
-					? "success"
-					: card.status === "awaiting-approval" || card.status === "blocked"
-						? "warning"
-						: "error";
+			const statusColor = statusColorToken(card.status);
 			let text =
 				theme.fg(statusColor, card.status) +
 				theme.fg("muted", ` ${card.taskId ?? ""} / ${card.runId ?? ""}`);

@@ -105,4 +105,13 @@ cp -r "$root/tests" "$tmp/tests"
 
 echo "pi 包目录: $pkg"
 # 测试文件各自启动真实 Supervisor/Pi RPC；串行执行避免多个 fixture 争抢导致时间敏感用例抖动。
-node --test --test-concurrency=1 "$tmp/tests/"
+# Optional arguments run specific copied test files, e.g. bash tests/run.sh tests/extension.test.ts
+if [ "$#" -gt 0 ]; then
+	args=()
+	for arg in "$@"; do
+		args+=("$tmp/${arg#./}")
+	done
+	node --test --test-concurrency=1 "${args[@]}"
+else
+	node --test --test-concurrency=1 "$tmp/tests/"
+fi

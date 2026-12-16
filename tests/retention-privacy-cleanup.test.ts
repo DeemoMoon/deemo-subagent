@@ -600,6 +600,8 @@ describe("Ticket 12：保留期、隐私、清理与摘要模式", () => {
 			ageTaskRecord(agentDir, pinned.taskId, 20);
 			ageTaskRecord(agentDir, young.taskId, 13);
 
+			// Retention sweeps are event-driven on mutating actions, not reads.
+			await callTool(extension, "subagent", { action: "start", role: "scout", task: "" }, ctx);
 			const cleaned = await callTool(extension, "subagent", { action: "status", taskId: normal.taskId }, ctx);
 			assert.equal(cleaned.status, "completed");
 			assert.match(cleaned.result.output, /RETENTION_NORMAL-complete/);
@@ -640,6 +642,7 @@ describe("Ticket 12：保留期、隐私、清理与摘要模式", () => {
 			writeConfig(agentDir, { retention: { days: 2 } });
 			const providers = await callTool(extension, "subagent", { action: "providers" }, ctx);
 			assert.equal(providers.config?.retention?.retentionDays ?? providers.config?.retention?.days, 2);
+			await callTool(extension, "subagent", { action: "start", role: "scout", task: "" }, ctx);
 			const youngCleaned = await callTool(extension, "subagent", { action: "status", taskId: young.taskId }, ctx);
 			assert.equal(youngCleaned.cleanup?.trigger, "automatic-retention");
 			assert.equal(existsSync(youngRunDir), false);
@@ -818,6 +821,7 @@ describe("Ticket 12：保留期、隐私、清理与摘要模式", () => {
 			assert.equal(promoted2.promotion?.status, "completed");
 			assert.equal(readFileSync(target2, "utf-8"), "retention delivered content v1\n");
 			ageTaskRecord(agentDir, run2.taskId, 15);
+			await callTool(loadExtension(), "subagent", { action: "start", role: "scout", task: "" }, sessionContext("session-office-retention-auto-sweep", projectDir));
 			const autoCleaned = await callTool(
 				loadExtension(),
 				"subagent",
@@ -878,6 +882,7 @@ describe("Ticket 12：保留期、隐私、清理与摘要模式", () => {
 			const implementerDir = findTaskDir(agentDir, implementer.taskId)!;
 			const reviewDir = findTaskDir(agentDir, review.taskId)!;
 			ageTaskRecord(agentDir, implementer.taskId, 15);
+			await callTool(loadExtension(), "subagent", { action: "start", role: "scout", task: "" }, sessionContext("session-git-retention-auto-sweep", repo.dir));
 			const autoCleaned = await callTool(
 				loadExtension(),
 				"subagent",

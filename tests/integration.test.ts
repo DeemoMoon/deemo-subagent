@@ -11,35 +11,28 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import subagent from "../extensions/subagent/index.ts";
+import {
+	callTool as callHarnessTool,
+	completionChunk,
+	createTempTracker,
+	loadExtension,
+	sessionContext,
+	sse,
+	stopSupervisorForCleanup,
+	writeFile,
+	writeModelsConfig,
+} from "./support/harness.ts";
 
-interface RegisteredTool {
-	name: string;
-	description: string;
-	parameters?: { properties?: Record<string, unknown> };
-	execute: (...args: unknown[]) => Promise<any>;
-	renderCall: (args: Record<string, unknown>, theme: any, context: unknown) => any;
-	renderResult: (result: unknown, options: { expanded: boolean }, theme: any, context: unknown) => any;
-}
-
-const tempDirs: string[] = [];
+const tempTracker = createTempTracker();
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
 const originalCancelGrace = process.env.PI_SUBAGENT_CANCEL_GRACE_MS;
 
 function tempDir(prefix: string): string {
-	const dir = mkdtempSync(join(tmpdir(), prefix));
-	tempDirs.push(dir);
-	return dir;
-}
-
-function writeFile(filePath: string, content: string): void {
-	mkdirSync(join(filePath, ".."), { recursive: true });
-	writeFileSync(filePath, content);
+	return tempTracker.dir(prefix);
 }
 
 function git(cwd: string, args: string[]): string {
@@ -50,25 +43,6 @@ function git(cwd: string, args: string[]): string {
 		}
 	}
 	return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf-8", env }).trim();
-}
-
-function sse(record: unknown): string {
-	return `data: ${JSON.stringify(record)}\n\n`;
-}
-
-function completionChunk(
-	delta: Record<string, unknown>,
-	finishReason: string | null,
-	usage?: Record<string, number>,
-): string {
-	return sse({
-		id: "chatcmpl-integration",
-		object: "chat.completion.chunk",
-		created: 1700000000,
-		model: "tracer-model",
-		choices: [{ index: 0, delta, finish_reason: finishReason }],
-		...(usage ? { usage } : {}),
-	});
 }
 
 interface ModelFixture {
@@ -223,24 +197,8 @@ async function startModelFixture(): Promise<ModelFixture> {
 	};
 }
 
-function loadTools(): Map<string, RegisteredTool> {
-	const tools = new Map<string, RegisteredTool>();
-	const pi = {
-		registerTool: (tool: RegisteredTool) => tools.set(tool.name, tool),
-		registerCommand: () => undefined,
-		on: () => undefined,
-		sendMessage: () => undefined,
-		appendEntry: () => undefined,
-	};
-	subagent(pi as never);
-	return tools;
-}
-
 async function callTool(toolName: string, params: Record<string, unknown>, ctx: any): Promise<any> {
-	const tool = loadTools().get(toolName);
-	assert.ok(tool, `${toolName} 工具必须已注册`);
-	const raw = await tool.execute(`call-${Math.random().toString(36).slice(2)}`, params, undefined, undefined, ctx);
-	return JSON.parse(raw.content[0].text);
+	return callHarnessTool(loadExtension(), toolName, params, ctx);
 }
 
 function ctxFor(cwd: string, sessionId = "session-08", options: {
@@ -248,68 +206,7 @@ function ctxFor(cwd: string, sessionId = "session-08", options: {
 	confirm?: (title: string, message: string) => boolean;
 	onConfirm?: (title: string, message: string) => void;
 } = {}): any {
-	const ui: Record<string, unknown> = { notify: () => undefined };
-	if (options.confirm) {
-		ui.confirm = async (title: string, message: string) => {
-			options.onConfirm?.(title, message);
-			return options.confirm!(title, message);
-		};
-	}
-	return {
-		cwd,
-		model: { provider: "testfixture", id: "tracer-model" },
-		thinkingLevel: "off",
-		hasUI: options.hasUI ?? false,
-		ui,
-		sessionManager: {
-			getSessionId: () => sessionId,
-			getSessionFile: () => join(cwd, ".pi", "sessions", `${sessionId}.jsonl`),
-			getCwd: () => cwd,
-		},
-	};
-}
-
-function writeModelsConfig(agentDir: string, baseUrl: string): void {
-	writeFile(
-		join(agentDir, "models.json"),
-		JSON.stringify(
-			{
-				providers: {
-					testfixture: {
-						name: "Deterministic Local Fixture",
-						api: "openai-completions",
-						baseUrl,
-						apiKey: "fixture-key",
-						models: [
-							{
-								id: "tracer-model",
-								name: "Tracer Model",
-								reasoning: false,
-								input: ["text"],
-								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-								contextWindow: 100000,
-								maxTokens: 4096,
-							},
-						],
-					},
-				},
-			},
-			null,
-			2,
-		),
-	);
-}
-
-function stopSupervisorForCleanup(agentDir: string): void {
-	const pidFile = join(agentDir, "subagent-supervisor", "supervisor.pid");
-	if (!existsSync(pidFile)) return;
-	const pid = Number(readFileSync(pidFile, "utf-8").trim());
-	if (!Number.isInteger(pid) || pid <= 0) return;
-	try {
-		process.kill(pid, "SIGTERM");
-	} catch {
-		/* already gone */
-	}
+	return sessionContext(sessionId, cwd, options);
 }
 
 function initGitRepo(dir: string): { baseCommit: string; baseBranch: string } {
@@ -378,7 +275,7 @@ describe("Ticket 08：Approval-gated Integration", () => {
 		else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
 		if (originalCancelGrace === undefined) delete process.env.PI_SUBAGENT_CANCEL_GRACE_MS;
 		else process.env.PI_SUBAGENT_CANCEL_GRACE_MS = originalCancelGrace;
-		for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+		tempTracker.cleanup();
 	});
 
 	test(

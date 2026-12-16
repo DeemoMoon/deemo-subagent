@@ -212,8 +212,8 @@ Status: implemented (v1; verified by ticket 13)
 ### 3. Delegated Task and Role Profile
 
 - 一个 **Delegated Task** 由 Role Profile、Authority Policy、Workspace Strategy、Result Contract、Approval Policy、Capability Requirement、任务输入和预算共同描述。
-- Role Profile 继续来自 Pi 的 Agent Markdown 发现机制；扩展校验角色专长、最大 Authority Policy、允许的 Capability Bundle/Workspace Strategy/Result Contract、允许的子角色、默认模型与预算。
-- v1 的 Role Profile 与配置只从内置定义和 Pi agent directory 读取；项目工作区文件不参与配置发现，因此不能静默扩大权限。若未来增加项目级 Role Profile / Bundle，首次使用必须经过显式确认并记录审计。
+- Role Profile 继续来自 Pi 的 Agent Markdown 发现机制；扩展校验角色专长、最大 Authority Policy/Side Effect、允许的 Capability Bundle/Workspace Strategy/Result Contract、允许的子角色、默认模型与预算。创建 Run 前强制 `allowedSubagents`、子角色对父角色的收窄约束、Side Effect 上限、Workspace Strategy 与 Result Contract 白名单；无效或过宽请求直接 blocked，不启动 Executor。
+- Role Profile 与配置来自内置定义、Pi agent directory 的用户级配置，以及项目级 `.pi` 配置；项目级 Role Profile / Bundle 只有在活跃 Pi UI 中显式确认其确切内容摘要后才生效并写入审计，内容变化需重新确认；未确认、无效或未跟踪的项目配置不能静默扩大权限。相对资源路径只锚定可信配置目录，绝不回退到项目 cwd。
 - Task 可指定具体需求与约束；缺省属性从 Role Profile 继承；Task 只能收窄 Role Profile 与父任务策略，不能扩大。
 - 子角色默认不可使用 `subagent` 工具，默认最大委派深度 1；Role Profile 显式允许时最多 2，并由 Supervisor 强制校验。
 - 子任务默认继承父模型与 thinking level；Role Profile 可声明允许模型集合和默认模型；Task 只能在集合及父级预算内收窄选择；Supervisor 记录实际模型，模型不可用时在启动前 blocked，不做静默未知回退。
@@ -222,7 +222,7 @@ Status: implemented (v1; verified by ticket 13)
 ### 4. Capability Bundles and Provider Registry
 
 - **Capability Bundle** 是显式、具名、可审查的 Input Resource、Pi tools 和 Provider 集合；Executor 不继承 ambient Pi extensions、skills、MCP 或全局 PATH 程序。
-- Bundle 来源仅限扩展内置与 Pi agent directory 中的显式用户级配置；项目工作区配置不自动贡献 Bundle/Provider（未来若支持项目级配置，须经首次确认并审计）；只有被已启用 Bundle 引用的资源才能贡献 Provider。
+- Bundle 来源为扩展内置、Pi agent directory 中的显式用户级配置，以及经活跃 Pi UI 显式确认内容摘要并记录审计的项目级配置；未确认、内容变化或无效的项目配置不贡献 Bundle/Provider。相对资源路径只相对于可信配置目录解析，不回退项目 cwd；只有被已启用 Bundle 引用的资源才能贡献 Provider。
 - 内置逻辑 Bundle：`code-read`、`code-change`、`research`、`local-artifacts`。前两者服务代码角色，后两者服务办公角色；v1 不提供自动发送、上传或提交类内置 Bundle。
 - **Provider Descriptor** 声明 Capability Requirement、格式/质量约束、验证方式、Side Effect、网络、凭证和成本要求；**Capability Probe** 在任务启动前确认当前可用性；**Provider Registry** 由 Supervisor 持有。
 - Task 声明 Capability Requirement，不写死工具名。父 agent 在合格候选中选择 Provider；缺失候选时 `start` 返回 blocked；多候选未指定时返回候选清单并等待选择；恰好一个候选时 Supervisor 可自动选择并记录；Run 创建后 Provider 固定。
@@ -245,7 +245,7 @@ Status: implemented (v1; verified by ticket 13)
 - Side Effect 分为四个等级：read、isolated-write、controlled-delivery、external-action。read 不审批；isolated-write 只写 Run Workspace；controlled-delivery 和 external-action 需要 Approval Token。
 - Approval Token 永不以文本形式返回给模型。只有用户在活跃 Pi UI 中确认 `subagent_apply` 或其他受控动作时，Supervisor 才内部生成绑定 Task Run、动作、目标、内容/参数摘要和过期时间的 Token，并立即消费。
 - 无 UI、用户拒绝或无法确认时，动作保持 awaiting-approval；不得默认通过，也不得复用旧 Token。
-- 审批请求跨父会话持久存在，直到用户确认/拒绝或任务取消；等待不因 await 超时消失，不自动批准或拒绝。
+- 审批请求跨父会话持久存在，直到用户确认/拒绝或任务取消，不设置请求过期时间；等待不因 await 超时或旧 TTL 消失，不自动批准或拒绝。Approval Token 在用户确认时才在 Supervisor 内部生成，绑定 Task Run、generation、动作、目标、参数摘要与短暂内部有效期，并在副作用执行边界校验后原子消费一次，永不返回模型或持久化原文。只有经过活跃父 Pi UI 会话注册/授权且非 Executor 后代或无关进程的调用者可以 approve/reject。
 - 父 Pi 会话离线不改变等待审批状态；下一次交互会话可以查看并处理。
 - v1 不内置外部发送、上传、提交、远程记录创建类 Role Profile 或 Bundle；仅保留通用 External Action 门和 Provider 扩展点。
 
@@ -267,18 +267,18 @@ Status: implemented (v1; verified by ticket 13)
 
 ### 9. Tool API and results
 
-- `subagent` 工具操作：`providers`、`run`、`start`、`status`、`await`、`list`、`cancel`、`pause`、`resume`。
+- `subagent` 工具操作：`providers`、`run`、`review`、`start`、`status`、`await`、`list`、`pause`、`resume`、`cancel`、`pin`、`unpin`、`summary-only`；公开 schema 只暴露文档化的主参数，不保留旧 action/参数别名。`status`/`list`/`await` 是只读操作：只追加轻量 read audit，不改写 task.json 或删除状态；retention sweep 在启动、任务终态与变更动作上事件驱动运行，并有低频率后台检查。
 - `subagent_apply` 工具操作：`promote`、`integrate`、`cleanup`；不暴露给普通 child Role Profile。
 - `run` 是创建并等待的便捷动作；`start` 返回稳定 Task/Run ID；`await` 超时不取消任务；所有结果均可跨父会话读取。
 - 下游任务通过 dependsOn 引用上游任务，接收 Result Card、结果引用、产物/commit 句柄与验证证据，不接收完整 stdout 或隐含上下文；上游未成功时下游不启动。
-- Result Card 包含 Task/Run/状态、角色与 Provider、工作区引用、产物/commit 句柄、Result Validator 证据、限制、下一步动作和创建/更新时间。
+- Result Card 包含 Task/Run/状态、角色与 Provider、`providerView`（含独立 descriptor、probe 与可用性）、工作区引用（`sessionFile` 仅在此处）、仅包含显式 artifact/commit 句柄的 `result.references`、产物/commit 句柄、Result Validator 证据、限制、下一步动作和创建/更新时间；`sessionFile` 不进入依赖引用。Per-task `retentionDays`/`retentionMs` 显式覆盖优先于配置默认值，并受上限约束。
 - 所有错误必须区分 blocked 原因（缺 Provider、候选不唯一、权限、Base State 漂移、验证失败等）、失败、取消和失联。
 
 ### 10. Verification and configuration
 
 - v1 验收标准包括真实 Pi RPC 集成测试：显式工具/资源限制、pause/resume、worktree/review/integration、staged artifact/promotion、审批无 UI/token、Supervisor 重启/orphaned、Provider probe 选择。
 - 测试使用确定性本地测试模型/Provider 替身，不依赖外部网络或 live 模型；live 调用仅作为显式启用的冒烟测试。
-- 用户/项目配置可以调整并发、深度、预算、默认模型和保留期，但不能改变产品语义。
+- 用户/项目配置可以调整并发、深度、预算、默认模型和保留期，但不能改变产品语义；优先级为环境变量覆盖 > agentDir 配置 > 默认值。配置只使用文档化主文件名与主键，不读取推测性别名。
 - 内置角色的提示内容和默认 Bundle 随扩展版本发布；自定义 Role Profile 只能在其声明的最大能力内收窄。
 - 每次 Pi 版本升级都必须更新扩展和真实 Pi RPC 集成测试，确保控制协议、工具策略、session、审批 UI 和资源加载行为仍然成立。
 
@@ -300,15 +300,15 @@ Status: implemented (v1; verified by ticket 13)
 ### 测试场景
 
 - 工具注册与 schema：两个公开工具的 action/参数被 Pi 接受；旧参数协议不被当作新契约；工具结果不改变其他工具。
-- Capability Bundle：未声明 Bundle 的 Pi extension、skill、MCP、PATH 程序不出现在 Registry 或 child allowlist；显式测试 Bundle 的资源可见；项目工作区文件不会静默进入 Registry 或 child allowlist。
+- Capability Bundle：未声明 Bundle 的 Pi extension、skill、MCP、PATH 程序不出现在 Registry 或 child allowlist；显式测试 Bundle 的资源可见；项目工作区文件/相对路径不会静默进入 Registry 或 child allowlist；项目级配置需显式确认/拒绝/审计记录，无效或未确认配置不生效；Probe 记录已检查资源证据。
 - Provider：缺候选 blocked、单候选自动记录、多候选要求选择、Probe 失败不启动、Run 前后 Provider 固定、Provider 工具只在被选中时注入。
 - Task lifecycle：run/start/status/await/list/cancel/pause/resume 状态转换；await 超时不取消；cancel 终止进程组且不可 resume；失败和取消不自动重试。
-- Session/恢复：pause 关闭 RPC 后 session 可用；resume 使用同一 session 和 Run Workspace；Supervisor 重启能验证存活；无法验证时标为 orphaned；不自动重跑。
-- 代码工作区：并行任务拥有不同 worktree/branch；Base State 变化阻断 Integration；reviewer 不能是 implementer 的同一 Run；Reviewed Commit 的审查绑定稳定；冲突/脏工作树 blocked。
+- Session/恢复：pause 关闭 RPC 后 session 可用，pause 无法确认时保持健康 running 而不改写为 failed；resume 使用同一 session 和 Run Workspace；Supervisor 重启能验证存活；无法验证时标为 orphaned；不自动重跑；awaiting-approval 保持 Supervisor 存活，仅剩 queued/suspended 时允许 idle 退出。
+- 代码工作区：并行任务拥有不同 worktree/branch；Base State 变化阻断 Integration；reviewer 不能是 implementer 的同一 Run；Reviewed Commit 的审查绑定稳定，缺失/畸形/歧义审查结论 fail-closed，不形成 Reviewed Commit；多个批准审查导致 Integration 歧义 blocked；冲突/脏工作树 blocked。
 - 文件工作区：author/analyst 只写 staged artifact；Promotion 前摘要检查；目标漂移阻断或重新审批；Result Validator 验证产物和限制；complete-with-limitations 仅在允许限制下出现。
-- 审批：无 UI 保持 awaiting-approval；用户确认后内部 Token 只消费一次；模型看不到 Token；拒绝后不执行；恢复/重试不能复用旧 Token；外部动作 Mock Provider 不能绕过门。
+- 审批：无 UI 保持 awaiting-approval 且跨旧 TTL 仍可确认；用户确认后内部 Token 只消费一次并绑定 Task/Run/generation/动作/目标/参数摘要；模型看不到 Token；拒绝后不执行；恢复/重试不能复用旧 Token；外部动作 Mock Provider 不能绕过门；Executor 后代、Provider 或其他进程不能自批；父 UI 可确认。
 - 调度与 Scope：同 workspace FIFO、多 workspace 轮转、并发上限、暂停/等待释放名额、跨 Task Scope 不可见不可控制、同 Scope 多会话动作审计。
-- 持久化与隐私：日志权限限制、14 天策略可由配置验证、pin/cleanup/summary-only 行为、清理不删除已交付目标。
+- 持久化与隐私：日志权限限制、14 天策略与每任务 retention 覆盖可验证、status/list 只读不改写 task.json、pin/cleanup/summary-only 行为、清理不删除已交付目标、长后台任务完成通知循环等待且不注入上下文。
 - Pi 版本：测试固定当前支持 Pi 版本并运行真实 RPC 集成；不建立旧版本兼容测试矩阵，升级 Pi 时更新测试与实现。
 
 ### 现有测试的延续
@@ -341,6 +341,6 @@ Status: implemented (v1; verified by ticket 13)
 ## v1 实现与验收状态
 
 - 当前实现固定适配 `.pi-version` 中的 Pi 1.10.0；`scripts/check-pi-version.sh` 与 `.github/workflows/check.yml` 检查固定版本、shell 语法与当前 Pi 的真实 RPC 测试路径，Pi 升级时同步更新扩展、集成测试、文档和 `.pi-version`。
-- 公开工具契约为 `subagent`（`providers`、`run`、`review`、`start`、`status`、`await`、`list`、`pause`、`resume`、`cancel`、`pin`、`unpin`、`summary-only`）与 `subagent_apply`（`promote`、`integrate`、`cleanup`）；旧 `single`/`parallel`/`chain` 协议已移除。
-- 配置只从内置定义与 Pi agent directory 读取（Role Profile 的 `agents/*.md`、`subagent/config.json`、`subagent/bundles.json` 等）；项目工作区不参与配置发现，也不会静默扩大子 agent 权限。
+- 公开工具契约为 `subagent`（`providers`、`run`、`review`、`start`、`status`、`await`、`list`、`pause`、`resume`、`cancel`、`pin`、`unpin`、`summary-only`）与 `subagent_apply`（`promote`、`integrate`、`cleanup`）；旧 `single`/`parallel`/`chain` 协议与未文档化 action/参数别名已移除。
+- 配置来自内置定义、Pi agent directory（Role Profile 的 `agents/*.md`、`subagent/config.json`、`subagent/bundles.json`、`models.json`）以及经显式确认内容摘要并写入审计的项目级 `.pi` 配置；未确认、内容变化或无效的项目配置不会静默扩大子 agent 权限，相对资源路径不锚定项目 cwd。
 - `tests/v1-acceptance.test.ts` 通过公开工具 seam 使用确定性本地测试模型/Provider 组合代码与办公完整旅程，验证真实 Supervisor、真实 Pi RPC、持久 session、worktree/review/integration、staged artifact/promotion、审批、依赖、调度、恢复与保留行为；各 ticket 的场景测试继续保留。

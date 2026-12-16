@@ -450,7 +450,7 @@ describe("Ticket 05：Approval Policy、Approval Token 与受控副作用", () =
 			assert.ok(pending.approval?.target);
 			assert.ok(pending.approval?.summary);
 			assert.ok(pending.approval?.impact);
-			assert.ok(Date.parse(pending.approval?.expiresAt) > Date.now());
+			assert.equal(pending.approval?.expiresAt, undefined, "Approval request itself must not expire before user confirmation");
 			assertNoApprovalToken(pending, "无 UI Result Card");
 			assert.equal(existsSync(runDir), true, "无 UI 时 cleanup 不得执行");
 			assert.equal(existsSync(sessionFile), true);
