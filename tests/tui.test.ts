@@ -76,12 +76,15 @@ function sessionEntries(agentDir: string) {
 		.flatMap((entry) => readFileSync(join(dir, entry), "utf8").trim().split("\n").map((line) => JSON.parse(line)));
 }
 
-test("真实 TUI 提示首次设置、用键盘补齐旧配置并保留角色与限制", tuiTest, async (t) => {
+test("真实 TUI 提示首次设置、用键盘补齐配置并保留角色、并发和时限", tuiTest, async (t) => {
 	const pi = await terminal(t, (_body, { writeText }) => writeText("unexpected request"));
 	await pi.waitFor(setupHint);
 	assert.equal(existsSync(pi.config), false);
 	await pi.step(`/subagent Read the project${enter}`, setupHint);
-	const legacy = { roles: { reviewer: { thinkingLevel: "high" } }, limits: { maxTasks: 4, maxConcurrency: 2 } };
+	const legacy = {
+		roles: { reviewer: { thinkingLevel: "high" } }, limits: { maxTasks: 4, maxConcurrency: 2 },
+		timeouts: { maxRunMs: 600_000 },
+	};
 	writeFile(pi.config, JSON.stringify(legacy));
 	await pi.step(`/subagent-set${enter}`, "Shared defaults · not set");
 	await pi.step(enter, "Shared defaults · Model");
@@ -173,4 +176,34 @@ test("真实 TUI 手动独立派发、记录结果与 usage，并用 Esc 取消�
 	assert.equal(manual.length, 2);
 	assert.match(manual[0].content, /manual child report/);
 	assert.equal(manual[1].details.status, "cancelled");
+});
+
+test("真实 TUI 手动任务超时后保留部分正文，父会话只记一次 usage", tuiTest, async (t) => {
+	let requests = 0;
+	const pi = await terminal(t, (_body, { callTool, writeDelta, writeText }) => {
+		switch (++requests) {
+			case 1: callTool("ls", { path: "." }); break;
+			case 2: writeDelta("Manual partial report."); break;
+			default: writeText("Parent received the report.");
+		}
+	});
+	await pi.waitFor(setupHint);
+	writeFile(pi.config, JSON.stringify({
+		defaults: { model: "testfixture/tracer-model", thinkingLevel: "off" },
+		timeouts: { idleMs: 1_250, maxRunMs: 6_000 },
+	}));
+	await pi.step(`/subagent Inspect the fixture${enter}`, "Subagent · Role");
+	await pi.step(enter, "Run task");
+	await pi.step(enter, "Manual partial report.");
+	assert.equal(pi.model.requests.length, 2, "a timeout result must not trigger a parent turn");
+	await pi.step(`Summarize the previous report${enter}`, "Parent received the report.");
+	assert.match(JSON.stringify(pi.model.requests[2].messages), /Partial output:.*Manual partial report\./);
+	await pi.quit();
+	const entries = sessionEntries(pi.agentDir);
+	const usage = entries.filter((entry) => entry.type === "usage" && entry.kind === "subagent");
+	assert.deepEqual(usage.map((entry) => entry.usage.totalTokens), [30]);
+	const report = entries.find((entry) => entry.customType === "subagent-result");
+	assert.equal(report?.details.status, "timed-out");
+	assert.deepEqual(report?.details.timeout, { kind: "idle", phase: "child" });
+	assert.equal(report?.details.partial, true);
 });

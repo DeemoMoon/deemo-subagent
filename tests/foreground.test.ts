@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { delimiter, join } from "node:path";
 import { createInterface } from "node:readline";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -158,9 +158,10 @@ test("认证等待也受取消与任务超时约束", { timeout: 8_000 }, async 
 	timeoutContext.modelRegistry.getApiKeyAndHeaders = () => new Promise(() => {});
 	const timed = await tool.execute("auth-timeout", { task: "Wait for auth" }, undefined, undefined, timeoutContext);
 	assert.equal(timed.details.status, "timed-out");
+	assert.deepEqual(timed.details.timeout, { kind: "deadline", phase: "preparing" });
 });
 
-test("超时返回 timed-out 并关闭模型连接", { timeout: 10_000 }, async (t) => {
+test("总上限环境变量覆盖配置；即使持续流式输出也会收尾", { timeout: 10_000 }, async (t) => {
 	const envName = "PI_SUBAGENT_RUN_TIMEOUT_MS";
 	const previousTimeout = process.env[envName];
 	process.env[envName] = "1500";
@@ -169,16 +170,199 @@ test("超时返回 timed-out 并关闭模型连接", { timeout: 10_000 }, async 
 		else process.env[envName] = previousTimeout;
 	});
 	const closed = deferred();
-	const { context, model } = await fixture(t, (_body, { res }) => {
-		res.setHeader("Content-Type", "text/event-stream");
-		res.flushHeaders();
-		res.once("close", closed.resolve);
+	const { agentDir, context, model } = await fixture(t, (_body, { res, writeDelta }) => {
+		writeDelta("Starting ");
+		const interval = setInterval(() => writeDelta("more "), 100);
+		res.once("close", () => { clearInterval(interval); closed.resolve(); });
 	});
+	writeConfig(agentDir, { timeouts: { idleMs: 950, maxRunMs: 12_000 } });
 	const result = await loadExtension().tools.get("subagent")!
 		.execute("timeout", { task: "Wait for the model" }, undefined, undefined, context());
 	assert.equal(result.details.status, "timed-out", result.details.reason);
+	assert.deepEqual(result.details.timeout, { kind: "deadline", phase: "child" });
 	assert.equal(model.requests.length, 1);
 	await bounded(closed.promise);
+});
+
+test("真实流式输出刷新无进展时限；完成的正文不重复增量", { timeout: 10_000 }, async (t) => {
+	const { agentDir, context } = await fixture(t, (_body, { res, writeDelta, writeText }) => {
+		writeDelta("First\u2028part ");
+		const step = setTimeout(() => writeDelta("middle "), 550);
+		const end = setTimeout(() => writeText("final"), 1_100);
+		res.once("close", () => { clearTimeout(step); clearTimeout(end); });
+	});
+	writeConfig(agentDir, { timeouts: { idleMs: 950, maxRunMs: 4_000 } });
+	const result = await loadExtension().tools.get("subagent")!
+		.execute("productive", { task: "Respond gradually" }, undefined, undefined, context());
+	assert.equal(result.details.status, "completed", result.details.reason);
+	assert.equal(result.details.output, "First\u2028part middle final");
+	assert.ok(result.details.timing.elapsedMs > 950);
+	assert.ok(result.details.timing.firstChildProgressMs < 950);
+});
+
+test("等待槽位不计时；静默认证超时后释放槽位", { timeout: 10_000 }, async (t) => {
+	const { agentDir, context } = await fixture(t, (_body, { writeText }) => writeText("second finished"));
+	const limits = { maxTasks: 2, maxConcurrency: 1 };
+	writeConfig(agentDir, { limits, timeouts: { idleMs: 1_250 } });
+	const tool = loadExtension().tools.get("subagent")!;
+	const authStarted = deferred();
+	const stalled = context();
+	stalled.modelRegistry.getApiKeyAndHeaders = () => new Promise(() => { authStarted.resolve(); });
+	const first = tool.execute("auth-stall", { task: "Wait for auth" }, undefined, undefined, stalled);
+	await bounded(authStarted.promise);
+	writeConfig(agentDir, { limits, timeouts: { idleMs: 950, maxRunMs: 1_100 } });
+	const phases: string[] = [];
+	const second = tool.execute("after-auth-stall", { task: "Respond" }, undefined, ({ details }) => phases.push(details.phase), context());
+	assert.equal(phases[0], "queued");
+	assert.deepEqual((await first).details.timeout, { kind: "idle", phase: "preparing" });
+	const result = (await second).details;
+	assert.equal(result.status, "completed", result.reason);
+	assert.equal(result.output, "second finished");
+	assert.ok(result.timing.elapsedMs < 1_100);
+});
+
+test("子 Pi 静默超时保留部分正文和 usage，不为 implementer 生成候选", { timeout: 12_000 }, async (t) => {
+	const closed = deferred();
+	const { agentDir, cwd, context } = await fixture(t, (body, { callTool, res, writeDelta }) => {
+		if (!body.messages.some((message: any) => message.role === "tool")) {
+			callTool("write", { path: "partial.txt", content: "saved in worktree" });
+			return;
+		}
+		writeDelta("Edited\u2028partial.txt. ");
+		writeDelta("Verification pending.");
+		const heartbeat = setInterval(() => res.write(": ping\n\n"), 100);
+		res.once("close", () => { clearInterval(heartbeat); closed.resolve(); });
+	});
+	git(cwd, "init", "-q");
+	git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "commit", "--allow-empty", "-m", "base");
+	writeConfig(agentDir, { timeouts: { idleMs: 1_200, maxRunMs: 6_000 } });
+	const { tools, usageRecords } = loadExtension();
+	const { details, content } = await tools.get("subagent")!
+		.execute("partial-timeout", { role: "implementer", task: "Edit and verify" }, undefined, undefined, context());
+	assert.deepEqual(details.timeout, { kind: "idle", phase: "child" });
+	assert.equal(details.status, "timed-out");
+	assert.equal(details.partial, true);
+	assert.equal(details.output, "Edited\u2028partial.txt. Verification pending.");
+	assert.match(content.find((part) => part.type === "text")?.text ?? "", /Partial output:/);
+	assert.equal(details.candidate, undefined);
+	assert.equal(git(details.worktree, "rev-parse", "HEAD"), git(cwd, "rev-parse", "HEAD"));
+	assert.equal(readFileSync(join(details.worktree, "partial.txt"), "utf8"), "saved in worktree");
+	assert.equal(details.usage.totalTokens, 30);
+	assert.equal(usageRecords.length, 1);
+	assert.equal(usageRecords[0].usage.totalTokens, 30);
+	await bounded(closed.promise);
+});
+
+test("进入候选阶段时若总上限已到，不启动 Git 提交", { timeout: 10_000 }, async (t) => {
+	const { agentDir, cwd, context } = await fixture(t, (body, { callTool, writeText }) => {
+		if (body.messages.some((message: any) => message.role === "tool")) writeText("Implementation finished.");
+		else callTool("write", { path: "candidate.txt", content: "changes" });
+	});
+	git(cwd, "init", "-q");
+	git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "commit", "--allow-empty", "-m", "base");
+	writeConfig(agentDir, { timeouts: { maxRunMs: 1_500 } });
+	const { details } = await loadExtension().tools.get("subagent")!
+		.execute("candidate-deadline", { role: "implementer", task: "Create a file" }, undefined, ({ details }) => {
+			if (details.phase === "creating-candidate") {
+				// Delay the event loop beyond the deadline without delivering the timer callback.
+				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_500);
+			}
+		}, context());
+	assert.deepEqual(details.timeout, { kind: "deadline", phase: "creating-candidate" });
+	assert.equal(details.candidate, undefined);
+	assert.equal(git(details.worktree, "status", "--porcelain"), "?? candidate.txt", "do not begin staging after the deadline");
+});
+
+// At the Pi CLI boundary, use a local process for event/pipe faults a model fixture cannot produce.
+function useChildProcessFixture(t: TestContext, agentDir: string, source: string) {
+	const bin = join(agentDir, "child-fixture");
+	const pi = join(bin, "pi");
+	writeFile(pi, `#!${process.execPath}\n${source}`);
+	chmodSync(pi, 0o700);
+	const previous = process.env.PATH;
+	process.env.PATH = [bin, previous].filter(Boolean).join(delimiter);
+	t.after(() => {
+		if (previous === undefined) delete process.env.PATH;
+		else process.env.PATH = previous;
+	});
+}
+
+test("子 Pi 先退出时仍终止占用管道的同组进程并释放槽位", { timeout: 10_000 }, async (t) => {
+	const { agentDir, context } = await fixture(t, () => assert.fail("unexpected model request"));
+	const marker = join(agentDir, "descendant-signalled");
+	const descendantScript = `
+		process.on("SIGTERM", () => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "SIGTERM"));
+		process.send("ready");
+		setTimeout(() => process.exit(0), 4_000); // Self-clean even if the runner fails to kill the group.
+	`;
+	useChildProcessFixture(t, agentDir, `
+		if (process.argv.at(-1).includes("hold stdout")) {
+			const descendant = require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(descendantScript)}],
+				{ stdio: ["ignore", "inherit", "inherit", "ipc"] });
+			descendant.once("message", () => process.exit(0));
+		} else {
+			process.stdout.write(JSON.stringify({type:"message_end",message:{role:"assistant",stopReason:"stop",content:[{type:"text",text:"next task"}]}}) + "\\n");
+			process.stdout.write(JSON.stringify({type:"agent_settled",aborted:false}) + "\\n");
+		}
+	`);
+	writeConfig(agentDir, { limits: { maxConcurrency: 1 }, timeouts: { idleMs: 650, maxRunMs: 3_500 } });
+	const tool = loadExtension().tools.get("subagent")!;
+	const holding = tool.execute("hold-pipe", { task: "hold stdout" }, undefined, undefined, context());
+	const next = tool.execute("after-hold", { task: "answer next" }, undefined, undefined, context());
+	await bounded(Promise.all([holding, next]).then(() => {}));
+	assert.equal((await holding).details.status, "timed-out");
+	assert.equal(readFileSync(marker, "utf8"), "SIGTERM");
+	assert.equal((await next).details.output, "next task");
+});
+
+test("重复发送已结束的工具动作不会刷新无进展时限", { timeout: 6_000 }, async (t) => {
+	const { agentDir, context } = await fixture(t, () => assert.fail("unexpected model request"));
+	useChildProcessFixture(t, agentDir, `
+		const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
+		const replay = () => {
+			emit({type:"tool_execution_start",toolCallId:"tool-1",toolName:"ls",args:{path:"."}});
+			emit({type:"tool_execution_end",toolCallId:"tool-1",toolName:"ls",isError:false,result:{content:[]}});
+		};
+		replay();
+		setInterval(replay, 80);
+	`);
+	writeConfig(agentDir, { timeouts: { idleMs: 500, maxRunMs: 1_300 } });
+	const actions: string[] = [];
+	const { details } = await loadExtension().tools.get("subagent")!.execute("replay", { task: "List and report" }, undefined, (update) => {
+		if (update.details.current) actions.push(`Started ${update.details.current.tool}`);
+		else if (update.details.recent) actions.push(`Finished ${update.details.recent.tool}`);
+	}, context());
+	assert.deepEqual(details.timeout, { kind: "idle", phase: "child" });
+	assert.deepEqual(actions, ["Started ls", "Finished ls"]);
+});
+
+test("输出超限后等待子进程退出期间若超时，仍返回缓存正文", { timeout: 8_000 }, async (t) => {
+	const { agentDir, context } = await fixture(t, () => assert.fail("unexpected model request"));
+	const marker = join(agentDir, "output-limit-signalled");
+	useChildProcessFixture(t, agentDir, `
+		const { once } = require("node:events");
+		process.on("SIGTERM", () => require("node:fs").writeFileSync(${JSON.stringify(marker)}, "SIGTERM"));
+		setInterval(() => {}, 1_000);
+		(async () => {
+			const write = async (text) => { if (!process.stdout.write(text)) await once(process.stdout, "drain"); };
+			await write(JSON.stringify({type:"message_update",assistantMessageEvent:{type:"text_delta",contentIndex:0,delta:"Observed before the limit."}}) + "\\n");
+			const update = JSON.stringify({type:"tool_execution_update",toolCallId:"tool-1",toolName:"ls",partialResult:{content:[{type:"text",text:"x".repeat(1024 * 1024)}]}}) + "\\n";
+			for (let i = 0; i < 33; i++) await write(update);
+		})();
+	`);
+	const tool = loadExtension().tools.get("subagent")!;
+	writeConfig(agentDir, { timeouts: { idleMs: 4_000, maxRunMs: 800 } });
+	const { details } = await tool.execute("limit-race", { task: "Report before output limit" }, undefined, undefined, context());
+	assert.equal(readFileSync(marker, "utf8"), "SIGTERM");
+	assert.deepEqual(details.timeout, { kind: "deadline", phase: "child" });
+	assert.equal(details.partial, true);
+	assert.equal(details.output, "Observed before the limit.");
+
+	writeConfig(agentDir, { timeouts: { idleMs: 4_000 } });
+	const failed = (await tool.execute("limit-alone", { task: "Exceed output limit" }, undefined, undefined, context())).details;
+	assert.equal(failed.status, "failed");
+	assert.match(failed.reason, /output limit/);
+	assert.equal(failed.output, undefined, "do not report buffered text on an ordinary output-limit failure");
 });
 
 function git(cwd: string, ...args: string[]): string {

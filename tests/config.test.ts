@@ -42,6 +42,16 @@ test("accepts custom task and concurrency limits", () => {
 	});
 });
 
+test("accepts optional positive millisecond timeouts and rejects malformed values", () => {
+	assert.deepEqual(parse({ timeouts: { idleMs: 250, maxRunMs: 950 } }).timeouts, { idleMs: 250, maxRunMs: 950 });
+	assert.deepEqual(parse({ timeouts: { maxRunMs: 2_147_483_647 } }).timeouts, { maxRunMs: 2_147_483_647 });
+	assert.throws(() => parse({ timeouts: null }), /cfg: timeouts: expected an object/);
+	assert.throws(() => parse({ timeouts: { stallMs: 300 } }), /cfg: timeouts\.stallMs: unknown key/);
+	for (const idleMs of [0, -1, 1.5, "100", 2_147_483_648]) {
+		assert.throws(() => parse({ timeouts: { idleMs } }), /cfg: timeouts\.idleMs: expected an integer/);
+	}
+});
+
 test("an existing blank file is invalid JSON; a valid object without defaults still needs setup", () => {
 	for (const text of ["", " \n\t "]) {
 		assert.throws(() => parseSubagentConfig(text, ROLES, "cfg"), /cfg: invalid JSON/);

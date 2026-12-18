@@ -9,7 +9,8 @@ const GIT = ["/usr/bin/git", "/bin/git", "/usr/local/bin/git"].find((path) => ex
 export type Worktree = { path: string; base: string };
 export type Candidate = { commit: string; base: string; worktree: string };
 
-async function git(cwd: string, args: string[], signal?: AbortSignal): Promise<string> {
+async function git(cwd: string, args: string[], signal?: AbortSignal, beforeMainCommand?: () => void): Promise<string> {
+	signal?.throwIfAborted();
 	if (!GIT) throw new Error("Git is required at a standard system path.");
 	// Ignore inherited Git redirection; a child must not stage the parent's index.
 	const env: NodeJS.ProcessEnv = {
@@ -25,6 +26,8 @@ async function git(cwd: string, args: string[], signal?: AbortSignal): Promise<s
 			.catch(() => ({ stdout: "" }));
 		const filters = [...new Set(filterKeys.split(/\r?\n/).map((key) => key.match(/^filter\.(.+)\.(?:clean|smudge|process)$/)?.[1]).filter(Boolean))];
 		const disabledFilters = filters.flatMap((name) => ["clean", "smudge", "process"].flatMap((action) => ["-c", `filter.${name}.${action}=`]));
+		beforeMainCommand?.();
+		signal?.throwIfAborted();
 		const { stdout } = await exec(GIT!, [
 			"-C", cwd, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.attributesFile=/dev/null",
 			...disabledFilters, ...args,
@@ -58,12 +61,13 @@ export async function createWorktree(cwd: string, agentDir: string, signal?: Abo
 	}
 }
 
-export async function createCandidate(worktree: Worktree, signal?: AbortSignal): Promise<Candidate | undefined> {
+export async function createCandidate(worktree: Worktree, { signal, beforeCommit }: {
+	signal: AbortSignal; beforeCommit: () => void;
+}): Promise<Candidate | undefined> {
 	await git(worktree.path, ["add", "-A", "--", "."], signal);
 	if (!(await git(worktree.path, ["diff", "--cached", "--name-only", "--no-ext-diff"], signal))) return;
-	signal?.throwIfAborted();
 	await git(worktree.path, ["-c", "user.name=Pi Subagent", "-c", "user.email=subagent@localhost",
-		"commit", "--no-gpg-sign", "-m", "Subagent candidate change"], signal);
+		"commit", "--no-gpg-sign", "-m", "Subagent candidate change"], signal, beforeCommit);
 	const commit = await git(worktree.path, ["rev-parse", "HEAD"], signal);
 	return { commit, base: worktree.base, worktree: worktree.path };
 }

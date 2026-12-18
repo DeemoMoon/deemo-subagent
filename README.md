@@ -46,6 +46,12 @@ pi --no-extensions -e "$PWD/extensions/subagent/index.ts"
 
 进度不包含搜索表达式、子工具输出或模型推理，扩展也不保存逐步轨迹。接管渲染的扩展可读取 Pi 原生工具事件，见 [进度数据接口](extensions/subagent/SOURCE.md#进度数据接口)。
 
+### 运行时限
+
+计时从取得并发槽位开始，覆盖认证、worktree 创建、子 Pi 和候选提交，不含排队。运行满 90 秒只提示一次 `Still running`，不会停止任务。默认连续 **5 分钟没有进展**，或运行满 **15 分钟**，任务才会超时。阶段变化、模型的非空内容增量和文件工具的开始/结束会刷新无进展计时；心跳和仅更新用量不刷新。模型长时间不流式输出也可能触发无进展保护，不代表模型已经卡死。
+
+超时会结束前台任务，尽量返回已收到的子 Pi 正文并标记为 `Partial output`，不会把未完成结果作为候选交付或自动重跑。已观察到的用量仍计入父会话，用户主动取消仍显示 `cancelled`。
+
 ## 配置
 
 角色集合固定在扩展代码里；配置文件是 `~/.pi/agent/subagent.json`（跟随 `PI_CODING_AGENT_DIR`），**不在扩展目录内**，所以部署升级不会覆盖它。示例中的 `provider/model-id` 代表主 Pi 模型 Registry 中可用的模型标识。
@@ -60,23 +66,25 @@ pi --no-extensions -e "$PWD/extensions/subagent/index.ts"
   "limits": {
     "maxTasks": 6,
     "maxConcurrency": 3
-  }
+  },
+  "timeouts": { "idleMs": 300000, "maxRunMs": 900000 }
 }
 ```
 
-- `defaults.model` 和 `defaults.thinkingLevel` 都必须设置。文件缺失或有效配置没有 `defaults` 时，只提示设置，不启动子任务。`/subagent-set` 保存时保留已有角色覆盖和并发限制；空白或损坏的文件会明确报错，不会自动重置。
+- `defaults.model` 和 `defaults.thinkingLevel` 都必须设置。文件缺失或有效配置没有 `defaults` 时，只提示设置，不启动子任务。`/subagent-set` 保存时保留已有角色覆盖、并发限制和时限设置；空白或损坏的文件会明确报错，不会自动重置。
 - `model` 和 `thinkingLevel` 各自按 **本次任务覆盖 → 角色配置 → 子任务默认值** 回退。父 Pi 之后切换模型或思考档不影响已保存的默认值。
 - `model` 必须是 `provider/model-id`。只校验本次选中的模型及其凭据：不存在或没有凭据时，在启动子进程前报错，不回退。
 - `thinkingLevel` 可选 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。选出的档位会按最终模型的能力收敛；不支持思考的模型使用 `off`。
 - `limits.maxTasks` 是未结束任务总数上限，`limits.maxConcurrency` 是同时运行数上限；默认分别为 6 和 3，必须为正整数且并发数不能超过总数。
+- `timeouts.idleMs` 和 `timeouts.maxRunMs` 可分别省略，单位为毫秒，允许 `1` 至 `2147483647` 的整数。环境变量 `PI_SUBAGENT_RUN_TIMEOUT_MS` 若为此范围内的整数，只覆盖 `maxRunMs`。
 - 未知键、未知角色、格式错误会让这次调用明确失败，不会被静默忽略；配置在每次调用时读取，改完下一次调用即生效，不需要 `/reload`。
 
 ## 执行与收尾
 
 - 父 Pi 直接启动 `pi --mode json -p --no-session`。子 Pi 使用上面规则选出的模型和思考档；父 Pi 的模型 Registry 解析本次请求的凭据，传入子进程环境。不会复制完整认证库、OAuth refresh token、父会话或扩展配置。只在外部扩展里注册的自定义模型传输不在支持范围内。
 - 子 Pi 使用临时配置目录和临时启动目录，禁用 ambient 扩展、MCP、技能、模板和项目上下文；这样 Pi 的启动迁移也不会触碰父项目配置。所有角色都可用受约束的 `read`、`grep`、`find`、`ls`，只有 `implementer` 可用 `edit`、`write`；`grep`/`find` 使用父 Pi agent directory 的 Pi 管理版 `rg`、`fd` 的精确路径，子 agent 缺少其中任一个时明确失败，不回退到 `PATH`。搜索参数显式排除 `.git`，搜索工具默认不跟随符号链接。没有 shell 工具，子进程使用受限 `PATH`，worktree Git 调用使用固定系统路径和隔离的全局 Git 配置。这些工具和进程策略不是 OS 沙箱。
-- 父 Pi 的取消信号会结束工具对认证结果的等待、终止正在运行的 Git 操作和子进程组；Pi 的认证 API 不提供取消信号，因此内部认证若已启动可能在后台完成。默认 90 秒总时限（可设 `PI_SUBAGENT_RUN_TIMEOUT_MS`），覆盖认证、worktree 创建、模型运行和候选提交。父进程突然退出时，子 Pi 从专用管道的 EOF 收到关闭信号。没有后台重试或持久子会话。
-- 正常收尾时清理临时配置。新建的编码 worktree 留给用户检查或取回变更，包括失败后的部分成果。确认不需要时，用户可用 `git worktree remove <路径>`；不会自动删除旧系统的任务数据或 worktree。
+- 取消或超时会停止等待认证结果，并请求终止正在运行的 Git 操作和子 Pi 进程组。Pi 的认证 API 不支持取消，因此已启动的认证操作可能继续；停止等待不等于中断认证。子 Pi 有短暂收尾时间，必要时升级为强制终止。父 Pi 突然退出时，子 Pi 从专用管道的 EOF 收到关闭信号。扩展不安排后台重试，也不保留子会话。
+- 正常收尾时清理临时配置。成功创建的编码 worktree 留给用户检查或取回变更，包括任务后续失败时的部分成果；如果初始 `git worktree add` 没有成功，则清理未完成的目录。确认不需要时，用户可用 `git worktree remove <路径>`；不会自动删除旧系统的任务数据或 worktree。
 
 ## 验证与部署
 
@@ -85,7 +93,7 @@ bash scripts/check-pi-version.sh
 bash tests/run.sh
 ```
 
-测试使用真实 Pi 父子进程、本地确定性模型与 Pi 搜索工具 fixture、临时 Git 仓库，不访问在线模型。覆盖首次设置、手动运行、工具隔离、模型与思考档覆盖、并发与取消、实时进度、usage、父进程退出和候选 commit。终端键盘用例在 Linux 上使用 util-linux 的 `script`。`bash scripts/sync-to-live.sh` 只报告差异；指定 `--apply` 且有差异时才同步，并在存在已部署的 `index.ts` 时先备份。从旧 Supervisor 版切换前，先结束旧版后台任务；前台版不会接管或清理它们。
+测试使用真实 Pi 父子进程、本地确定性模型与 Pi 搜索工具 fixture、临时 Git 仓库，不访问在线模型。覆盖首次设置、手动运行、工具隔离、模型与思考档覆盖、并发与取消、实时进度、超时与部分结果、usage、父进程退出和候选 commit。终端键盘用例在 Linux 上使用 util-linux 的 `script`。`bash scripts/sync-to-live.sh` 只报告差异；指定 `--apply` 且有差异时才同步，并在存在已部署的 `index.ts` 时先备份。从旧 Supervisor 版切换前，先结束旧版后台任务；前台版不会接管或清理它们。
 
 - [架构决策：前台子任务](docs/adr/0004-foreground-subagents.md)
 - [架构决策：显式设置子任务默认值](docs/adr/0009-required-task-defaults.md)

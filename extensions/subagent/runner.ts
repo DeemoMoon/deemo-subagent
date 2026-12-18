@@ -3,7 +3,7 @@ import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, r
 import type { Api, Model, Usage } from "@earendil-works/pi-ai";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
-import { createInterface } from "node:readline";
+import type { JsonAgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { fileURLToPath } from "node:url";
 
 export type UsageSummary = Usage & { cacheHitRate?: number };
@@ -13,6 +13,9 @@ export type Outcome = {
 	reason?: string;
 	usage?: UsageSummary;
 };
+
+// Observed text is kept separately so only the parent can attach it to a timed-out task.
+type ChildResult = { outcome: Outcome; observedOutput?: string };
 
 const READ_TOOLS = ["read", "grep", "find", "ls"] as const;
 const WRITE_TOOLS = ["edit", "write"] as const;
@@ -30,9 +33,9 @@ type Request = {
 	writable: boolean;
 	signal?: AbortSignal;
 	onActivity?: (activity: ChildActivity) => void;
+	onProgress?: () => void;
 };
 
-const DEFAULT_TIMEOUT_MS = 90_000;
 const MAX_STDOUT_BYTES = 32 * 1024 * 1024;
 const MAX_RESULT_CHARS = 50_000;
 const ERROR_LIMIT = 2_000;
@@ -95,8 +98,8 @@ function displayTarget(value: unknown): string | undefined {
 	return value;
 }
 
-export async function runPi(request: Request): Promise<Outcome> {
-	if (request.signal?.aborted) return { status: "cancelled", reason: "Cancelled before starting Pi." };
+export async function runPi(request: Request): Promise<ChildResult> {
+	if (request.signal?.aborted) return { outcome: { status: "cancelled", reason: "Cancelled before starting Pi." } };
 	const dir = mkdtempSync(join(tmpdir(), "pi-subagent-"));
 	try {
 		const credentials = prepareAgentDir(dir, request);
@@ -172,10 +175,11 @@ function createUsageTracker() {
 			sawUsage = true;
 			return true;
 		},
-		complete(value: unknown): boolean {
+		complete(value: Usage): boolean {
+			const final = hasUsage(value) ? value : currentUsage;
 			currentUsage = undefined;
-			if (!hasUsage(value as Usage | undefined)) return false;
-			completedUsage = addUsage(completedUsage, value as Usage);
+			if (!final) return false;
+			completedUsage = addUsage(completedUsage, final);
 			sawUsage = true;
 			return true;
 		},
@@ -187,10 +191,31 @@ function createUsageTracker() {
 	};
 }
 
-function collect(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, { signal, onActivity, writable }: Pick<Request, "signal" | "onActivity" | "writable">): Promise<Outcome> {
+function createStreamText() {
+	const blocks = new Map<number, string>();
+	let size = 0;
+	return {
+		clear() { blocks.clear(); size = 0; },
+		update(index: number, text: string, replace: boolean) {
+			const previous = blocks.get(index) ?? "";
+			if (!text && !replace) return;
+			const keep = text.slice(0, MAX_RESULT_CHARS - size + (replace ? previous.length : 0));
+			const block = replace ? keep : previous + keep;
+			size += block.length - previous.length;
+			if (block) blocks.set(index, block);
+			else blocks.delete(index);
+		},
+		text() {
+			return [...blocks].sort(([a], [b]) => a - b).map(([, block]) => block).join("\n").trim().slice(0, MAX_RESULT_CHARS);
+		},
+	};
+}
+
+function collect(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, { signal, onActivity, onProgress, writable }: Request): Promise<ChildResult> {
 	return new Promise((resolve) => {
 		const allowedTools = new Set<string>([...READ_TOOLS, ...(writable ? WRITE_TOOLS : [])]);
 		const activeTools = new Map<string, Activity>();
+		const seenToolCalls = new Set<string>();
 		let recent: ChildActivity["recent"];
 		const usageTracker = createUsageTracker();
 		let lastActivity = "";
@@ -200,7 +225,7 @@ function collect(command: string, args: string[], cwd: string, env: NodeJS.Proce
 			const usage = totalUsage();
 			const activity: ChildActivity = { ...(current ? { current } : {}), ...(recent ? { recent } : {}), ...(usage ? { usage } : {}) };
 			const key = JSON.stringify(activity);
-			if (key === lastActivity) return;
+			if (key === lastActivity || signal?.aborted) return;
 			lastActivity = key;
 			onActivity?.(activity);
 		};
@@ -208,83 +233,128 @@ function collect(command: string, args: string[], cwd: string, env: NodeJS.Proce
 		// Node's stdio overloads do not specialize stdout/stderr with an extra fd.
 		const stdout = child.stdout!;
 		const stderrStream = child.stderr!;
-		const lines = createInterface({ input: stdout });
+		const pendingLine: string[] = [];
 		let stderr = "";
 		let lastAssistant: { text: string; stopReason?: string; errorMessage?: string } | undefined;
-		let finished = false;
+		let lastNonemptyAnswer: string | undefined;
+		const streamed = createStreamText();
+		let settled = false;
 		let bytes = 0;
 		let stop: Outcome | undefined;
 		let killTimer: ReturnType<typeof setTimeout> | undefined;
 		let spawnError: Error | undefined;
-		let exited = false;
 
-		const configured = Number(process.env.PI_SUBAGENT_RUN_TIMEOUT_MS);
-		const timeoutMs = Number.isSafeInteger(configured) && configured > 0 && configured <= 2_147_483_647 ? configured : DEFAULT_TIMEOUT_MS;
-		const kill = (kind: NodeJS.Signals) => {
-			if (!child.pid || exited) return;
-			try { process.kill(-child.pid, kind); } catch { /* already exited */ }
+		const signalGroup = (kind: NodeJS.Signals) => {
+			// The group can outlive its leader; wait for pipe close, not the leader's exit.
+			if (!child.pid) return;
+			try { process.kill(-child.pid, kind); } catch { /* process group no longer exists */ }
 		};
 		const terminate = (status: Outcome["status"], reason: string) => {
 			if (stop) return;
 			stop = { status, reason };
-			kill("SIGTERM");
-			killTimer = setTimeout(() => kill("SIGKILL"), 1_000);
+			signalGroup("SIGTERM");
+			killTimer = setTimeout(() => {
+				signalGroup("SIGKILL");
+				// An inherited pipe must not keep the slot occupied beyond the cleanup grace period.
+				for (const pipe of child.stdio) pipe?.destroy();
+			}, 1_000);
 		};
 		const cancel = () => terminate("cancelled", "Cancelled by the parent Pi session.");
-		const timer = setTimeout(() => terminate("timed-out", `Child Pi exceeded ${timeoutMs} ms.`), timeoutMs);
 
-		stdout.on("data", (chunk: Buffer) => {
-			bytes += chunk.length;
-			if (bytes > MAX_STDOUT_BYTES) terminate("failed", "Child Pi exceeded the output limit.");
+		const progress = () => { if (!stop) onProgress?.(); };
+		function handleLine(line: string) {
+			if (stop?.status === "failed") return;
+			let event: JsonAgentSessionEvent | null;
+			try { event = JSON.parse(line); } catch { return; }
+			// After abort, drain message records without publishing progress or actions.
+			switch (event?.type) {
+				case "tool_execution_start": {
+					if (stop || !allowedTools.has(event.toolName) || seenToolCalls.has(event.toolCallId)) break;
+					seenToolCalls.add(event.toolCallId);
+					const target = displayTarget(event.args?.path);
+					activeTools.set(event.toolCallId, { tool: event.toolName as Activity["tool"], ...(target ? { target } : {}) });
+					progress();
+					publishActivity();
+					break;
+				}
+				case "tool_execution_end": {
+					const ended = activeTools.get(event.toolCallId);
+					if (stop || !ended) break;
+					activeTools.delete(event.toolCallId);
+					recent = { ...ended, status: event.isError ? "failed" : "completed" };
+					progress();
+					publishActivity();
+					break;
+				}
+				case "message_start":
+					if (event.message.role === "assistant") {
+						usageTracker.resetCurrent();
+						streamed.clear();
+					}
+					break;
+				case "message_update": {
+					const update = event.assistantMessageEvent;
+					if (update.type === "text_delta") streamed.update(update.contentIndex, update.delta, false);
+					else if (update.type === "text_end") streamed.update(update.contentIndex, update.content, true);
+					if ((update.type === "text_delta" || update.type === "thinking_delta" || update.type === "toolcall_delta") && update.delta.length) progress();
+					if (usageTracker.applyUpdate(event.usage)) publishActivity();
+					break;
+				}
+				case "message_end": {
+					if (event.message.role !== "assistant") break;
+					const { content, stopReason, errorMessage, usage } = event.message;
+					const text = content.filter((part) => part.type === "text").map((part) => part.text).join("\n").trim().slice(0, MAX_RESULT_CHARS);
+					lastAssistant = { text, stopReason, errorMessage };
+					// An aborted/failed provider can end with an empty snapshot despite having emitted text deltas.
+					const observed = text || ((stop || stopReason === "aborted" || stopReason === "error") ? streamed.text() : undefined);
+					if (observed) lastNonemptyAnswer = observed;
+					streamed.clear();
+					if (text || content.some((part) => part.type === "toolCall" && allowedTools.has(part.name))) progress();
+					if (usageTracker.complete(usage)) publishActivity();
+					break;
+				}
+				case "agent_settled":
+					settled = !event.aborted;
+					break;
+			}
+		}
+		// Pi JSON mode uses only LF framing; Unicode separators can occur inside strings.
+		stdout.setEncoding("utf8");
+		stdout.on("data", (chunk: string) => {
+			bytes += Buffer.byteLength(chunk);
+			if (bytes > MAX_STDOUT_BYTES) {
+				pendingLine.length = 0;
+				terminate("failed", "Child Pi exceeded the output limit.");
+				return;
+			}
+			const records = chunk.split("\n");
+			if (records.length === 1) {
+				pendingLine.push(chunk);
+				return;
+			}
+			pendingLine.push(records[0]);
+			handleLine(pendingLine.join(""));
+			pendingLine.length = 0;
+			for (let i = 1; i < records.length - 1; i++) handleLine(records[i]);
+			if (records.at(-1)) pendingLine.push(records.at(-1)!);
 		});
 		stderrStream.setEncoding("utf8");
 		stderrStream.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-ERROR_LIMIT); });
-		lines.on("line", (line) => {
-			if (stop) return;
-			let event;
-			try { event = JSON.parse(line); } catch { return; }
-			if (onActivity && typeof event?.toolCallId === "string") {
-				const id = event.toolCallId;
-				if (event.type === "tool_execution_start" && allowedTools.has(event.toolName)) {
-					const target = displayTarget(event.args?.path);
-					activeTools.set(id, { tool: event.toolName, ...(target ? { target } : {}) });
-					publishActivity();
-				} else if (event.type === "tool_execution_end") {
-					const ended = activeTools.get(id);
-					if (ended) {
-						activeTools.delete(id);
-						recent = { ...ended, status: event.isError ? "failed" : "completed" };
-						publishActivity();
-					}
-				}
-			}
-			if (event?.type === "message_start" && event.message?.role === "assistant") usageTracker.resetCurrent();
-			if (event?.type === "message_update" && usageTracker.applyUpdate(event.usage)) publishActivity();
-			if (event?.type === "agent_end") finished = true;
-			if (event?.type !== "message_end" || event.message?.role !== "assistant") return;
-			const { content, stopReason, errorMessage, usage } = event.message;
-			if (usage && usageTracker.complete(usage)) publishActivity();
-			const text = (Array.isArray(content) ? content : [])
-				.filter((part) => part?.type === "text" && typeof part.text === "string")
-				.map((part) => part.text).join("\n").trim().slice(0, MAX_RESULT_CHARS);
-			lastAssistant = { text, stopReason, errorMessage };
-		});
 		child.on("error", (error) => { spawnError = error; });
-		child.on("exit", () => { exited = true; });
 		child.on("close", (code) => {
-			clearTimeout(timer);
 			if (killTimer) clearTimeout(killTimer);
 			signal?.removeEventListener("abort", cancel);
-			lines.close();
 			const usage = totalUsage();
-			const withUsage = (outcome: Outcome): Outcome => usage ? { ...outcome, usage } : outcome;
-			if (stop) return resolve(withUsage(stop));
+			const finish = (outcome: Outcome, observedOutput?: string) =>
+				resolve({ outcome: usage ? { ...outcome, usage } : outcome, observedOutput });
+			const observedOutput = () => streamed.text() || lastNonemptyAnswer;
+			if (stop) return finish(stop, observedOutput());
 			const output = lastAssistant?.text || undefined;
-			const complete = finished && code === 0 && lastAssistant?.stopReason === "stop" && output;
-			if (complete) return resolve(withUsage({ status: "completed", output }));
+			const complete = settled && code === 0 && lastAssistant?.stopReason === "stop" && output;
+			if (complete) return finish({ status: "completed", output });
 			const reason = spawnError?.message || lastAssistant?.errorMessage || stderr.trim() ||
 				(lastAssistant?.stopReason ? `Child Pi stopped with ${lastAssistant.stopReason}.` : `Child Pi exited without a completed answer (${code ?? "signal"}).`);
-			resolve(withUsage({ status: "failed", output, reason: reason.slice(0, ERROR_LIMIT) }));
+			finish({ status: "failed", output, reason: reason.slice(0, ERROR_LIMIT) }, observedOutput());
 		});
 		signal?.addEventListener("abort", cancel, { once: true });
 		if (signal?.aborted) cancel();

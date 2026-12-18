@@ -46,6 +46,7 @@ function chunk(delta: object, finishReason: string | null, usage: FixtureUsage =
 
 export type ModelResponder = (body: any, controls: {
 	writeText(text: string, usage?: FixtureUsage): void;
+	writeDelta(text: string): void;
 	callTool(name: string, args: object): void;
 	res: ServerResponse;
 }) => void;
@@ -73,6 +74,9 @@ export async function startModelFixture(respond: ModelResponder) {
 				res,
 				writeText(text, usage) {
 					finish({ role: "assistant", content: text }, "stop", usage);
+				},
+				writeDelta(text) {
+					res.write(chunk({ role: "assistant", content: text }, null));
 				},
 				callTool(name, args) {
 					finish({ role: "assistant", tool_calls: [{

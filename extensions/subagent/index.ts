@@ -7,6 +7,7 @@ import { runPi, type ChildActivity, type Outcome, type UsageSummary } from "./ru
 import { createCandidate, createWorktree, type Candidate, type Worktree } from "./worktree.ts";
 import { checkInteractive, editSettings, errorText, promptTask, showManualRun } from "./commands.ts";
 import { MAX_TASK_LENGTH, taskValidationError } from "./task.ts";
+import { taskTimeoutPolicy, watchTaskTime, type ActivePhase, type TaskTimeout, type TaskTiming } from "./timeouts.ts";
 import { ConfigError, SETUP_REQUIRED, THINKING_LEVELS, isThinkingLevel, loadSubagentConfig, parseModelRef, readConfigSnapshot, resolveChoice, type SubagentConfig } from "./config.ts";
 
 const ROLES = {
@@ -31,9 +32,10 @@ const Parameters = Type.Object({
 	})),
 }, { additionalProperties: false });
 
-type Result = Outcome & { role: string; model?: string; thinkingLevel?: string; worktree?: string; candidate?: Candidate };
-type Phase = "queued" | "preparing" | "creating-worktree" | "child" | "creating-candidate";
-type Progress = ChildActivity & { role: Role; status: "queued" | "running"; phase: Phase; model: string; thinkingLevel: string };
+type TaskOutcome = Outcome & { timeout?: TaskTimeout; timing?: TaskTiming; partial?: true };
+type Result = TaskOutcome & { role: string; model?: string; thinkingLevel?: string; worktree?: string; candidate?: Candidate };
+type Phase = "queued" | ActivePhase;
+type Progress = ChildActivity & { role: Role; status: "queued" | "running"; phase: Phase; model: string; thinkingLevel: string; slow?: true };
 type Details = Progress | Result;
 const isProgress = (details: Details): details is Progress => details.status === "queued" || details.status === "running";
 
@@ -54,12 +56,6 @@ function progressText(progress: Progress): string {
 function configPath(): string {
 	return join(getAgentDir(), "subagent.json");
 }
-const DEFAULT_TIMEOUT_MS = 90_000;
-
-function timeoutMs(): number {
-	const configured = Number(process.env.PI_SUBAGENT_RUN_TIMEOUT_MS);
-	return Number.isSafeInteger(configured) && configured > 0 && configured <= 2_147_483_647 ? configured : DEFAULT_TIMEOUT_MS;
-}
 
 function waitForAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 	if (signal.aborted) return Promise.reject(signal.reason ?? new Error("Aborted"));
@@ -79,15 +75,19 @@ function formatUsage(usage?: UsageSummary): string {
 
 function progressLine(progress: Progress): string {
 	const usage = formatUsage(progress.usage);
-	return `${progress.role} · ${progressText(progress)}${usage ? ` · ${usage}` : ""}`;
+	return `${progress.role} · ${progressText(progress)}${usage ? ` · ${usage}` : ""}${progress.slow ? " · Still running" : ""}`;
 }
 
 type ModelMetadata = { model?: string; thinkingLevel?: string };
 
-function result(role: string, outcome: Outcome, worktree?: Worktree, candidate?: Candidate, modelInfo: ModelMetadata = {}) {
+function reportOutput({ output, partial }: TaskOutcome) {
+	return output && (partial ? `Partial output:\n${output}` : output);
+}
+
+function result(role: string, outcome: TaskOutcome, worktree?: Worktree, candidate?: Candidate, modelInfo: ModelMetadata = {}) {
 	const details: Result = { role, ...outcome, ...modelInfo, ...(worktree ? { worktree: worktree.path } : {}), ...(candidate ? { candidate } : {}) };
 	const text = [outcome.status, candidate && `Candidate ${candidate.commit} (base ${candidate.base})`,
-		worktree && `Worktree: ${worktree.path}`, outcome.reason, outcome.output].filter(Boolean).join(" — ");
+		worktree && `Worktree: ${worktree.path}`, outcome.reason, reportOutput(outcome)].filter(Boolean).join(" — ");
 	return { content: [{ type: "text" as const, text: toPlainLine(text) }], details };
 }
 
@@ -171,7 +171,7 @@ export default function subagent(pi: ExtensionAPI) {
 		if (!model) return result(role, { status: "failed", reason: `${modelSource} is not an available model.` });
 		const resolvedModel = `${model.provider}/${model.id}`;
 		const resolvedThinking = clampThinkingLevel(model, choice.thinkingLevel);
-		const finish = (outcome: Outcome, worktree?: Worktree, candidate?: Candidate) =>
+		const finish = (outcome: TaskOutcome, worktree?: Worktree, candidate?: Candidate) =>
 			result(role, outcome, worktree, candidate, { model: resolvedModel, thinkingLevel: resolvedThinking });
 		if (signal?.aborted) return finish({ status: "cancelled", reason: "Cancelled before starting Pi." });
 		if (outstanding >= config.limits.maxTasks) {
@@ -181,15 +181,38 @@ export default function subagent(pi: ExtensionAPI) {
 		const controller = new AbortController();
 		const combined = AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]);
 		active.add(controller);
-		let timedOut = false;
-		let timeout: ReturnType<typeof setTimeout> | undefined;
+		let timeout: TaskTimeout | undefined;
+		let watch: ReturnType<typeof watchTaskTime> | undefined;
 		let slotHeld = false;
 		let worktree: Worktree | undefined;
 		let outcome: Outcome | undefined;
+		let observedOutput: string | undefined;
+		let latestProgress: Progress | undefined;
 		const publish = (phase: Phase, activity?: ChildActivity) => {
 			if (!onUpdate || combined.aborted) return;
-			const details: Progress = { role, status: phase === "queued" ? "queued" : "running", phase, model: resolvedModel, thinkingLevel: resolvedThinking, ...activity };
-			onUpdate(details);
+			latestProgress = { role, status: phase === "queued" ? "queued" : "running", phase, model: resolvedModel,
+				thinkingLevel: resolvedThinking, ...(latestProgress?.slow ? { slow: true as const } : {}), ...activity };
+			onUpdate(latestProgress);
+		};
+		const stopClock = () => watch?.finish();
+		const stopped = () => {
+			const timing = stopClock();
+			const usage = outcome?.usage;
+			if (!timeout) return finish({ status: "cancelled", reason: "Cancelled by the parent Pi session.", timing, usage }, worktree);
+			const cause = timeout.kind === "idle" ? "no progress" : "run limit reached";
+			const output = observedOutput ?? outcome?.output;
+			return finish({ status: "timed-out", reason: `Subagent task timed out (${cause}; ${timeout.phase}).`, timeout, timing, usage,
+				...(output ? { output, partial: true } : {}) }, worktree);
+		};
+		const checkpoint = () => {
+			watch?.check();
+			combined.throwIfAborted();
+		};
+		const enter = (phase: ActivePhase) => {
+			watch?.enter(phase);
+			combined.throwIfAborted();
+			publish(phase);
+			checkpoint();
 		};
 		try {
 			if (running < config.limits.maxConcurrency) {
@@ -201,42 +224,55 @@ export default function subagent(pi: ExtensionAPI) {
 				if (!slotHeld) return finish({ status: "cancelled", reason: "Cancelled while waiting for a concurrency slot." });
 			}
 			if (combined.aborted) return finish({ status: "cancelled", reason: "Cancelled before starting Pi." });
-			timeout = setTimeout(() => { timedOut = true; controller.abort(new Error("Subagent task timed out.")); }, timeoutMs());
-			publish("preparing");
+			watch = watchTaskTime(taskTimeoutPolicy(config.timeouts), {
+				onWarning() {
+					if (!latestProgress || combined.aborted) return;
+					latestProgress = { ...latestProgress, slow: true };
+					onUpdate?.(latestProgress);
+				},
+				onTimeout(value) {
+					timeout = value;
+					controller.abort();
+				},
+			});
+			combined.addEventListener("abort", stopClock, { once: true });
+			enter("preparing");
 			const auth = await waitForAbort(ctx.modelRegistry.getApiKeyAndHeaders(model), combined);
-			if (combined.aborted) return finish({ status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled before starting Pi." });
+			checkpoint();
 			if (!auth.ok) {
-				return finish({ status: "failed", reason: `${modelSource}: ${auth.error}` });
+				return finish({ status: "failed", reason: `${modelSource}: ${auth.error}`, timing: watch.finish() });
 			}
 			const agentDir = getAgentDir();
 			if (role === "implementer") {
-				publish("creating-worktree");
+				enter("creating-worktree");
 				worktree = await createWorktree(ctx.cwd, agentDir, combined);
 			}
-			publish("child");
-			outcome = await runPi({
+			enter("child");
+			const child = await runPi({
 				cwd: worktree?.path ?? ctx.cwd, toolBinDir: join(agentDir, "bin"), model, auth, thinkingLevel: resolvedThinking,
 				instruction: ROLES[role], task, writable: !!worktree, signal: combined,
 				onActivity: onUpdate ? (activity) => publish("child", activity) : undefined,
+				onProgress: watch.childProgress,
 			});
-			if (combined.aborted) {
-				return finish({ ...(outcome?.usage ? { usage: outcome.usage } : {}), status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled before creating a candidate commit." }, worktree);
-			}
+			outcome = child.outcome;
+			observedOutput = child.observedOutput;
+			checkpoint();
 			let candidate: Candidate | undefined;
 			if (worktree && outcome.status === "completed") {
-				publish("creating-candidate");
-				candidate = await createCandidate(worktree, combined);
+				enter("creating-candidate");
+				candidate = await createCandidate(worktree, { signal: combined, beforeCommit: checkpoint });
+				checkpoint();
+				if (!candidate) outcome.reason = "No committable changes in the candidate worktree.";
 			}
-			if (combined.aborted) {
-				return finish({ ...(outcome?.usage ? { usage: outcome.usage } : {}), status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled while creating a candidate commit." }, worktree, candidate);
-			}
-			if (worktree && outcome.status === "completed" && !candidate) outcome.reason = "No committable changes in the candidate worktree.";
-			return finish(outcome, worktree, candidate);
+			return finish({ ...outcome, timing: watch.finish() }, worktree, candidate);
 		} catch (error) {
-			if (combined.aborted) return finish({ ...(outcome?.usage ? { usage: outcome.usage } : {}), status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled by the parent Pi session." }, worktree);
-			return finish({ ...(outcome?.usage ? { usage: outcome.usage } : {}), status: "failed", output: outcome?.output, reason: error instanceof Error ? error.message : String(error) }, worktree);
+			watch?.check();
+			if (combined.aborted) return stopped();
+			return finish({ usage: outcome?.usage, status: "failed", output: outcome?.output,
+				reason: error instanceof Error ? error.message : String(error), timing: stopClock() }, worktree);
 		} finally {
-			if (timeout) clearTimeout(timeout);
+			combined.removeEventListener("abort", stopClock);
+			stopClock();
 			active.delete(controller);
 			if (slotHeld) releaseSlot();
 			outstanding--;
@@ -280,7 +316,7 @@ export default function subagent(pi: ExtensionAPI) {
 						details.model && `Model: ${details.model} · Thinking: ${details.thinkingLevel}`,
 						details.candidate && `Candidate: ${details.candidate.commit} (base ${details.candidate.base})`,
 						details.worktree && `Worktree: ${details.worktree}`,
-						details.reason, details.output,
+						details.reason, reportOutput(details),
 					].filter(Boolean).join("\n")),
 				}, { triggerTurn: false });
 			} catch (error) {
@@ -318,7 +354,7 @@ export default function subagent(pi: ExtensionAPI) {
 			if (isProgress(card)) return new Text(theme.fg("muted", progressLine(card)), 0, 0);
 			const final = card as Result;
 			const status = theme.fg(final.status === "completed" ? "success" : "error", final.status);
-			const text = expanded ? [final.reason, final.output].filter(Boolean).join("\n") : (final.reason ?? final.output ?? "");
+			const text = expanded ? [final.reason, reportOutput(final)].filter(Boolean).join("\n") : (final.reason ?? reportOutput(final) ?? "");
 			const body = expanded ? toDisplayText(text) : toPlainLine(text).slice(0, 240);
 			const candidate = final.candidate ? `\nCandidate: ${toPlainLine(final.candidate.commit)}` : "";
 			const worktree = final.worktree ? `\nWorktree: ${toPlainLine(final.worktree)}` : "";
