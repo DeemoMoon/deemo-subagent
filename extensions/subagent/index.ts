@@ -1,11 +1,13 @@
-import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
-import { clampThinkingLevel, StringEnum, type ModelThinkingLevel } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, StringEnum } from "@earendil-works/pi-ai";
 import { Text } from "@earendil-works/pi-tui";
-import { Type } from "typebox";
+import { Type, type Static } from "typebox";
 import { runPi, type ChildActivity, type Outcome, type UsageSummary } from "./runner.ts";
 import { createCandidate, createWorktree, type Candidate, type Worktree } from "./worktree.ts";
-import { ConfigError, loadSubagentConfig, resolveChoice, splitModelRef, type SubagentConfig } from "./config.ts";
+import { checkInteractive, editSettings, errorText, promptTask, showManualRun } from "./commands.ts";
+import { MAX_TASK_LENGTH, taskValidationError } from "./task.ts";
+import { ConfigError, SETUP_REQUIRED, THINKING_LEVELS, isThinkingLevel, loadSubagentConfig, parseModelRef, readConfigSnapshot, resolveChoice, type SubagentConfig } from "./config.ts";
 
 const ROLES = {
 	scout: "Locate relevant code and report concise findings with file references.",
@@ -16,12 +18,17 @@ const ROLES = {
 } as const;
 
 type Role = keyof typeof ROLES;
+const roles = Object.keys(ROLES) as Role[];
 const isRole = (role: unknown): role is Role => typeof role === "string" && Object.hasOwn(ROLES, role);
 const Parameters = Type.Object({
-	role: Type.Optional(StringEnum(Object.keys(ROLES) as Role[], {
+	role: Type.Optional(StringEnum(roles, {
 		description: "Role (default: scout): scout locates code; planner plans changes; reviewer reviews code or diffs; researcher synthesizes local sources; implementer edits a separate worktree.",
 	})),
-	task: Type.String({ minLength: 1, maxLength: 16_000, description: "Self-contained task." }),
+	task: Type.String({ minLength: 1, maxLength: MAX_TASK_LENGTH, description: "Self-contained task." }),
+	model: Type.Optional(Type.String({ description: "Model override as provider/model-id; otherwise use the role or subagent default." })),
+	thinkingLevel: Type.Optional(StringEnum(THINKING_LEVELS, {
+		description: "Thinking level override; otherwise use the role or subagent default.",
+	})),
 }, { additionalProperties: false });
 
 type Result = Outcome & { role: string; model?: string; thinkingLevel?: string; worktree?: string; candidate?: Candidate };
@@ -68,6 +75,11 @@ function formatUsage(usage?: UsageSummary): string {
 	if (!usage) return "";
 	const hit = usage.cacheHitRate === undefined ? "n/a" : `${Math.round(usage.cacheHitRate * 100)}%`;
 	return `in ${usage.input} · out ${usage.output} · cache ${hit}`;
+}
+
+function progressLine(progress: Progress): string {
+	const usage = formatUsage(progress.usage);
+	return `${progress.role} · ${progressText(progress)}${usage ? ` · ${usage}` : ""}`;
 }
 
 type ModelMetadata = { model?: string; thinkingLevel?: string };
@@ -119,123 +131,191 @@ export default function subagent(pi: ExtensionAPI) {
 		if (details && details.status !== "completed") return { isError: true };
 	});
 
+	async function executeTask(
+		{ role = "scout", task, model: modelOverride, thinkingLevel }: Static<typeof Parameters>,
+		ctx: ExtensionContext,
+		{ signal, onUpdate, expectedConfigText }: {
+			signal?: AbortSignal; onUpdate?: (progress: Progress) => void; expectedConfigText?: string;
+		},
+	) {
+		if (!isRole(role)) {
+			return result("unknown", { status: "failed", reason: "Unknown subagent role." });
+		}
+		const taskError = taskValidationError(task);
+		if (taskError) return result(role, { status: "failed", reason: taskError });
+		const modelRef = parseModelRef(modelOverride);
+		if (modelOverride !== undefined && modelRef === undefined) {
+			return result(role, { status: "failed", reason: 'model: expected "provider/model-id".' });
+		}
+		if (thinkingLevel !== undefined && !isThinkingLevel(thinkingLevel)) {
+			return result(role, { status: "failed", reason: `thinkingLevel: expected one of ${THINKING_LEVELS.join(", ")}.` });
+		}
+		let config: SubagentConfig;
+		try {
+			const snapshot = readConfigSnapshot(configPath(), roles);
+			if (expectedConfigText !== undefined && snapshot.text !== expectedConfigText) {
+				return result(role, { status: "failed", reason: "Subagent settings changed. Reopen /subagent to confirm the task with the new settings." });
+			}
+			config = snapshot.config;
+		} catch (error) {
+			if (error instanceof ConfigError) return result(role, { status: "failed", reason: error.message });
+			throw error;
+		}
+		if (!config.defaults) return result(role, { status: "failed", reason: SETUP_REQUIRED });
+		const selection = config.roles[role];
+		const choice = resolveChoice({ model: modelRef, thinkingLevel }, selection, config.defaults);
+		const field = modelRef ? "Call parameter model" : `${configPath()}: ${selection?.model ? `roles.${role}` : "defaults"}.model`;
+		const { ref, provider, modelId } = choice.modelRef;
+		const modelSource = `${field} ${JSON.stringify(ref)}`;
+		const model = ctx.modelRegistry.find(provider, modelId);
+		if (!model) return result(role, { status: "failed", reason: `${modelSource} is not an available model.` });
+		const resolvedModel = `${model.provider}/${model.id}`;
+		const resolvedThinking = clampThinkingLevel(model, choice.thinkingLevel);
+		const finish = (outcome: Outcome, worktree?: Worktree, candidate?: Candidate) =>
+			result(role, outcome, worktree, candidate, { model: resolvedModel, thinkingLevel: resolvedThinking });
+		if (signal?.aborted) return finish({ status: "cancelled", reason: "Cancelled before starting Pi." });
+		if (outstanding >= config.limits.maxTasks) {
+			return finish({ status: "failed", reason: `Too many unfinished subagent tasks (limit ${config.limits.maxTasks}); wait for one to finish.` });
+		}
+		outstanding++;
+		const controller = new AbortController();
+		const combined = AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]);
+		active.add(controller);
+		let timedOut = false;
+		let timeout: ReturnType<typeof setTimeout> | undefined;
+		let slotHeld = false;
+		let worktree: Worktree | undefined;
+		let outcome: Outcome | undefined;
+		const publish = (phase: Phase, activity?: ChildActivity) => {
+			if (!onUpdate || combined.aborted) return;
+			const details: Progress = { role, status: phase === "queued" ? "queued" : "running", phase, model: resolvedModel, thinkingLevel: resolvedThinking, ...activity };
+			onUpdate(details);
+		};
+		try {
+			if (running < config.limits.maxConcurrency) {
+				running++;
+				slotHeld = true;
+			} else {
+				publish("queued");
+				slotHeld = await waitForSlot(combined);
+				if (!slotHeld) return finish({ status: "cancelled", reason: "Cancelled while waiting for a concurrency slot." });
+			}
+			if (combined.aborted) return finish({ status: "cancelled", reason: "Cancelled before starting Pi." });
+			timeout = setTimeout(() => { timedOut = true; controller.abort(new Error("Subagent task timed out.")); }, timeoutMs());
+			publish("preparing");
+			const auth = await waitForAbort(ctx.modelRegistry.getApiKeyAndHeaders(model), combined);
+			if (combined.aborted) return finish({ status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled before starting Pi." });
+			if (!auth.ok) {
+				return finish({ status: "failed", reason: `${modelSource}: ${auth.error}` });
+			}
+			const agentDir = getAgentDir();
+			if (role === "implementer") {
+				publish("creating-worktree");
+				worktree = await createWorktree(ctx.cwd, agentDir, combined);
+			}
+			publish("child");
+			outcome = await runPi({
+				cwd: worktree?.path ?? ctx.cwd, toolBinDir: join(agentDir, "bin"), model, auth, thinkingLevel: resolvedThinking,
+				instruction: ROLES[role], task, writable: !!worktree, signal: combined,
+				onActivity: onUpdate ? (activity) => publish("child", activity) : undefined,
+			});
+			if (combined.aborted) {
+				return finish({ ...(outcome?.usage ? { usage: outcome.usage } : {}), status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled before creating a candidate commit." }, worktree);
+			}
+			let candidate: Candidate | undefined;
+			if (worktree && outcome.status === "completed") {
+				publish("creating-candidate");
+				candidate = await createCandidate(worktree, combined);
+			}
+			if (combined.aborted) {
+				return finish({ ...(outcome?.usage ? { usage: outcome.usage } : {}), status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled while creating a candidate commit." }, worktree, candidate);
+			}
+			if (worktree && outcome.status === "completed" && !candidate) outcome.reason = "No committable changes in the candidate worktree.";
+			return finish(outcome, worktree, candidate);
+		} catch (error) {
+			if (combined.aborted) return finish({ ...(outcome?.usage ? { usage: outcome.usage } : {}), status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled by the parent Pi session." }, worktree);
+			return finish({ ...(outcome?.usage ? { usage: outcome.usage } : {}), status: "failed", output: outcome?.output, reason: error instanceof Error ? error.message : String(error) }, worktree);
+		} finally {
+			if (timeout) clearTimeout(timeout);
+			active.delete(controller);
+			if (slotHeld) releaseSlot();
+			outstanding--;
+			if (outcome?.usage) {
+				const { cacheHitRate: _cacheHitRate, ...usage } = outcome.usage;
+				pi.appendUsage({ kind: "subagent", provider: model.provider, model: model.id, usage, note: role });
+			}
+		}
+	}
+
+	pi.on("session_start", (_event, ctx) => {
+		if (ctx.mode !== "tui") return;
+		try {
+			if (!loadSubagentConfig(configPath(), roles).defaults) ctx.ui.notify(SETUP_REQUIRED, "warning");
+		} catch (error) {
+			ctx.ui.notify(errorText(error), "error");
+		}
+	});
+	pi.registerCommand("subagent-set", {
+		description: "Set the default model and thinking level for subagents.",
+		handler: (_args, ctx) => editSettings(ctx, configPath(), roles),
+	});
+	pi.registerCommand("subagent", {
+		description: "Run a subagent manually with a role and task.",
+		async handler(args, ctx) {
+			if (!checkInteractive(ctx, "/subagent")) return;
+			try {
+				const { config, text } = readConfigSnapshot(configPath(), roles);
+				if (!config.defaults) {
+					ctx.ui.notify(SETUP_REQUIRED, "warning");
+					return;
+				}
+				const request = await promptTask(ctx, { ...config, defaults: config.defaults }, roles, args);
+				if (!request || !checkInteractive(ctx, "/subagent")) return;
+				const { details } = await showManualRun(ctx, (signal, update) =>
+					executeTask(request, ctx, { signal, expectedConfigText: text, onUpdate: (progress) => update(progressLine(progress)) }));
+				pi.sendMessage({
+					customType: "subagent-result", display: true, details,
+					content: toDisplayText([
+						`Subagent ${details.role}: ${details.status}`,
+						details.model && `Model: ${details.model} · Thinking: ${details.thinkingLevel}`,
+						details.candidate && `Candidate: ${details.candidate.commit} (base ${details.candidate.base})`,
+						details.worktree && `Worktree: ${details.worktree}`,
+						details.reason, details.output,
+					].filter(Boolean).join("\n")),
+				}, { triggerTurn: false });
+			} catch (error) {
+				ctx.ui.notify(errorText(error), "error");
+			}
+		},
+	});
+
 	pi.registerTool<typeof Parameters, Details>({
 		name: "subagent",
 		label: "Subagent",
 		description: "Delegate to a foreground Pi with its own context. Use multiple subagent calls in one turn for independent tasks; keep dependent steps sequential. The implementer returns a candidate commit without applying it.",
 		parameters: Parameters,
-		async execute(_id, { role = "scout", task }, signal, onUpdate, ctx) {
-			if (!isRole(role)) {
-				return result("unknown", { status: "failed", reason: "Unknown subagent role." });
-			}
-			if (!task?.trim() || task.length > 16_000 || task.includes("\0")) {
-				return result(role, { status: "failed", reason: "Provide a nonempty task of at most 16000 characters without NUL bytes." });
-			}
-			let config: SubagentConfig;
-			try {
-				config = loadSubagentConfig(configPath(), Object.keys(ROLES));
-			} catch (error) {
-				if (error instanceof ConfigError) return result(role, { status: "failed", reason: error.message });
-				throw error;
-			}
-			const choice = resolveChoice(config.roles[role], ctx.thinkingLevel);
-			let model = ctx.model;
-			if (choice.modelRef) {
-				const { provider, modelId } = splitModelRef(choice.modelRef);
-				model = ctx.modelRegistry.find(provider, modelId);
-				if (!model) {
-					return result(role, { status: "failed", reason: `${configPath()}: roles.${role}.model ${JSON.stringify(choice.modelRef)} is not an available model.` });
+		prepareArguments(args) {
+			const input = args as Static<typeof Parameters>;
+			// Pi drops optional nulls before validation; an explicit override must be a string.
+			for (const field of ["model", "thinkingLevel"] as const) {
+				if (input?.[field] !== undefined && typeof input[field] !== "string") {
+					throw new Error(`${field}: expected a string.`);
 				}
 			}
-			if (!model) return result(role, { status: "failed", reason: "Select a model in the parent Pi, or configure one in subagent.json." });
-			const resolvedModel = `${model.provider}/${model.id}`;
-			const provider = model.provider;
-			const modelId = model.id;
-			const resolvedThinking = clampThinkingLevel(model, (choice.thinkingLevel ?? "medium") as ModelThinkingLevel);
-			const finish = (outcome: Outcome, worktree?: Worktree, candidate?: Candidate) =>
-				result(role, outcome, worktree, candidate, { model: resolvedModel, thinkingLevel: resolvedThinking });
-			if (signal?.aborted) return finish({ status: "cancelled", reason: "Cancelled before starting Pi." });
-			if (outstanding >= config.limits.maxTasks) {
-				return finish({ status: "failed", reason: `Too many unfinished subagent tasks (limit ${config.limits.maxTasks}); wait for one to finish.` });
-			}
-			outstanding++;
-			const controller = new AbortController();
-			const combined = AbortSignal.any([controller.signal, ...(signal ? [signal] : [])]);
-			active.add(controller);
-			let timedOut = false;
-			let timeout: ReturnType<typeof setTimeout> | undefined;
-			let slotHeld = false;
-			let worktree: Worktree | undefined;
-			let outcome: Outcome | undefined;
-			const publish = (phase: Phase, activity?: ChildActivity) => {
-				if (!onUpdate || combined.aborted) return;
-				const details: Progress = { role, status: phase === "queued" ? "queued" : "running", phase, model: resolvedModel, thinkingLevel: resolvedThinking, ...activity };
-				const usage = formatUsage(details.usage);
-				onUpdate({ content: [{ type: "text", text: `${role} · ${progressText(details)}${usage ? ` · ${usage}` : ""}` }], details });
-			};
-			try {
-				if (running < config.limits.maxConcurrency) {
-					running++;
-					slotHeld = true;
-				} else {
-					publish("queued");
-					slotHeld = await waitForSlot(combined);
-					if (!slotHeld) return finish({ status: "cancelled", reason: "Cancelled while waiting for a concurrency slot." });
-				}
-				if (combined.aborted) return finish({ status: "cancelled", reason: "Cancelled before starting Pi." });
-				timeout = setTimeout(() => { timedOut = true; controller.abort(new Error("Subagent task timed out.")); }, timeoutMs());
-				publish("preparing");
-				const auth = await waitForAbort(ctx.modelRegistry.getApiKeyAndHeaders(model), combined);
-				if (combined.aborted) return finish({ status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled before starting Pi." });
-				if (!auth.ok) {
-					const prefix = choice.modelRef ? `${configPath()}: roles.${role}.model ${JSON.stringify(choice.modelRef)}: ` : "";
-					return finish({ status: "failed", reason: `${prefix}${auth.error}` });
-				}
-				const agentDir = getAgentDir();
-				if (role === "implementer") {
-					publish("creating-worktree");
-					worktree = await createWorktree(ctx.cwd, agentDir, combined);
-				}
-				publish("child");
-				outcome = await runPi({
-					cwd: worktree?.path ?? ctx.cwd, toolBinDir: join(agentDir, "bin"), model, auth, thinkingLevel: resolvedThinking,
-					instruction: ROLES[role], task, writable: !!worktree, signal: combined,
-					onActivity: onUpdate ? (activity) => publish("child", activity) : undefined,
-				});
-				if (combined.aborted) {
-					return finish({ ...(outcome?.usage ? { usage: outcome.usage } : {}), status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled before creating a candidate commit." }, worktree);
-				}
-				let candidate: Candidate | undefined;
-				if (worktree && outcome.status === "completed") {
-					publish("creating-candidate");
-					candidate = await createCandidate(worktree, combined);
-				}
-				if (combined.aborted) {
-					return finish({ ...(outcome?.usage ? { usage: outcome.usage } : {}), status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled while creating a candidate commit." }, worktree, candidate);
-				}
-				if (worktree && outcome.status === "completed" && !candidate) outcome.reason = "No committable changes in the candidate worktree.";
-				return finish(outcome, worktree, candidate);
-			} catch (error) {
-				if (combined.aborted) return finish({ ...(outcome?.usage ? { usage: outcome.usage } : {}), status: timedOut ? "timed-out" : "cancelled", reason: timedOut ? "Subagent task timed out." : "Cancelled by the parent Pi session." }, worktree);
-				return finish({ ...(outcome?.usage ? { usage: outcome.usage } : {}), status: "failed", output: outcome?.output, reason: error instanceof Error ? error.message : String(error) }, worktree);
-			} finally {
-				if (timeout) clearTimeout(timeout);
-				active.delete(controller);
-				if (slotHeld) releaseSlot();
-				outstanding--;
-				if (outcome?.usage) {
-					const { cacheHitRate: _cacheHitRate, ...usage } = outcome.usage;
-					pi.appendUsage({ kind: "subagent", provider, model: modelId, usage, note: role });
-				}
-			}
+			return input;
+		},
+		execute(_id, args, signal, onUpdate, ctx) {
+			return executeTask(args, ctx, {
+				signal,
+				onUpdate: onUpdate && ((details) => onUpdate({
+					content: [{ type: "text", text: progressLine(details) }], details,
+				})),
+			});
 		},
 		renderResult(result, { expanded }, theme) {
 			const card = result.details;
 			if (!card?.status) return new Text(toDisplayText(result.content.find((c) => c.type === "text")?.text ?? ""), 0, 0);
-			if (isProgress(card)) {
-				const usage = formatUsage(card.usage);
-				return new Text(theme.fg("muted", `${card.role} · ${progressText(card)}${usage ? ` · ${usage}` : ""}`), 0, 0);
-			}
+			if (isProgress(card)) return new Text(theme.fg("muted", progressLine(card)), 0, 0);
 			const final = card as Result;
 			const status = theme.fg(final.status === "completed" ? "success" : "error", final.status);
 			const text = expanded ? [final.reason, final.output].filter(Boolean).join("\n") : (final.reason ?? final.output ?? "");

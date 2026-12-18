@@ -4,4 +4,4 @@
 
 **Considered Options**: 把子 Pi 的 `usage` 同时放进工具结果顶层，或只记录在父会话而不对外返回。前者会和 `pi.appendUsage()` 重复计入父会话统计；后者让 UI 和其他扩展无法读取单次子任务的消耗。进度只更新当前调用，不增加会话级汇总结构。
 
-**Consequences**: `details.usage` 和进度中的 `usage` 按调用独立返回，并行任务各自累计；父会话通过 `kind: "subagent"` 的 usage 条目统计总消耗。`cacheHitRate` 是按 Pi 的 `input` 不含缓存 token 语义派生的字段，不是 Pi 原生 usage 字段；没有可用 usage 时省略。模型名和思考档随进度及最终结果一起返回；未指定档位时按 Pi 默认档位 `medium` 计算并按模型能力收敛，返回实际生效档位。
+**Consequences**: `details.usage` 和进度中的 `usage` 按调用独立返回，并行任务各自累计；父会话通过 `kind: "subagent"` 的 usage 条目统计总消耗。`cacheHitRate` 是按 Pi 的 `input` 不含缓存 token 语义派生的字段，不是 Pi 原生 usage 字段；没有可用 usage 时省略。模型名和按模型能力收敛后的思考档随进度及最终结果一起返回。选择规则见[显式设置子任务默认值](0009-required-task-defaults.md)。

@@ -2,12 +2,14 @@
 
 本目录是扩展真源，`~/.pi/agent/extensions/subagent/` 是部署产物。只适配仓库 `.pi-version` 固定的 Pi 版本。通过校验和准备的 `subagent` 调用运行一个一次性 `pi --mode json -p --no-session` 子进程；没有 Supervisor、持久任务协议或自动交付。
 
-用户配置不放在本目录：角色模型/思考档和任务并发限制写在 `~/.pi/agent/subagent.json`（跟随 `PI_CODING_AGENT_DIR`）。这份文件是数据，不是产物，同步脚本不碰它；`config.ts` 是唯一读取它的地方。
+用户配置不放在本目录：子任务默认值、角色覆盖和并发限制写在 `~/.pi/agent/subagent.json`（跟随 `PI_CODING_AGENT_DIR`）。这份文件是数据，不是产物，同步脚本不碰它；读写与校验集中在 `config.ts`。
 
 | 文件 | 职责 |
 |---|---|
-| `index.ts` | 唯一公开工具 `subagent`；角色、模型选择、任务队列与并发限制、进度与结果、父会话取消 |
-| `config.ts` | 读取并严格校验 `~/.pi/agent/subagent.json`：内置角色模型/思考档与任务总数/并发限制 |
+| `index.ts` | 注册 `subagent` 工具和两个交互命令；共用角色分派、模型解析、任务队列、进度、结果与 usage 记账 |
+| `config.ts` | 严格校验、读取和保存 `subagent.json`；按字段解析模型和思考档的优先级 |
+| `commands.ts` | 子任务设置弹窗、手动派发确认和运行时取消界面 |
+| `task.ts` | 工具和手动入口共用的任务长度与文本校验 |
 | `runner.ts` | 生成临时模型配置、链接 Pi 管理的 `rg`/`fd`、派发子 Pi、从 JSON 事件提取动作、结果和 usage、终止进程组 |
 | `child-tools.ts` | 仅显式加载到子 Pi；注册受路径约束的文件工具，以 Pi 管理的 `rg`/`fd` 绝对路径搜索并排除 `.git`，用专用管道感知父进程退出 |
 | `worktree.ts` | 从已提交的父 `HEAD` 创建隔离工作区并保留候选 commit，不应用候选 |
@@ -15,6 +17,8 @@
 ## 默认界面
 
 扩展不定义 `renderCall` 或 `renderShell`，使用 Pi 默认调用头和外框。`renderResult` 读取 `details`：进度状态显示当前阶段、动作和 usage；终态时显示状态、角色、候选信息、模型和思考档（如果有）。折叠正文最多 240 字符，展开正文保留换行；usage 以输入、输出和缓存命中率显示。没有结构化状态时回退到文本 `content`。这只影响渲染，不改变事件或父模型收到的结果。
+
+手动 `/subagent` 在弹窗显示进度，不发出工具调用事件；终态作为 `customType: "subagent-result"` 的父会话消息加入上下文，不启动新模型轮次、不附带进度轨迹。
 
 ## 进度数据接口
 
@@ -43,7 +47,7 @@
 排队中的快照为 `{ "role": "scout", "status": "queued", "phase": "queued" }`；取得槽位后状态变为 `running`。
 
 - `status`：进度快照为 `queued` 或 `running`；最终结果为 `completed`、`failed`、`cancelled` 或 `timed-out`。
-- `model` 和 `thinkingLevel`：本次子任务使用的模型标识和实际生效的思考档（按模型能力收敛）；配置了模型但未指定档位时按 Pi 默认档位 `medium` 计算并收敛。
+- `model` 和 `thinkingLevel`：本次子任务使用的模型标识和实际生效的思考档。两项分别按本次任务覆盖、角色配置、子任务默认值的优先级解析，再按所选模型支持的档位收敛。
 - `usage?`：所有 assistant 消息的累计 usage；进度中随子 Pi 事件实时更新，最终结果中为整次子任务汇总。包含 `input`（未缓存输入 token）、`output`、`cacheRead`、`cacheWrite`、`totalTokens`、`cost` 和派生的 `cacheHitRate`（0–1）；总输入为 `input + cacheRead + cacheWrite`；没有可用 usage 时省略。
 - `phase`：`queued`（等待并发槽位）、`preparing`（准备与认证）、`creating-worktree`、`child`（子 Pi 启动或运行）、`creating-candidate`。
 - `current?`：当前尚未结束的文件工具调用（`{ tool, target? }`）；并发时取最近开始且仍未结束的一项。Pi 在工具预检查前发出开始事件，因此该字段不表示操作已经通过校验。

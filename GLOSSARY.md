@@ -23,6 +23,9 @@
 定义 **Delegated Task** 的职责、文件工具和工作区权限的命名角色。角色集由扩展固定；用户只能为其指定模型和思考档，不能新增角色或改工具。
 _Avoid_: Model Provider
 
+**Task Defaults**:
+用户为所有 **Delegated Task** 设定的默认模型和思考档，不属于任何单个 **Role Profile**，也不同于父 Pi 当前的选择。
+
 **Run Workspace**:
 编码任务专有的工作区；它与父工作区隔离，并从已提交的 **Base State** 出发。
 _Avoid_: 主工作区

@@ -12,10 +12,14 @@ pi --no-extensions -e "$PWD/extensions/subagent/index.ts"
 
 不要在同一个 Pi 中同时加载仓库版本和已部署的同名 `subagent`。
 
-工具接受必填的 `task`（非空、最多 16,000 字符且不含 NUL）和可选的 `role`（默认 `scout`）：
+- **首次使用：** 运行 `/subagent-set`，从 Pi 的可用聊天模型中选一个共享默认模型，再选该模型支持的思考档。弹窗显示五个角色及各自的模型和思考档，可保留继承或单独覆盖。用方向键移动、`Enter` 确认，模型列表可以键入筛选；模型只支持 `off` 时，角色和手动任务可用 `Tab` 切换继承或显式覆盖。选「Save settings」才保存，`Esc` 返回或退出。父 Pi 当前值只用于首次预选。
+- **手动运行：** 父 Pi 空闲时输入 `/subagent`，选择角色、输入任务并确认；也可直接输入 `/subagent 找出会话保存入口`。可以只改本次模型和思考档，运行后按 `Esc` 只取消这次子任务。最终报告加入当前父会话，不自动触发父模型回复；全新的会话按 Pi 原有规则到第一条普通用户或助手消息才写入磁盘。
+- **非交互使用：** 先在下方配置文件中填写 `defaults`，再使用 `subagent` 工具；不会弹窗。
+
+工具接受必填的 `task`（非空、最多 16,000 字符且不含 NUL），以及可选的 `role`（默认 `scout`）、`model` 和 `thinkingLevel`：
 
 ```json
-{"role":"scout","task":"找出会话保存的入口，列出相关文件"}
+{"role":"scout","task":"找出会话保存的入口，列出相关文件","model":"provider/model-id","thinkingLevel":"low"}
 ```
 
 | 角色 | 工作方式 |
@@ -48,6 +52,7 @@ pi --no-extensions -e "$PWD/extensions/subagent/index.ts"
 
 ```json
 {
+  "defaults": { "model": "provider/model-id", "thinkingLevel": "low" },
   "roles": {
     "reviewer": { "model": "provider/model-id", "thinkingLevel": "high" },
     "scout":    { "thinkingLevel": "low" }
@@ -59,16 +64,16 @@ pi --no-extensions -e "$PWD/extensions/subagent/index.ts"
 }
 ```
 
-- 文件不存在或为空时，所有角色继承主 Pi 的模型和思考档。
-- `model` 必须是 `provider/model-id`，通过主 Pi 的模型 Registry 解析；找不到模型或没有凭据就在启动子进程前失败。
-- 配置了模型但没写 `thinkingLevel` 时，不继承父级档位，按 Pi 默认档位 `medium` 计算并收敛到所选模型支持的档位。
-- 只写 `thinkingLevel` 而不写 `model` 时，模型仍继承主 Pi，只改档位。
+- `defaults.model` 和 `defaults.thinkingLevel` 都必须设置。文件缺失或有效配置没有 `defaults` 时，只提示设置，不启动子任务。`/subagent-set` 保存时保留已有角色覆盖和并发限制；空白或损坏的文件会明确报错，不会自动重置。
+- `model` 和 `thinkingLevel` 各自按 **本次任务覆盖 → 角色配置 → 子任务默认值** 回退。父 Pi 之后切换模型或思考档不影响已保存的默认值。
+- `model` 必须是 `provider/model-id`。只校验本次选中的模型及其凭据：不存在或没有凭据时，在启动子进程前报错，不回退。
+- `thinkingLevel` 可选 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。选出的档位会按最终模型的能力收敛；不支持思考的模型使用 `off`。
 - `limits.maxTasks` 是未结束任务总数上限，`limits.maxConcurrency` 是同时运行数上限；默认分别为 6 和 3，必须为正整数且并发数不能超过总数。
 - 未知键、未知角色、格式错误会让这次调用明确失败，不会被静默忽略；配置在每次调用时读取，改完下一次调用即生效，不需要 `/reload`。
 
 ## 执行与收尾
 
-- 父 Pi 直接启动 `pi --mode json -p --no-session`。子 Pi 默认使用当前模型和 thinking level，也可由上面的配置按角色覆盖；父 Pi 的模型 Registry 解析本次请求的凭据，传入子进程环境。不会复制完整认证库、OAuth refresh token、父会话或扩展配置。只在外部扩展里注册的自定义模型传输不在支持范围内。
+- 父 Pi 直接启动 `pi --mode json -p --no-session`。子 Pi 使用上面规则选出的模型和思考档；父 Pi 的模型 Registry 解析本次请求的凭据，传入子进程环境。不会复制完整认证库、OAuth refresh token、父会话或扩展配置。只在外部扩展里注册的自定义模型传输不在支持范围内。
 - 子 Pi 使用临时配置目录和临时启动目录，禁用 ambient 扩展、MCP、技能、模板和项目上下文；这样 Pi 的启动迁移也不会触碰父项目配置。所有角色都可用受约束的 `read`、`grep`、`find`、`ls`，只有 `implementer` 可用 `edit`、`write`；`grep`/`find` 使用父 Pi agent directory 的 Pi 管理版 `rg`、`fd` 的精确路径，子 agent 缺少其中任一个时明确失败，不回退到 `PATH`。搜索参数显式排除 `.git`，搜索工具默认不跟随符号链接。没有 shell 工具，子进程使用受限 `PATH`，worktree Git 调用使用固定系统路径和隔离的全局 Git 配置。这些工具和进程策略不是 OS 沙箱。
 - 父 Pi 的取消信号会结束工具对认证结果的等待、终止正在运行的 Git 操作和子进程组；Pi 的认证 API 不提供取消信号，因此内部认证若已启动可能在后台完成。默认 90 秒总时限（可设 `PI_SUBAGENT_RUN_TIMEOUT_MS`），覆盖认证、worktree 创建、模型运行和候选提交。父进程突然退出时，子 Pi 从专用管道的 EOF 收到关闭信号。没有后台重试或持久子会话。
 - 正常收尾时清理临时配置。新建的编码 worktree 留给用户检查或取回变更，包括失败后的部分成果。确认不需要时，用户可用 `git worktree remove <路径>`；不会自动删除旧系统的任务数据或 worktree。
@@ -80,10 +85,10 @@ bash scripts/check-pi-version.sh
 bash tests/run.sh
 ```
 
-测试使用真实 Pi 父子进程、本地确定性模型与 Pi 搜索工具 fixture、临时 Git 仓库，不访问在线模型。覆盖只读派发、工具隔离、搜索排除 Git 元数据、角色模型配置、并发排队与取消、实时进度与结果替换、usage 与父会话统计、超时、父进程退出和候选 commit。`bash scripts/sync-to-live.sh` 只报告差异；指定 `--apply` 且有差异时才同步，并在存在已部署的 `index.ts` 时先备份。从旧 Supervisor 版切换前，先结束旧版后台任务；前台版不会接管或清理它们。
+测试使用真实 Pi 父子进程、本地确定性模型与 Pi 搜索工具 fixture、临时 Git 仓库，不访问在线模型。覆盖首次设置、手动运行、工具隔离、模型与思考档覆盖、并发与取消、实时进度、usage、父进程退出和候选 commit。终端键盘用例在 Linux 上使用 util-linux 的 `script`。`bash scripts/sync-to-live.sh` 只报告差异；指定 `--apply` 且有差异时才同步，并在存在已部署的 `index.ts` 时先备份。从旧 Supervisor 版切换前，先结束旧版后台任务；前台版不会接管或清理它们。
 
 - [架构决策：前台子任务](docs/adr/0004-foreground-subagents.md)
-- [架构决策：角色模型配置](docs/adr/0005-role-model-config.md)
+- [架构决策：显式设置子任务默认值](docs/adr/0009-required-task-defaults.md)
 - [架构决策：有界并行与逐调用结果](docs/adr/0006-bounded-parallel-subagents.md)
 - [架构决策：子任务 usage 与父会话统计](docs/adr/0007-subagent-usage.md)
 - [维护与文件布局](extensions/subagent/SOURCE.md)

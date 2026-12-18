@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 /**
  * 用户配置包含角色模型/思考档和任务并发限制。
@@ -11,13 +12,21 @@ import { readFileSync } from "node:fs";
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type SubagentThinkingLevel = (typeof THINKING_LEVELS)[number];
 
-export type RoleSelection = { model?: string; thinkingLevel?: SubagentThinkingLevel };
+export function isThinkingLevel(value: unknown): value is SubagentThinkingLevel {
+	return typeof value === "string" && (THINKING_LEVELS as readonly string[]).includes(value);
+}
+
+type ModelRef = { ref: string; provider: string; modelId: string };
+export type RoleSelection = { model?: ModelRef; thinkingLevel?: SubagentThinkingLevel };
+export type TaskDefaults = Required<RoleSelection>;
 export type Limits = { maxTasks: number; maxConcurrency: number };
-export type SubagentConfig = { roles: Record<string, RoleSelection>; limits: Limits };
+export type SubagentConfig = { defaults?: TaskDefaults; roles: Record<string, RoleSelection>; limits: Limits };
+type ConfigSnapshot = { config: SubagentConfig; text: string | undefined };
+export const SETUP_REQUIRED = "Configure subagent defaults with /subagent-set, or set defaults.model and defaults.thinkingLevel in subagent.json.";
 
 export const DEFAULT_LIMITS: Limits = { maxTasks: 6, maxConcurrency: 3 };
 
-const TOP_KEYS = new Set(["roles", "limits"]);
+const TOP_KEYS = new Set(["defaults", "roles", "limits"]);
 const ENTRY_KEYS = new Set(["model", "thinkingLevel"]);
 const LIMIT_KEYS = new Set(["maxTasks", "maxConcurrency"]);
 
@@ -32,9 +41,29 @@ function fail(source: string, where: string, detail: string): never {
 	throw new ConfigError(`${source}${where ? `: ${where}` : ""}: ${detail}`);
 }
 
+function parseSelection(entry: unknown, source: string, where: string): RoleSelection {
+	if (!isRecord(entry)) fail(source, where, 'expected an object with "model" or "thinkingLevel"');
+	for (const key of Object.keys(entry)) {
+		if (!ENTRY_KEYS.has(key)) fail(source, `${where}.${key}`, `unknown key (allowed: ${[...ENTRY_KEYS].join(", ")})`);
+	}
+	const selection: RoleSelection = {};
+	if (entry.model !== undefined) {
+		if (typeof entry.model !== "string") fail(source, `${where}.model`, 'expected a string like "provider/model-id"');
+		const model = parseModelRef(entry.model);
+		if (model === undefined) fail(source, `${where}.model`, `expected "provider/model-id", got ${JSON.stringify(entry.model)}`);
+		selection.model = model;
+	}
+	if (entry.thinkingLevel !== undefined) {
+		if (!isThinkingLevel(entry.thinkingLevel)) {
+			fail(source, `${where}.thinkingLevel`, `expected one of ${THINKING_LEVELS.join(", ")}`);
+		}
+		selection.thinkingLevel = entry.thinkingLevel;
+	}
+	return selection;
+}
+
 /** 解析并严格校验配置文本。任何不认识的键、角色或格式都直接失败，不静默忽略。 */
 export function parseSubagentConfig(text: string, knownRoles: readonly string[], source: string): SubagentConfig {
-	if (text.trim() === "") return { roles: {}, limits: { ...DEFAULT_LIMITS } };
 	let raw: unknown;
 	try {
 		raw = JSON.parse(text);
@@ -44,6 +73,13 @@ export function parseSubagentConfig(text: string, knownRoles: readonly string[],
 	if (!isRecord(raw)) fail(source, "", "expected a JSON object");
 	for (const key of Object.keys(raw)) {
 		if (!TOP_KEYS.has(key)) fail(source, key, `unknown key (allowed: ${[...TOP_KEYS].join(", ")})`);
+	}
+	let defaults: TaskDefaults | undefined;
+	if (raw.defaults !== undefined) {
+		const { model, thinkingLevel } = parseSelection(raw.defaults, source, "defaults");
+		if (!model) fail(source, "defaults.model", 'required (expected "provider/model-id")');
+		if (!thinkingLevel) fail(source, "defaults.thinkingLevel", "required");
+		defaults = { model, thinkingLevel };
 	}
 	const rolesRaw = raw.roles;
 	const roles: Record<string, RoleSelection> = {};
@@ -66,73 +102,69 @@ export function parseSubagentConfig(text: string, knownRoles: readonly string[],
 			fail(source, "limits.maxConcurrency", "must not exceed limits.maxTasks");
 		}
 	}
-	if (rolesRaw === undefined) return { roles, limits };
+	const config = { ...(defaults ? { defaults } : {}), roles, limits };
+	if (rolesRaw === undefined) return config;
 	if (!isRecord(rolesRaw)) fail(source, "roles", "expected an object");
 	for (const [role, entry] of Object.entries(rolesRaw)) {
 		const where = `roles.${role}`;
 		if (!knownRoles.includes(role)) fail(source, where, `unknown role (built-in roles: ${knownRoles.join(", ")})`);
-		if (!isRecord(entry)) fail(source, where, 'expected an object with "model" or "thinkingLevel"');
-		for (const key of Object.keys(entry)) {
-			if (!ENTRY_KEYS.has(key)) fail(source, `${where}.${key}`, `unknown key (allowed: ${[...ENTRY_KEYS].join(", ")})`);
-		}
-		const selection: RoleSelection = {};
-		if (entry.model !== undefined) {
-			if (typeof entry.model !== "string") fail(source, `${where}.model`, 'expected a string like "provider/model-id"');
-			const ref = entry.model.trim();
-			const slash = ref.indexOf("/");
-			if (slash <= 0 || slash === ref.length - 1) {
-				fail(source, `${where}.model`, `expected "provider/model-id", got ${JSON.stringify(entry.model)}`);
-			}
-			selection.model = ref;
-		}
-		if (entry.thinkingLevel !== undefined) {
-			if (typeof entry.thinkingLevel !== "string" || !(THINKING_LEVELS as readonly string[]).includes(entry.thinkingLevel)) {
-				fail(source, `${where}.thinkingLevel`, `expected one of ${THINKING_LEVELS.join(", ")}`);
-			}
-			selection.thinkingLevel = entry.thinkingLevel as SubagentThinkingLevel;
-		}
+		const selection = parseSelection(entry, source, where);
 		if (selection.model === undefined && selection.thinkingLevel === undefined) {
 			fail(source, where, 'expected at least one of "model" or "thinkingLevel"');
 		}
 		roles[role] = selection;
 	}
-	return { roles, limits };
+	return config;
 }
 
-/** 读取配置文件；文件不存在等价于"全部继承主 Pi"和默认并发限制，不是错误。 */
-export function loadSubagentConfig(path: string, knownRoles: readonly string[]): SubagentConfig {
-	let text: string;
+function readConfigText(path: string): string | undefined {
 	try {
-		text = readFileSync(path, "utf8");
+		return readFileSync(path, "utf8");
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { roles: {}, limits: { ...DEFAULT_LIMITS } };
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
 		fail(path, "", `cannot read (${error instanceof Error ? error.message : String(error)})`);
 	}
-	return parseSubagentConfig(text, knownRoles, path);
 }
 
-export function splitModelRef(ref: string): { provider: string; modelId: string } {
-	const slash = ref.indexOf("/");
-	return { provider: ref.slice(0, slash), modelId: ref.slice(slash + 1) };
+export function readConfigSnapshot(path: string, knownRoles: readonly string[]): ConfigSnapshot {
+	const text = readConfigText(path);
+	return { text, config: parseSubagentConfig(text ?? "{}", knownRoles, path) };
 }
 
-/**
- * 决定这次调用用什么模型、什么思考档。
- *
- * - 没配置：完全继承主 Pi（模型 + 档位）。
- * - 配置了模型：没写档位就不传父档位，由子 Pi 按所选模型决定默认值，
- *   避免把上一个模型的 `high` 强行传给不支持的模型。
- * - 只配了档位：模型仍继承主 Pi，只改档位。
- */
-export function resolveChoice(
-	selection: RoleSelection | undefined,
-	parentThinking: string | undefined,
-): { modelRef?: string; thinkingLevel?: string } {
-	if (!selection) return { thinkingLevel: parentThinking };
-	if (selection.model) {
-		return selection.thinkingLevel === undefined
-			? { modelRef: selection.model }
-			: { modelRef: selection.model, thinkingLevel: selection.thinkingLevel };
+export function loadSubagentConfig(path: string, knownRoles: readonly string[]): SubagentConfig {
+	return readConfigSnapshot(path, knownRoles).config;
+}
+
+export function saveSubagentConfig(path: string, config: SubagentConfig & { defaults: TaskDefaults }, previousText: string | undefined) {
+	const serialize = ({ model, thinkingLevel }: RoleSelection) => ({ model: model?.ref, thinkingLevel });
+	const text = JSON.stringify({
+		defaults: serialize(config.defaults),
+		roles: Object.fromEntries(Object.entries(config.roles).map(([role, selection]) => [role, serialize(selection)])),
+		limits: config.limits,
+	}, null, 2) + "\n";
+	const tmp = mkdtempSync(join(dirname(path), ".subagent-config-"));
+	try {
+		const draft = join(tmp, "subagent.json");
+		writeFileSync(draft, text, { mode: 0o600 });
+		if (readConfigText(path) !== previousText) fail(path, "", "changed since the editor was opened; reopen /subagent-set.");
+		renameSync(draft, path);
+	} finally {
+		rmSync(tmp, { recursive: true, force: true });
 	}
-	return { thinkingLevel: selection.thinkingLevel ?? parentThinking };
+}
+
+export function parseModelRef(value: unknown): ModelRef | undefined {
+	if (typeof value !== "string") return undefined;
+	const ref = value.trim();
+	const slash = ref.indexOf("/");
+	if (slash <= 0 || slash === ref.length - 1) return undefined;
+	return { ref, provider: ref.slice(0, slash), modelId: ref.slice(slash + 1) };
+}
+
+/** 两个字段分别回退。 */
+export function resolveChoice(override: RoleSelection, selection: RoleSelection | undefined, defaults: TaskDefaults) {
+	return {
+		modelRef: override.model ?? selection?.model ?? defaults.model,
+		thinkingLevel: override.thinkingLevel ?? selection?.thinkingLevel ?? defaults.thinkingLevel,
+	};
 }

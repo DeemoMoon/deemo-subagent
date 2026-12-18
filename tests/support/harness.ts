@@ -123,10 +123,10 @@ export function writePiSearchFixtures(agentDir: string): void {
 	}
 }
 
-export function writeModelsConfig(agentDir: string, baseUrl: string) {
+export function writeModelsConfig(agentDir: string, baseUrl: string, { reasoning = false } = {}) {
 	writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: {
-		testfixture: { api: "openai-completions", baseUrl, apiKey: "fixture-key", models: [MODEL] },
-		otherfixture: { api: "openai-completions", baseUrl, apiKey: "fixture-key", models: [{ ...MODEL, id: "other-model", name: "Other Fixture" }] },
+		testfixture: { api: "openai-completions", baseUrl, apiKey: "fixture-key", models: [{ ...MODEL, reasoning }] },
+		otherfixture: { api: "openai-completions", baseUrl, apiKey: "fixture-key", models: [{ ...MODEL, id: "other-model", name: "Other Fixture", reasoning }] },
 	} }));
 }
 
@@ -150,6 +150,7 @@ export function loadExtension() {
 	const usageRecords: any[] = [];
 	subagent({
 		registerTool: (tool: ToolDefinition<any, any>) => tools.set(tool.name, tool),
+		registerCommand: () => {},
 		on: () => () => {},
 		appendUsage: (record: any) => usageRecords.push(record),
 	} as unknown as ExtensionAPI);
