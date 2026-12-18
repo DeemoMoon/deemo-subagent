@@ -16,7 +16,7 @@ const down = "\x1b[B";
 const esc = "\x1b";
 const setupHint = "Configure subagent defaults with /subagent-set";
 
-async function terminal(t: TestContext, respond: ModelResponder, { cols = 120, otherModelId = "other-model" } = {}) {
+async function terminal(t: TestContext, respond: ModelResponder, { cols = 120, rows = 38, otherModelId = "other-model", thinking }: { cols?: number; rows?: number; otherModelId?: string; thinking?: string } = {}) {
 	const temp = createTempTracker();
 	const agentDir = temp.dir("subagent-tui-agent-");
 	const cwd = temp.dir("subagent-tui-workspace-");
@@ -29,9 +29,9 @@ async function terminal(t: TestContext, respond: ModelResponder, { cols = 120, o
 	writePiSearchFixtures(agentDir);
 	const config = join(agentDir, "subagent.json");
 	const child = spawn("script", ["-qefc", [
-		`stty cols ${cols} rows 38; exec pi --no-extensions --no-skills --no-mcp --no-context-files --no-approve --offline`,
+		`stty cols ${cols} rows ${rows}; exec pi --no-extensions --no-skills --no-mcp --no-context-files --no-approve --offline`,
 		'--agent-dir "$PI_CODING_AGENT_DIR" --extension "$SUBAGENT_TEST_EXTENSION"',
-		"--provider testfixture --model tracer-model --models testfixture/tracer-model",
+		`--provider testfixture --model tracer-model --models testfixture/tracer-model${thinking ? ` --thinking ${thinking}` : ""}`,
 	].join(" "), "/dev/null"], {
 		cwd, env: { ...process.env, HOME: cwd, TERM: "xterm-256color", PI_CODING_AGENT_DIR: agentDir,
 			SUBAGENT_TEST_EXTENSION: fileURLToPath(new URL("../extensions/subagent/index.ts", import.meta.url)) },
@@ -76,7 +76,7 @@ function sessionEntries(agentDir: string) {
 		.flatMap((entry) => readFileSync(join(dir, entry), "utf8").trim().split("\n").map((line) => JSON.parse(line)));
 }
 
-test("真实 TUI 提示首次设置、用键盘补齐配置并保留角色、并发和时限", tuiTest, async (t) => {
+test("真实 TUI 用带边框的设置面板补齐配置并保留角色、并发和时限", tuiTest, async (t) => {
 	const pi = await terminal(t, (_body, { writeText }) => writeText("unexpected request"));
 	await pi.waitFor(setupHint);
 	assert.equal(existsSync(pi.config), false);
@@ -86,11 +86,18 @@ test("真实 TUI 提示首次设置、用键盘补齐配置并保留角色、并
 		timeouts: { maxRunMs: 600_000 },
 	};
 	writeFile(pi.config, JSON.stringify(legacy));
-	await pi.step(`/subagent-set${enter}`, "Shared defaults · not set");
-	await pi.step(enter, "Shared defaults · Model");
+	const opened = pi.mark();
+	await pi.step(`/subagent-set${enter}`, "╭─ 子任务设置 · /subagent-set");
+	assert.match(pi.textSince(opened), /› 模型\s+未设置 · Enter 选择/);
+	assert.match(pi.textSince(opened), /╰.*↑↓ 移动 · Enter 编辑\/保存 · Esc 退出/);
+	await pi.step(enter, "筛选:");
 	await pi.step("otherfixture", "otherfixture/other-model");
-	await pi.step(enter, "Shared defaults · Thinking · otherfixture/other-model");
-	await pi.step(enter, "Shared defaults · otherfixture/other-model · off");
+	await pi.step(enter, "otherfixture/other-model");
+	await delay(80);
+	await pi.step(down, "› 思考档");
+	await pi.step(enter, "off");
+	await pi.step(enter, "off");
+	await delay(80);
 	assert.deepEqual(JSON.parse(readFileSync(pi.config, "utf8")), legacy, "draft changes must not write the file");
 	await pi.step(down.repeat(6) + enter, "Subagent settings saved.");
 	assert.deepEqual(JSON.parse(readFileSync(pi.config, "utf8")), {
@@ -110,21 +117,95 @@ test("真实 TUI 在窄终端显示长模型与思考档，无推理模型可切
 
 	const defaults = { model: `otherfixture/${otherModelId}`, thinkingLevel: "off" };
 	writeFile(pi.config, JSON.stringify({ defaults }));
-	await pi.step(`/subagent-set${enter}`, "off (inherit)");
-	await pi.step(down + enter, "scout · Model");
-	const thinking = pi.mark();
-	await pi.step(enter, "off (inherit)");
-	assert.doesNotMatch(pi.textSince(thinking), /Inherit thinking \(off\)/);
+	const opened = pi.mark();
+	await pi.step(`/subagent-set${enter}`, "╭─ 子任务设置 · /subagent-set");
+	assert.match(pi.textSince(opened), /otherfixture\/example-org\/very-long-catalog-model-identifier-for-local-/);
+	assert.match(pi.textSince(opened), /testing-20261217-v1 ›/);
+	await pi.step(down.repeat(2) + enter, "子任务设置 · scout");
+	await pi.step(enter, "继承模型");
+	pi.send(enter);
+	await delay(80);
+	await pi.step(down + enter, "off (inherit)");
+	assert.doesNotMatch(pi.textSince(opened), /继承思考档 \(off\)/);
 	await pi.step("\t", "off (override)");
-	await pi.step(enter, "Subagent settings");
+	pi.send(enter);
+	await delay(80);
+	await pi.step(esc, "╭─ 子任务设置 · /subagent-set");
 	await pi.step(down.repeat(5) + enter, "Subagent settings saved.");
 	assert.deepEqual(JSON.parse(readFileSync(pi.config, "utf8")).roles, { scout: { thinkingLevel: "off" } });
 
-	await pi.step(`/subagent Inspect the fixture${enter}`, "Subagent · Role");
 	const preview = pi.mark();
-	await pi.step(enter, "Run task");
-	assert.match(pi.textSince(preview), /off \(inherit\)/);
+	await pi.step(`/subagent Inspect the fixture${enter}`, "╭─ 手动派发 · /subagent");
+	assert.match(pi.textSince(preview), /off（角色覆盖）/);
 	assert.equal(pi.model.requests.length, 0, "preview does not start a task");
+});
+
+test("真实 TUI 只改模型不会改写已保存的思考档", tuiTest, async (t) => {
+	const pi = await terminal(t, (_body, { writeText }) => writeText("unexpected request"));
+	await pi.waitFor(setupHint);
+	writeFile(pi.config, JSON.stringify({
+		defaults: { model: "testfixture/tracer-model", thinkingLevel: "high" },
+		roles: { scout: { model: "testfixture/tracer-model", thinkingLevel: "high" } },
+	}));
+	await pi.step(`/subagent-set${enter}`, "╭─ 子任务设置 · /subagent-set");
+	await pi.step(enter, "筛选:");
+	await pi.step("otherfixture", "otherfixture/other-model");
+	await pi.step(enter, "otherfixture/other-model");
+	await delay(80);
+	await pi.step(down.repeat(2) + enter, "子任务设置 · scout");
+	await pi.step(enter, "筛选:");
+	await pi.step("otherfixture", "继承模型");
+	await pi.step(down, "› otherfixture/other-model");
+	pi.send(enter);
+	await delay(80);
+	await pi.step(esc, "╭─ 子任务设置 · /subagent-set");
+	await pi.step(down.repeat(5) + enter, "Subagent settings saved.");
+	const saved = JSON.parse(readFileSync(pi.config, "utf8"));
+	assert.equal(saved.defaults.model, "otherfixture/other-model");
+	assert.equal(saved.defaults.thinkingLevel, "high");
+	assert.equal(saved.roles.scout.model, "otherfixture/other-model");
+	assert.equal(saved.roles.scout.thinkingLevel, "high");
+	await pi.quit();
+});
+
+test("真实 TUI 首次设置预选父 Pi 的思考档", tuiTest, async (t) => {
+	const pi = await terminal(t, (_body, { writeText }) => writeText("unexpected request"), { thinking: "high" });
+	await pi.waitFor(setupHint);
+	await pi.step(`/subagent-set${enter}`, "╭─ 子任务设置 · /subagent-set");
+	await pi.step(enter, "筛选:");
+	pi.send(enter);
+	await delay(80);
+	await pi.step(down + enter, "› high");
+	pi.send(enter);
+	await delay(80);
+	await pi.step(down.repeat(6) + enter, "Subagent settings saved.");
+	assert.deepEqual(JSON.parse(readFileSync(pi.config, "utf8")).defaults, { model: "testfixture/tracer-model", thinkingLevel: "high" });
+	await pi.quit();
+});
+
+test("真实 TUI 短终端显示空任务错误且运行卡可滚动到用量", tuiTest, async (t) => {
+	let requests = 0;
+	const pi = await terminal(t, (_body, { callTool, res }) => {
+		if (++requests === 1) callTool("ls", { path: "." });
+		else res.flushHeaders();
+	}, { cols: 76, rows: 9 });
+	await pi.waitFor(setupHint);
+	writeFile(pi.config, JSON.stringify({ defaults: { model: "otherfixture/other-model", thinkingLevel: "off" } }));
+	await pi.step(`/subagent${enter}`, "╭─ 手动派发 · /subagent");
+	await pi.step(down.repeat(4), "› 开始运行");
+	await pi.step(enter, "Provide a nonempty task");
+	assert.equal(pi.model.requests.length, 0);
+	pi.send(esc);
+	await delay(120);
+	await pi.step(`/subagent Inspect a file${enter}`, "╭─ 手动派发 · /subagent");
+	await pi.step(down.repeat(4) + enter, "╭─ 子任务运行中");
+	await pi.waitFor("最近 ls");
+	const until = Date.now() + 2_200;
+	while (requests < 2 && Date.now() < until) await delay(20);
+	assert.equal(requests, 2);
+	await pi.step(down.repeat(3), "缓存命中 0%");
+	await pi.step(esc, "Cancelled by the parent Pi session.");
+	await pi.quit();
 });
 
 test("真实 TUI 手动独立派发、记录结果与 usage，并用 Esc 取消下一次子任务", tuiTest, async (t) => {
@@ -140,20 +221,22 @@ test("真实 TUI 手动独立派发、记录结果与 usage，并用 Esc 取消�
 	await pi.waitFor(setupHint);
 	const before = JSON.stringify({ defaults: { model: "otherfixture/other-model", thinkingLevel: "off" } });
 	writeFile(pi.config, before);
-	await pi.step(`/subagent Read the local fixture${enter}`, "Subagent · Role");
-	await pi.step(enter, "Run task");
-	await pi.step(down.repeat(2) + enter, "scout · Model");
+	const opened = pi.mark();
+	await pi.step(`/subagent Read the local fixture${enter}`, "╭─ 手动派发 · /subagent");
+	assert.match(pi.textSince(opened), /› 角色\s+scout/);
+	assert.match(pi.textSince(opened), /otherfixture\/other-model（继承）/);
+	await pi.step(down + enter, "筛选:");
 	await pi.step("tracer-model", "testfixture/tracer-model");
-	await pi.step(enter, "scout · Thinking · testfixture/tracer-model");
-	await pi.step(down.repeat(3) + enter, "Subagent · scout · testfixture/tracer-model · low");
-	await pi.step(enter, "manual child report");
+	await pi.step(enter, "testfixture/tracer-model");
+	await delay(80);
+	await pi.step(down + enter, "继承思考档 (off)");
+	await pi.step(down.repeat(3) + enter, "low（本次覆盖）");
+	await pi.step(down.repeat(2) + enter, "manual child report");
 	assert.deepEqual(pi.model.requests.map(({ model, reasoning_effort }) => [model, reasoning_effort]), [["tracer-model", "low"]]);
 	assert.equal(readFileSync(pi.config, "utf8"), before);
 
-	await pi.step(`/subagent${enter}`, "Subagent · Role");
-	await pi.step(enter, "Task for scout");
-	await pi.step(`Wait for cancellation${enter}`, "Run task");
-	await pi.step(enter, "Waiting for child Pi");
+	await pi.step(`/subagent Wait for cancellation${enter}`, "╭─ 手动派发 · /subagent");
+	await pi.step(down.repeat(4) + enter, "╭─ 子任务运行中");
 	const until = Date.now() + 3_500;
 	while (requestCount < 2 && Date.now() < until) await delay(20);
 	assert.equal(requestCount, 2);
@@ -178,6 +261,22 @@ test("真实 TUI 手动独立派发、记录结果与 usage，并用 Esc 取消�
 	assert.equal(manual[1].details.status, "cancelled");
 });
 
+test("真实 TUI 手动派发在面板内编辑任务并保留角色选择", tuiTest, async (t) => {
+	const pi = await terminal(t, (_body, { writeText }) => writeText("edited task report"));
+	await pi.waitFor(setupHint);
+	writeFile(pi.config, JSON.stringify({ defaults: { model: "otherfixture/other-model", thinkingLevel: "off" } }));
+	await pi.step(`/subagent${enter}`, "╭─ 手动派发 · /subagent");
+	await pi.step(enter, "planner");
+	await pi.step(down.repeat(2) + enter, "reviewer");
+	await delay(80);
+	await pi.step(down.repeat(3) + enter, "Task for reviewer");
+	await pi.step(`Edited task${enter}`, "╭─ 手动派发 · /subagent");
+	await pi.step(down + enter, "edited task report");
+	assert.equal(pi.model.requests.length, 1);
+	assert.match(JSON.stringify(pi.model.requests[0].messages), /Edited task/);
+	await pi.quit();
+});
+
 test("真实 TUI 手动任务超时后保留部分正文，父会话只记一次 usage", tuiTest, async (t) => {
 	let requests = 0;
 	const pi = await terminal(t, (_body, { callTool, writeDelta, writeText }) => {
@@ -192,9 +291,9 @@ test("真实 TUI 手动任务超时后保留部分正文，父会话只记一次
 		defaults: { model: "testfixture/tracer-model", thinkingLevel: "off" },
 		timeouts: { idleMs: 1_250, maxRunMs: 6_000 },
 	}));
-	await pi.step(`/subagent Inspect the fixture${enter}`, "Subagent · Role");
-	await pi.step(enter, "Run task");
-	await pi.step(enter, "Manual partial report.");
+	await pi.step(`/subagent Inspect the fixture${enter}`, "╭─ 手动派发 · /subagent");
+	await pi.step(down.repeat(4) + enter, "╭─ 子任务运行中");
+	await pi.waitFor("Manual partial report.");
 	assert.equal(pi.model.requests.length, 2, "a timeout result must not trigger a parent turn");
 	await pi.step(`Summarize the previous report${enter}`, "Parent received the report.");
 	assert.match(JSON.stringify(pi.model.requests[2].messages), /Partial output:.*Manual partial report\./);

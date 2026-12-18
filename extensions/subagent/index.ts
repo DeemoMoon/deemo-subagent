@@ -132,7 +132,7 @@ export default function subagent(pi: ExtensionAPI) {
 	});
 
 	async function executeTask(
-		{ role = "scout", task, model: modelOverride, thinkingLevel }: Static<typeof Parameters>,
+		{ role = "scout", task, model: modelOverride, thinkingLevel }: { role?: unknown; task: string; model?: string; thinkingLevel?: unknown },
 		ctx: ExtensionContext,
 		{ signal, onUpdate, expectedConfigText }: {
 			signal?: AbortSignal; onUpdate?: (progress: Progress) => void; expectedConfigText?: string;
@@ -308,7 +308,7 @@ export default function subagent(pi: ExtensionAPI) {
 				const request = await promptTask(ctx, { ...config, defaults: config.defaults }, roles, args);
 				if (!request || !checkInteractive(ctx, "/subagent")) return;
 				const { details } = await showManualRun(ctx, (signal, update) =>
-					executeTask(request, ctx, { signal, expectedConfigText: text, onUpdate: (progress) => update(progressLine(progress)) }));
+					executeTask(request, ctx, { signal, expectedConfigText: text, onUpdate: update }));
 				pi.sendMessage({
 					customType: "subagent-result", display: true, details,
 					content: toDisplayText([

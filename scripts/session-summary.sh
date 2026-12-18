@@ -4,7 +4,7 @@
 #   bash scripts/session-summary.sh [session.jsonl]
 #
 # 未传路径时使用当前会话的 PI_SESSION_FILE。输出忽略 system prompt、工具 schema
-# 与 thinking 内容，只显示用户文本、工具调用/结果和最终可见回复。
+# 与 thinking 内容，只显示用户文本、工具调用/结果和可见 assistant 文本。
 
 set -euo pipefail
 
