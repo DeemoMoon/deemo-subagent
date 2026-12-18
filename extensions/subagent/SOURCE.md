@@ -6,13 +6,16 @@
 
 | 文件 | 职责 |
 |---|---|
-| `index.ts` | 注册 `subagent` 工具和两个交互命令；共用角色分派、模型解析、任务队列、进度、结果与 usage 记账 |
+| `index.ts` | 注册 `subagent` 工具和两个交互命令；共用角色分派、模型解析、进度、结果与 usage 记账 |
+| `task-queue.ts` | 管理单个父 Pi 的任务准入、可取消排队和运行槽位交接 |
 | `config.ts` | 严格校验、读取和保存 `subagent.json`；按字段解析模型和思考档的优先级 |
 | `commands.ts` | 子任务设置、手动派发确认和运行进度面板；行内选择器、角色覆盖与任务确认 |
 | `panel.ts` | 与 deemo-style 会话信息面板一致的圆角外框、标题、底边提示、窄终端换行和滚动 |
 | `task.ts` | 工具和手动入口共用的任务长度与文本校验 |
+| `task-progress.ts` | 工具卡与手动面板共用的进度类型、动作选择和缓存命中率格式 |
 | `timeouts.ts` | 取得槽位后用单调时钟管理提醒、无进展时限和总上限；汇总耗时 |
-| `runner.ts` | 生成临时模型配置、链接 Pi 管理的 `rg`/`fd`、派发子 Pi、从 JSONL 提取有效活动、动作、正文和 usage、终止进程组 |
+| `runner.ts` | 生成临时模型配置、链接 Pi 管理的 `rg`/`fd`、管理子 Pi 进程组和管道 |
+| `child-events.ts` | 按 LF 读取子 Pi JSONL，从中提取活动、正文、用量与终态 |
 | `child-tools.ts` | 仅显式加载到子 Pi；注册受路径约束的文件工具，以 Pi 管理的 `rg`/`fd` 绝对路径搜索并排除 `.git`，用专用管道感知父进程退出 |
 | `worktree.ts` | 从已提交的父 `HEAD` 创建隔离工作区并保留候选 commit，不应用候选 |
 
@@ -46,7 +49,7 @@
 }
 ```
 
-排队中的快照为 `{ "role": "scout", "status": "queued", "phase": "queued" }`；取得槽位后状态变为 `running`。
+排队中的快照也含模型与思考档，例如 `{ "role": "scout", "status": "queued", "phase": "queued", "model": "testfixture/tracer-model", "thinkingLevel": "off" }`；取得槽位后 `status` 变为 `running`。
 
 - `status`：进度快照为 `queued` 或 `running`；最终结果为 `completed`、`failed`、`cancelled` 或 `timed-out`。
 - `model` 和 `thinkingLevel`：本次子任务使用的模型标识和实际生效的思考档。两项分别按本次任务覆盖、角色配置、子任务默认值的优先级解析，再按所选模型支持的档位收敛。

@@ -287,6 +287,22 @@ function useChildProcessFixture(t: TestContext, agentDir: string, source: string
 	});
 }
 
+test("子 Pi 的终态记录必须以 LF 结束才能确认正常完成", { timeout: 10_000 }, async (t) => {
+	const { agentDir, context } = await fixture(t, () => assert.fail("unexpected model request"));
+	useChildProcessFixture(t, agentDir, `
+		const answer = { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Answer" }] } };
+		process.stdout.write(JSON.stringify(answer) + "\\n");
+		const end = process.argv.at(-1).includes("with LF") ? "\\n" : "";
+		process.stdout.write(JSON.stringify({ type: "agent_settled", aborted: false }) + end);
+	`);
+	const tool = loadExtension().tools.get("subagent")!;
+	const complete = await tool.execute("complete", { task: "Answer with LF" }, undefined, undefined, context());
+	assert.equal(complete.details.status, "completed");
+	const incomplete = await tool.execute("incomplete", { task: "Omit LF" }, undefined, undefined, context());
+	assert.equal(incomplete.details.status, "failed");
+	assert.equal(incomplete.details.output, "Answer");
+});
+
 test("子 Pi 先退出时仍终止占用管道的同组进程并释放槽位", { timeout: 10_000 }, async (t) => {
 	const { agentDir, context } = await fixture(t, () => assert.fail("unexpected model request"));
 	const marker = join(agentDir, "descendant-signalled");
@@ -541,6 +557,7 @@ test("真实父 Pi 发布当前搜索和最近动作，最终结果不包含进�
 	const theme = { fg: (_color: string, text: string) => text } as Parameters<typeof render>[2];
 	const ctx = {} as Parameters<typeof render>[3];
 	const options = { expanded: false, isPartial: true };
+	assert.equal(render({ content: [], details: details[0] }, options, theme, ctx).render(100).join("\n").trimEnd(), "scout · Preparing child Pi");
 	assert.match(render({ content: [], details: current }, options, theme, ctx).render(100).join("\n"), /scout · Calling grep src/);
 	assert.match(render({ content: [], details: recent }, options, theme, ctx).render(100).join("\n"), /Waiting for child Pi · Last: grep src \(completed\)/);
 	assert.deepEqual(render(done.result, { ...options, isPartial: false }, theme, ctx).render(100).map((line) => line.trimEnd()), [
@@ -709,6 +726,42 @@ test("排队中的调用被取消后不再启动", { timeout: 10_000 }, async (t
 	pending.get("held")!.writeText("held done");
 	assert.equal((await held).details.status, "completed");
 	assert.equal(model.requests.length, 1);
+});
+
+test("运行中修改 limits 只影响新任务的准入，已有排队任务仍接过槽位", { timeout: 15_000 }, async (t) => {
+	const ids = ["first-held", "older-waiter", "new-arrival"];
+	const started = new Map(ids.map((id) => [id, deferred()]));
+	const pending = new Map<string, (text: string) => void>();
+	const { agentDir, context } = await fixture(t, (body, { writeText }) => {
+		const id = ids.find((value) => JSON.stringify(body.messages).includes(value));
+		assert.ok(id, "the child request contains its task id");
+		pending.set(id, writeText);
+		started.get(id)!.resolve();
+	});
+	const tool = loadExtension().tools.get("subagent")!;
+	const dispatch = (task: string) => tool.execute(task, { task }, undefined, undefined, context());
+
+	writeConfig(agentDir, { limits: { maxTasks: 4, maxConcurrency: 1 } });
+	const first = dispatch("first-held");
+	await bounded(started.get("first-held")!.promise);
+	const older = dispatch("older-waiter");
+
+	writeConfig(agentDir, { limits: { maxTasks: 4, maxConcurrency: 2 } });
+	const newcomer = dispatch("new-arrival");
+	await bounded(started.get("new-arrival")!.promise);
+	assert.equal(pending.has("older-waiter"), false);
+
+	writeConfig(agentDir, { limits: { maxTasks: 2, maxConcurrency: 1 } });
+	const rejected = await dispatch("over-new-limit");
+	assert.equal(rejected.details.status, "failed");
+	assert.match(rejected.details.reason, /Too many unfinished subagent tasks \(limit 2\)/);
+	pending.get("new-arrival")!("new arrival completed");
+	await bounded(started.get("older-waiter")!.promise);
+	pending.get("older-waiter")!("older waiter completed while the first was held");
+	assert.equal((await older).details.status, "completed");
+	pending.get("first-held")!("first completed");
+	assert.equal((await first).details.status, "completed");
+	assert.equal((await newcomer).details.status, "completed");
 });
 
 test("配置的角色模型覆盖共享默认模型，未配置的角色继承默认值", { timeout: 20_000 }, async (t) => {

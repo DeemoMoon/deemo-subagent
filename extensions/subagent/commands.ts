@@ -3,6 +3,7 @@ import { clampThinkingLevel, getSupportedThinkingLevels, type Api, type Model } 
 import { Input, visibleWidth } from "@earendil-works/pi-tui";
 import { parseModelRef, readConfigSnapshot, resolveChoice, saveSubagentConfig, type RoleSelection, type SubagentConfig, type SubagentThinkingLevel, type TaskDefaults } from "./config.ts";
 import { taskValidationError } from "./task.ts";
+import { formatCacheHitRate, selectTaskAction, type TaskProgress } from "./task-progress.ts";
 import { FRAME_EXTRA, MIN_INNER, clampTop, framePanel, layoutPanelRows, panelInnerWidth, panelWidth, scrollPanel, type PanelRowSpec } from "./panel.ts";
 
 type ChatModel = Model<Api>;
@@ -810,18 +811,7 @@ export async function promptTask<Role extends string>(ctx: ExtensionContext, con
 	}
 }
 
-export type ManualProgress = {
-	role: string;
-	phase: string;
-	model?: string;
-	thinkingLevel?: string;
-	current?: { tool: string; target?: string };
-	recent?: { tool: string; target?: string; status: "completed" | "failed" };
-	usage?: { input: number; output: number; cacheHitRate?: number };
-	slow?: boolean;
-};
-
-function phaseLabel(phase: string | undefined): string {
+function phaseLabel(phase: TaskProgress["phase"] | undefined): string {
 	switch (phase) {
 		case "queued": return "等待并发槽位";
 		case "preparing": return "准备子 Pi";
@@ -832,26 +822,23 @@ function phaseLabel(phase: string | undefined): string {
 	}
 }
 
-function activityLabel(progress: ManualProgress | undefined): string {
-	if (!progress) return "等待子 Pi";
-	const { current, recent } = progress;
-	if (current) return `${current.tool}${current.target ? ` ${current.target}` : ""}`;
-	if (recent) return `最近 ${recent.tool}${recent.target ? ` ${recent.target}` : ""}（${recent.status === "failed" ? "失败" : "完成"}）`;
-	return "等待子 Pi";
+function activityLabel(progress: TaskProgress | undefined): string {
+	const action = selectTaskAction(progress);
+	if (!action) return "等待子 Pi";
+	return action.status ? `最近 ${action.label}（${action.status === "failed" ? "失败" : "完成"}）` : action.label;
 }
 
-function usageLabel(usage: ManualProgress["usage"]): string {
+function usageLabel(usage: TaskProgress["usage"]): string {
 	if (!usage) return "—";
-	const hit = usage.cacheHitRate === undefined ? "n/a" : `${Math.round(usage.cacheHitRate * 100)}%`;
-	return `输入 ${usage.input} · 输出 ${usage.output} · 缓存命中 ${hit}`;
+	return `输入 ${usage.input} · 输出 ${usage.output} · 缓存命中 ${formatCacheHitRate(usage.cacheHitRate)}`;
 }
 
-export async function showManualRun<T>(ctx: ExtensionContext, run: (signal: AbortSignal, update: (progress: ManualProgress) => void) => Promise<T>): Promise<T> {
+export async function showManualRun<T>(ctx: ExtensionContext, run: (signal: AbortSignal, update: (progress: TaskProgress) => void) => Promise<T>): Promise<T> {
 	const size = { width: MIN_INNER + FRAME_EXTRA };
 	const outcome = await ctx.ui.custom<{ result: T } | { error: unknown }>((tui, theme, keys, done) => {
 		size.width = panelWidth(terminalSize(tui).columns);
 		const controller = new AbortController();
-		let progress: ManualProgress | undefined;
+		let progress: TaskProgress | undefined;
 		let top = 0;
 		let lastLineCount = 0;
 		let lastViewport = 1;
