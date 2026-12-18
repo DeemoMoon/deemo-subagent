@@ -328,7 +328,7 @@ export default function subagent(pi: ExtensionAPI) {
 	pi.registerTool<typeof Parameters, Details>({
 		name: "subagent",
 		label: "Subagent",
-		description: "Delegate to a foreground Pi with its own context. Use multiple subagent calls in one turn for independent tasks; keep dependent steps sequential. The implementer returns a candidate commit without applying it.",
+		description: "Delegate to a foreground Pi with its own context. Parallelize independent calls; wait for dependencies. On success, committable implementer changes yield an unapplied candidate commit.",
 		parameters: Parameters,
 		prepareArguments(args) {
 			const input = args as Static<typeof Parameters>;

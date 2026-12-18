@@ -22,7 +22,6 @@ const GrepParams = Type.Object({
 	glob: Type.Optional(Type.String()),
 	ignoreCase: Type.Optional(Type.Boolean()),
 	literal: Type.Optional(Type.Boolean()),
-	context: Type.Optional(Type.Number({ minimum: 0, maximum: 10 })),
 	limit: Type.Optional(Type.Number({ minimum: 1, maximum: MAX_MATCHES })),
 }, { additionalProperties: false });
 type FindInput = Static<typeof FindParams>;
@@ -113,7 +112,6 @@ function registerSearchTools(pi: ExtensionAPI, root: string) {
 			const args = ["--no-config", "--json", "--line-number", "--color=never", "--hidden"];
 			if (input.ignoreCase) args.push("--ignore-case");
 			if (input.literal) args.push("--fixed-strings");
-			if (input.context) args.push("--context", String(Math.floor(input.context)));
 			if (input.limit) args.push("--max-count", String(Math.floor(input.limit)));
 			if (input.glob) args.push("--glob", input.glob);
 			args.push("--glob", "!.git/**", "--glob", "!**/.git/**", "--", input.pattern, start);
