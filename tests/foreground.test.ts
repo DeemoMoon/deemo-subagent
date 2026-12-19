@@ -95,19 +95,49 @@ test("缺少 Pi 管理的搜索二进制时失败，不回退到 PATH", async (t
 	assert.equal(model.requests.length, 0);
 });
 
-test("find 和 grep 不读取 Git 元数据", { timeout: 12_000 }, async (t) => {
+test("find 遇到含斜杠的 glob 时提示用 path 指定目录，不误报无匹配", { timeout: 12_000 }, async (t) => {
 	const { cwd, context } = await fixture(t, (body, { callTool, writeText }) => {
 		const results = body.messages.filter((message: any) => message.role === "tool");
-		if (!results.length) callTool("find", { path: ".", pattern: "**/config" });
-		else if (results.length === 1) callTool("grep", { path: ".", pattern: "sensitive-git-config" });
+		if (!results.length) callTool("find", { pattern: "src/**/*.ts" });
+		else if (results.length === 1) callTool("find", { path: "src", pattern: "*.ts" });
 		else writeText(JSON.stringify(results.map((message: any) => message.content)));
 	});
-	writeFile(join(cwd, ".git", "config"), "sensitive-git-config\n");
-	const tool = loadExtension().tools.get("subagent")!;
-	const result = await tool.execute("git-scan", { task: "Search the workspace for sensitive-git-config" }, undefined, undefined, context());
+	writeFile(join(cwd, "src", "lib", "task.ts"), "export {};\n");
+	const result = await loadExtension().tools.get("subagent")!
+		.execute("find-glob", { task: "Find TypeScript files under src" }, undefined, undefined, context());
 	assert.equal(result.details.status, "completed", result.details.reason);
-	assert.match(result.details.output ?? "", /No files found matching pattern/);
-	assert.match(result.details.output ?? "", /No matches found/);
+	const [error, matches] = JSON.parse(result.details.output);
+	assert.match(error, /filename glob.*path/i);
+	assert.equal(matches, "lib/task.ts");
+});
+
+test("grep 指定单个文件时只返回该文件的匹配行", { timeout: 12_000 }, async (t) => {
+	const { cwd, context } = await fixture(t, (body, { callTool, writeText }) => {
+		const result = body.messages.find((message: any) => message.role === "tool");
+		if (!result) callTool("grep", { path: "src/target.txt", pattern: "needle" });
+		else writeText(result.content);
+	});
+	writeFile(join(cwd, "src", "target.txt"), "first\nneedle here\n");
+	writeFile(join(cwd, "src", "other.txt"), "needle elsewhere\n");
+	const result = await loadExtension().tools.get("subagent")!
+		.execute("grep-file", { task: "Search src/target.txt for needle" }, undefined, undefined, context());
+	assert.equal(result.details.status, "completed", result.details.reason);
+	assert.equal(result.details.output, "target.txt:2:needle here");
+});
+
+test("find 和 grep 返回普通文件但不读取同名 Git 元数据", { timeout: 12_000 }, async (t) => {
+	const { cwd, context } = await fixture(t, (body, { callTool, writeText }) => {
+		const results = body.messages.filter((message: any) => message.role === "tool");
+		if (!results.length) callTool("find", { path: ".", pattern: "config" });
+		else if (results.length === 1) callTool("grep", { path: ".", pattern: "marker" });
+		else writeText(JSON.stringify(results.map((message: any) => message.content)));
+	});
+	writeFile(join(cwd, ".git", "config"), "marker private\n");
+	writeFile(join(cwd, "src", "config"), "marker public\n");
+	const tool = loadExtension().tools.get("subagent")!;
+	const result = await tool.execute("git-scan", { task: "Find config files and search for marker" }, undefined, undefined, context());
+	assert.equal(result.details.status, "completed", result.details.reason);
+	assert.deepEqual(JSON.parse(result.details.output), ["src/config", "src/config:1:marker public"]);
 });
 
 test("父工具取消会关闭正在等待模型的真实子 Pi 请求", { timeout: 12_000 }, async (t) => {
@@ -470,9 +500,14 @@ test("真实父 Pi 加载扩展并通过公开 schema 调用子 Pi", { timeout: 
 	assert.equal(code, 0, stderr);
 	assert.equal(model.requests.length, 3);
 	const subagentTool = model.requests[0].tools.find((entry: any) => entry.function?.name === "subagent").function;
-	assert.match(subagentTool.description, /parallelize independent calls; wait for dependencies/i);
-	assert.match(subagentTool.description, /on success, committable implementer changes yield an unapplied candidate commit/i);
+	assert.match(subagentTool.description, /successful implementer.*unapplied candidate commit.*committable changes/i);
+	const parentRules = model.requests[0].messages
+		.filter((message: any) => message.role === "system" || message.role === "developer")
+		.map((message: any) => message.content);
+	assert.match(JSON.stringify(parentRules), /Call subagent directly, even in parallel.*codemode for scripted orchestration or result filtering.*one assistant message; wait for dependencies/);
 	const schema = subagentTool.parameters;
+	assert.match(schema.properties.model.description, /provider\/model-id.*role setting, then shared default/);
+	assert.match(schema.properties.thinkingLevel.description, /role setting, then shared default/);
 	assert.match(schema.properties.role.description, /default: scout.*scout locates code.*planner plans changes.*reviewer reviews.*researcher synthesizes.*implementer edits a separate worktree/);
 	assert.deepEqual(schema.properties.role.enum, ["scout", "planner", "reviewer", "researcher", "implementer"]);
 	assert.deepEqual(schema.required, ["task"]);
@@ -480,8 +515,8 @@ test("真实父 Pi 加载扩展并通过公开 schema 调用子 Pi", { timeout: 
 	const childTools = model.requests[1].tools.map((entry: any) => entry.function);
 	const find = childTools.find((tool: any) => tool.name === "find");
 	const grep = childTools.find((tool: any) => tool.name === "grep");
-	assert.match(find.parameters.properties.pattern.description, /relative to the search directory/);
-	assert.match(grep.parameters.properties.pattern.description, /regex.*literal/);
+	assert.match(find.parameters.properties.pattern.description, /filename glob.*no slashes.*path/i);
+	assert.match(grep.parameters.properties.pattern.description, /regex.*literal/i);
 	assert.equal(Object.hasOwn(grep.parameters.properties, "context"), false);
 	assert.match(JSON.stringify(model.requests[1].messages), /Locate relevant code and report concise findings with file references\./);
 	assert.match(stdout, /parent saw.*answer from the foreground child/);

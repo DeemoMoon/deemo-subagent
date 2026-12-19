@@ -28,9 +28,9 @@ const Parameters = Type.Object({
 		description: "Role (default: scout): scout locates code; planner plans changes; reviewer reviews code or diffs; researcher synthesizes local sources; implementer edits a separate worktree.",
 	})),
 	task: Type.String({ minLength: 1, maxLength: MAX_TASK_LENGTH, description: "Self-contained task." }),
-	model: Type.Optional(Type.String({ description: "Model override as provider/model-id; otherwise use the role or subagent default." })),
+	model: Type.Optional(Type.String({ description: "Model (provider/model-id; defaults to role setting, then shared default)" })),
 	thinkingLevel: Type.Optional(StringEnum(THINKING_LEVELS, {
-		description: "Thinking level override; otherwise use the role or subagent default.",
+		description: "Thinking level (defaults to role setting, then shared default)",
 	})),
 }, { additionalProperties: false });
 
@@ -292,7 +292,10 @@ export default function subagent(pi: ExtensionAPI) {
 	pi.registerTool<typeof Parameters, Details>({
 		name: "subagent",
 		label: "Subagent",
-		description: "Delegate to a foreground Pi with its own context. Parallelize independent calls; wait for dependencies. On success, committable implementer changes yield an unapplied candidate commit.",
+		description: "Delegate to a foreground Pi with its own context. Successful implementer runs return an unapplied candidate commit for committable changes.",
+		promptGuidelines: [
+			"Call subagent directly, even in parallel, unless you need codemode for scripted orchestration or result filtering. Send independent calls in one assistant message; wait for dependencies.",
+		],
 		parameters: Parameters,
 		prepareArguments(args) {
 			const input = args as Static<typeof Parameters>;

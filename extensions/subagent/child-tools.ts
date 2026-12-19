@@ -12,12 +12,12 @@ import {
 const MAX_MATCHES = 1_000;
 const MAX_OUTPUT = 256 * 1024;
 const FindParams = Type.Object({
-	pattern: Type.String({ description: "Glob pattern relative to the search directory." }),
+	pattern: Type.String({ description: "Filename glob (no slashes). Use path for the directory." }),
 	path: Type.Optional(Type.String()),
 	limit: Type.Optional(Type.Number({ minimum: 1, maximum: MAX_MATCHES })),
 }, { additionalProperties: false });
 const GrepParams = Type.Object({
-	pattern: Type.String({ description: "Search pattern (regex by default; literal when literal is true)." }),
+	pattern: Type.String({ description: "Regex unless literal is true." }),
 	path: Type.Optional(Type.String()),
 	glob: Type.Optional(Type.String()),
 	ignoreCase: Type.Optional(Type.Boolean()),
@@ -87,10 +87,11 @@ function bounded(text: string): string {
 
 function registerSearchTools(pi: ExtensionAPI, root: string) {
 	pi.registerTool({
-		name: "find", label: "find", description: "Find files by glob pattern, excluding Git metadata and symbolic links.",
+		name: "find", label: "find", description: "Find files by name, excluding .git and symlinks.",
 		parameters: FindParams,
 		async execute(_id, input: FindInput, signal: AbortSignal | undefined) {
 			const start = checkedPath(root, input.path, true);
+			if (input.pattern.includes("/")) throw new Error("Expected a filename glob without slashes. Use path for the directory.");
 			const startInfo = await stat(start);
 			const limit = Math.min(MAX_MATCHES, Math.max(1, Math.floor(input.limit ?? 1000)));
 			const fd = process.env.PI_SUBAGENT_FD_PATH;
@@ -103,7 +104,7 @@ function registerSearchTools(pi: ExtensionAPI, root: string) {
 		},
 	});
 	pi.registerTool({
-		name: "grep", label: "grep", description: "Search text files, excluding Git metadata and symbolic links.",
+		name: "grep", label: "grep", description: "Search text files, excluding .git and symlinks.",
 		parameters: GrepParams,
 		async execute(_id, input: GrepInput, signal: AbortSignal | undefined) {
 			const start = checkedPath(root, input.path, true);
@@ -115,7 +116,8 @@ function registerSearchTools(pi: ExtensionAPI, root: string) {
 			if (input.limit) args.push("--max-count", String(Math.floor(input.limit)));
 			if (input.glob) args.push("--glob", input.glob);
 			args.push("--glob", "!.git/**", "--glob", "!**/.git/**", "--", input.pattern, start);
-			const raw = await runSearch(rg, args, start, signal);
+			const searchRoot = (await stat(start)).isDirectory() ? start : dirname(start);
+			const raw = await runSearch(rg, args, searchRoot, signal);
 			const matches: string[] = [];
 			for (const line of raw.split(/\r?\n/)) {
 				if (!line) continue;
@@ -123,7 +125,7 @@ function registerSearchTools(pi: ExtensionAPI, root: string) {
 				try { event = JSON.parse(line); } catch { continue; }
 				if (event.type !== "match") continue;
 				const file = event.data?.path?.text ?? start;
-				const path = relative(start, file).split(sep).join("/") || basename(file);
+				const path = relative(searchRoot, file).split(sep).join("/") || basename(file);
 				const text = (event.data?.lines?.text ?? "").replace(/\r?\n$/, "");
 				matches.push(`${path}:${event.data.line_number}:${text}`);
 				if (matches.length >= Math.min(MAX_MATCHES, Math.max(1, Math.floor(input.limit ?? MAX_MATCHES)))) break;
