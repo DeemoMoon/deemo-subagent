@@ -1,4 +1,6 @@
-# subagent：前台 Pi 子任务
+# deemo-subagent
+
+## subagent：前台 Pi 子任务
 
 一个 Pi 扩展：通过校验和准备后，每次委派直接启动一个子 Pi。父 Pi 等待结果并负责取消；没有 Supervisor、后台队列、恢复协议或自动交付。适用版本见 [`.pi-version`](.pi-version)，当前实现用 POSIX 进程组与 Git worktree。
 
