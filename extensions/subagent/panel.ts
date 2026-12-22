@@ -1,7 +1,7 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 
-/** 与 deemo-style 的会话信息面板保持同一套尺寸和边框语言。 */
+/** 面板尺寸和边框样式。 */
 export const FRAME_EXTRA = 4;
 export const MIN_INNER = 54;
 export const MAX_INNER = 74;

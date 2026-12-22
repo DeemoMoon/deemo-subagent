@@ -68,6 +68,38 @@ test("父 Pi 直接派发只读任务，不启动 Supervisor，也不加载 ambi
 	assert.equal(existsSync(join(cwd, ".pi", "commands", "legacy.md")), true, "child Pi startup must not run project migrations in the parent workspace");
 });
 
+test("子 Pi 文件工具按原样使用 @ 开头和含 Unicode 空格的路径", { timeout: 12_000 }, async (t) => {
+	const folder = "会議　資料";
+	const filename = "memo.md　";
+	const calls = [
+		["read", { path: "@types/global.d.ts" }],
+		["read", { path: `${folder}/${filename}` }],
+		["ls", { path: folder }],
+		["find", { path: folder, pattern: "memo.md*" }],
+		["grep", { path: `${folder}/${filename}`, pattern: "exact" }],
+		["read", { path: "別　資料/memo.md" }],
+	] as const;
+	const { cwd, context } = await fixture(t, (body, { callTool, writeText }) => {
+		const results = body.messages.filter((message: any) => message.role === "tool");
+		const next = calls[results.length];
+		if (next) callTool(next[0], next[1]);
+		else writeText(JSON.stringify(results.map((message: any) => message.content)));
+	});
+	writeFile(join(cwd, "@types", "global.d.ts"), "exact declaration\n");
+	writeFile(join(cwd, folder, filename), "exact memo\n");
+	writeFile(join(cwd, "別 資料", "memo.md"), "plain-space spelling\n");
+	const result = await loadExtension().tools.get("subagent")!
+		.execute("exact-paths", { task: "Read and search paths as written" }, undefined, undefined, context());
+	assert.equal(result.details.status, "completed", result.details.reason);
+	const [declaration, memo, listing, found, match, missing] = JSON.parse(result.details.output);
+	assert.equal(declaration, "exact declaration\n");
+	assert.equal(memo, "exact memo\n");
+	assert.ok(listing.includes(filename));
+	assert.equal(found, filename);
+	assert.equal(match, `${filename}:1:exact memo`);
+	assert.match(missing, /Path does not exist in the subagent workspace/);
+});
+
 function deferred() {
 	let resolve!: () => void;
 	const promise = new Promise<void>((done) => { resolve = done; });
@@ -465,6 +497,30 @@ test("implementer 仅在独立 worktree 写入并产出候选 commit", { timeout
 	const responses = model.requests.at(-1).messages.filter((message: any) => message.role === "tool");
 	assert.match(JSON.stringify(responses[0]), /workspace/i);
 	assert.match(JSON.stringify(responses[1]), /symbolic link/i);
+});
+
+test("implementer 在候选提交中保留 @ 开头和含 Unicode 空格的文件名", { timeout: 15_000 }, async (t) => {
+	const declaration = "@types/global.d.ts";
+	const memo = "会議　メモ.md";
+	const { cwd, context } = await fixture(t, (body, { callTool, writeText }) => {
+		const count = body.messages.filter((message: any) => message.role === "tool").length;
+		if (count === 0) callTool("write", { path: declaration, content: "export {};\n" });
+		else if (count === 1) callTool("edit", { path: memo, edits: [{ oldText: "old text", newText: "new text" }] });
+		else writeText("Updated both paths.");
+	});
+	writeFile(join(cwd, memo), "old text\n");
+	git(cwd, "init", "-q");
+	git(cwd, "add", "--", memo);
+	git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base");
+	const result = await loadExtension().tools.get("subagent")!
+		.execute("exact-write-paths", { role: "implementer", task: "Update the two files as written" }, undefined, undefined, context());
+	assert.equal(result.details.status, "completed", result.details.reason);
+	const candidate = result.details.candidate;
+	assert.ok(candidate);
+	assert.equal(git(candidate.worktree, "show", `${candidate.commit}:${declaration}`), "export {};");
+	assert.equal(git(candidate.worktree, "show", `${candidate.commit}:${memo}`), "new text");
+	assert.equal(existsSync(join(cwd, declaration)), false);
+	assert.equal(readFileSync(join(cwd, memo), "utf8"), "old text\n");
 });
 
 function launchParent(t: TestContext, agentDir: string, cwd: string, { session = false, thinkingLevel }: { session?: boolean; thinkingLevel?: string } = {}) {

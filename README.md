@@ -2,7 +2,7 @@
 
 ## subagent：前台 Pi 子任务
 
-一个 Pi 扩展：通过校验和准备后，每次委派直接启动一个子 Pi。父 Pi 等待结果并负责取消；没有 Supervisor、后台队列、恢复协议或自动交付。适用版本见 [`.pi-version`](.pi-version)，当前实现用 POSIX 进程组与 Git worktree。
+一个 Pi 扩展：通过校验和准备后，每次委派直接启动一个子 Pi。父 Pi 等待结果并负责取消；不提供后台调度、持久任务、恢复协议或自动交付。适用版本见 [`.pi-version`](.pi-version)，当前实现用 POSIX 进程组与 Git worktree。
 
 ## 用法
 
@@ -85,8 +85,9 @@ pi --no-extensions -e "$PWD/extensions/subagent/index.ts"
 
 - 父 Pi 直接启动 `pi --mode json -p --no-session`。子 Pi 使用上面规则选出的模型和思考档；父 Pi 的模型 Registry 解析本次请求的凭据，传入子进程环境。不会复制完整认证库、OAuth refresh token、父会话或扩展配置。只在外部扩展里注册的自定义模型传输不在支持范围内。
 - 子 Pi 使用临时配置目录和临时启动目录，禁用 ambient 扩展、MCP、技能、模板和项目上下文；这样 Pi 的启动迁移也不会触碰父项目配置。所有角色都可用受约束的 `read`、`grep`、`find`、`ls`，只有 `implementer` 可用 `edit`、`write`；`grep`/`find` 使用父 Pi agent directory 的 Pi 管理版 `rg`、`fd` 的精确路径，子 agent 缺少其中任一个时明确失败，不回退到 `PATH`。搜索参数显式排除 `.git`，搜索工具默认不跟随符号链接。没有 shell 工具，子进程使用受限 `PATH`，worktree Git 调用使用固定系统路径和隔离的全局 Git 配置。这些工具和进程策略不是 OS 沙箱。
+- 文件工具支持工作区内以 `@` 开头和含 Unicode 空格的文件名。指定已有文件或目录时，请使用实际路径拼写；扩展不会把普通空格与 Unicode 空格视为同一个字符。
 - 取消或超时会停止等待认证结果，并请求终止正在运行的 Git 操作和子 Pi 进程组。Pi 的认证 API 不支持取消，因此已启动的认证操作可能继续；停止等待不等于中断认证。子 Pi 有短暂收尾时间，必要时升级为强制终止。父 Pi 突然退出时，子 Pi 从专用管道的 EOF 收到关闭信号。扩展不安排后台重试，也不保留子会话。
-- 正常收尾时清理临时配置。成功创建的编码 worktree 留给用户检查或取回变更，包括任务后续失败时的部分成果；如果初始 `git worktree add` 没有成功，则清理未完成的目录。确认不需要时，用户可用 `git worktree remove <路径>`；不会自动删除旧系统的任务数据或 worktree。
+- 正常收尾时清理临时配置。成功创建的编码 worktree 留给用户检查或取回变更，包括任务后续失败时的部分成果；如果初始 `git worktree add` 没有成功，则清理未完成的目录。确认不需要时，用户可用 `git worktree remove <路径>`；不会自动删除已创建的 worktree。
 
 ## 验证与部署
 
@@ -95,7 +96,7 @@ bash scripts/check-pi-version.sh
 bash tests/run.sh
 ```
 
-测试使用真实 Pi 父子进程、本地确定性模型与 Pi 搜索工具 fixture、临时 Git 仓库，不访问在线模型。覆盖首次设置、手动运行、工具隔离、模型与思考档覆盖、并发与取消、实时进度、超时与部分结果、usage、父进程退出和候选 commit。终端键盘用例在 Linux 上使用 util-linux 的 `script`。`bash scripts/sync-to-live.sh` 只报告差异；指定 `--apply` 且有差异时才同步，`--apply --force` 可在文件一致时强制重新同步，并在存在已部署的 `index.ts` 时先备份。从旧 Supervisor 版切换前，先结束旧版后台任务；前台版不会接管或清理它们。
+测试使用真实 Pi 父子进程、本地确定性模型与 Pi 搜索工具 fixture、临时 Git 仓库，不访问在线模型。覆盖首次设置、手动运行、工具隔离、模型与思考档覆盖、并发与取消、实时进度、超时与部分结果、usage、父进程退出和候选 commit。终端键盘用例在 Linux 上使用 util-linux 的 `script`。`bash scripts/sync-to-live.sh` 只报告差异；指定 `--apply` 且有差异时才同步，`--apply --force` 可在文件一致时强制重新同步，并在存在已部署的 `index.ts` 时先备份。
 
 - [架构决策：前台子任务](docs/adr/0004-foreground-subagents.md)
 - [架构决策：显式设置子任务默认值](docs/adr/0009-required-task-defaults.md)
@@ -103,4 +104,3 @@ bash tests/run.sh
 - [架构决策：子任务 usage 与父会话统计](docs/adr/0007-subagent-usage.md)
 - [维护与文件布局](extensions/subagent/SOURCE.md)
 - [术语](GLOSSARY.md) · [变更记录](CHANGELOG.md)
-- 历史：Supervisor 版的实现、规格和已关闭工单保存在 Git 提交 `0e8f854`；原规格可用 `git show 0e8f854:.scratch/pi-native-subagent-orchestration/spec.md` 查看。
