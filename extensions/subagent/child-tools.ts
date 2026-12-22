@@ -29,7 +29,7 @@ type GrepInput = Static<typeof GrepParams>;
 
 function checkedPath(root: string, value: unknown, mustExist: boolean, writable = false): string {
 	const path = value ?? ".";
-	if (typeof path !== "string" || path.startsWith("@") || path.startsWith("~") || path.startsWith("file:") || path.includes("\0")) {
+	if (typeof path !== "string" || path.startsWith("~") || path.startsWith("file:") || path.includes("\0")) {
 		throw new Error("Use a path inside the subagent workspace.");
 	}
 	const target = resolve(root, path);
@@ -38,7 +38,6 @@ function checkedPath(root: string, value: unknown, mustExist: boolean, writable 
 	if (isAbsolute(fromRoot) || parts[0] === ".." || parts.some((part) => part.toLowerCase() === ".git")) {
 		throw new Error("Path is outside the subagent workspace or points to Git metadata.");
 	}
-	if (/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/.test(target)) throw new Error("Unsupported whitespace in workspace path.");
 	let current = root;
 	for (const part of parts) {
 		current = join(current, part);
@@ -99,7 +98,7 @@ function registerSearchTools(pi: ExtensionAPI, root: string) {
 			const searchRoot = startInfo.isDirectory() ? start : dirname(start);
 			const pattern = startInfo.isDirectory() ? input.pattern : basename(start);
 			const output = await runSearch(fd, ["--color=never", "--hidden", "--exclude", ".git", "--type", "file", "--max-results", String(limit), "--glob", "--", pattern, searchRoot], searchRoot, signal);
-			const matches = output.trim().split(/\r?\n/).filter(Boolean).map((path) => relative(searchRoot, path).split(sep).join("/"));
+			const matches = output.split("\n").filter(Boolean).map((path) => relative(searchRoot, path).split(sep).join("/"));
 			return { content: [{ type: "text", text: matches.length ? bounded(matches.join("\n")) : "No files found matching pattern" }], details: undefined };
 		},
 	});

@@ -1,6 +1,6 @@
 # 前台 Pi 子任务：维护说明
 
-本目录是扩展真源，`~/.pi/agent/extensions/subagent/` 是部署产物。只适配仓库 `.pi-version` 固定的 Pi 版本。通过校验和准备的 `subagent` 调用运行一个一次性 `pi --mode json -p --no-session` 子进程；没有 Supervisor、持久任务协议或自动交付。
+本目录是扩展真源，`~/.pi/agent/extensions/subagent/` 是部署产物。只适配仓库 `.pi-version` 固定的 Pi 版本。通过校验和准备的 `subagent` 调用运行一个一次性 `pi --mode json -p --no-session` 子进程；不提供后台调度、持久任务协议或自动交付。
 
 用户配置不放在本目录：子任务默认值、角色覆盖、并发限制和时限写在 `~/.pi/agent/subagent.json`（跟随 `PI_CODING_AGENT_DIR`）。这份文件是数据，不是产物，同步脚本不碰它；读写与校验集中在 `config.ts`。
 
@@ -10,7 +10,7 @@
 | `task-queue.ts` | 管理单个父 Pi 的任务准入、可取消排队和运行槽位交接 |
 | `config.ts` | 严格校验、读取和保存 `subagent.json`；按字段解析模型和思考档的优先级 |
 | `commands.ts` | 子任务设置、手动派发确认和运行进度面板；行内选择器、角色覆盖与任务确认 |
-| `panel.ts` | 与 deemo-style 会话信息面板一致的圆角外框、标题、底边提示、窄终端换行和滚动 |
+| `panel.ts` | 圆角外框、标题、底边提示、窄终端换行和滚动 |
 | `task.ts` | 工具和手动入口共用的任务长度与文本校验 |
 | `task-progress.ts` | 工具卡与手动面板共用的进度类型、动作选择和缓存命中率格式 |
 | `timeouts.ts` | 取得槽位后用单调时钟管理提醒、无进展时限和总上限；汇总耗时 |
@@ -72,4 +72,4 @@
 
 ## 升级与同步
 
-升级 Pi 时先核对 CLI 选项、模型配置与认证解析、JSON 事件以及工具钩子，再运行 `bash tests/run.sh` 的真实父子进程验收。部署检查和同步脚本共同读取 `scripts/runtime-files.sh` 中的运行文件清单；不会迁移或清理 Supervisor 版数据。子 Pi 的工作目录必须保持临时目录，避免 Pi CLI 启动迁移作用于父项目。
+升级 Pi 时先核对 CLI 选项、模型配置与认证解析、JSON 事件以及工具钩子，再运行 `bash tests/run.sh` 的真实父子进程验收。部署检查和同步脚本共同读取 `scripts/runtime-files.sh` 中的运行文件清单。子 Pi 的工作目录必须保持临时目录，避免 Pi CLI 启动迁移作用于父项目。
